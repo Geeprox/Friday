@@ -1,9 +1,31 @@
-import unittest, copy
+import unittest
+
+import cv2
+import numpy as np
 import test_room_engine
-import cv2, numpy as np
 
 
 class DynamicTests(unittest.TestCase):
+    def test_fit_just_inside_residual_limit_keeps_the_first_sufficient_reference(self):
+        from homeplane.embodied.room_engine import DEFAULT, Room
+
+        image = np.random.default_rng(406).integers(0, 255, (360, 640), dtype=np.uint8)
+        picture = cv2.imencode(".jpg", image)[1].tobytes()
+        room = Room(DEFAULT, picture)
+        points = np.zeros((120, 2), np.float32)
+        points[:4] = [[.1, .1], [.9, .1], [.9, .9], [.1, .9]]
+        first = np.eye(3)
+        first[:2, 2] = [0.001999996000001333, 0.000003999997333333867]
+        inliers = np.ones((120, 1), np.uint8)
+        fits = iter([(16, np.full((3, 3), np.nan), inliers[:16], points[:16], points[:16]),
+                     (110, first, inliers[:110], points[:110], points[:110]),
+                     (120, np.eye(3), inliers, points, points)])
+        room.keyframes = [(room.ref_points, room.ref_desc)] * 2
+        room.estimate = lambda *_: next(fits)
+        room.register(picture, [], 10)
+        self.assertEqual(room.reg_info["matches"], 110)
+        np.testing.assert_array_equal(room.registration, first)
+
     def test_game_anchor_survives_sofa_overlap_and_moderate_ankle_confidence(self):
         r, p, h = test_room_engine.GeometryTests().fixture()
         for side, x, y in [("left", 0.2, 0.75), ("right", 0.3, 0.9)]:
