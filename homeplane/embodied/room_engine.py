@@ -7,9 +7,9 @@ import math
 import cv2
 import numpy as np
 
+from homeplane.embodied.calibration_store import CalibrationStore
 from homeplane.embodied.gestures import GestureStabilizer, classify_hand
 from homeplane.embodied.pose_rules import iou
-from homeplane.embodied.calibration_store import CalibrationStore
 
 DEFAULT = {
     "mode": "unconfigured",
@@ -97,6 +97,24 @@ def project(matrix, p):
     if not np.all(np.isfinite(q)) or abs(q[2]) < 1e-7:
         return None
     return [float(q[0] / q[2]), float(q[1] / q[2])]
+
+
+def _project_points(matrix, points):
+    """成批投影背景特征点，沿用单点投影的有效深度范围。"""
+    homogeneous = np.column_stack((points, np.ones(len(points))))
+    mapped = (matrix @ homogeneous[:, :, None])[:, :, 0]
+    mapped[~np.isfinite(mapped).all(axis=1) | (np.abs(mapped[:, 2]) < 1e-7)] = np.nan
+    return mapped[:, :2] / mapped[:, 2:]
+
+
+def _fit_error(matrix, source, target):
+    projected = _project_points(matrix, source)
+    residual = float(np.median(np.linalg.norm(projected - target, axis=1)))
+    # 提前结束匹配只计可投影的点，临界值沿用 math.dist 的舍入。
+    if math.isfinite(residual) and abs(residual - 0.002) > 2 * math.ulp(0.002):
+        return residual, residual < 0.002
+    valid = [math.dist(p, q) for p, q in zip(projected, target) if np.isfinite(p).all()]
+    return residual, bool(valid) and np.median(valid) < 0.002
 
 
 def validate(config):
@@ -299,24 +317,17 @@ class Room:
         best = None
         for ref_pts, ref_desc in [(self.ref_points, self.ref_desc)] + list(reversed(self.keyframes)):
             candidate = self.estimate(pts, desc, ref_pts, ref_desc)
-            if candidate is not None and (best is None or candidate[0] > best[0]):
-                best = candidate
-                n, m, inside, a, b = candidate
-                selected = inside.ravel().astype(bool)
-                # A distributed, low-residual fit is sufficient. Avoid searching every stored
-                # view on each static frame, which otherwise depresses the live frame rate.
-                if (
-                    n >= 100
-                    and n / len(a) > 0.75
-                    and cv2.contourArea(cv2.convexHull(a[selected])) > 0.08
-                    and np.linalg.cond(m) < 1e5
-                ):
-                    residuals = [
-                        math.dist(project(m, p), q)
-                        for p, q in zip(a[selected], b[selected])
-                        if project(m, p) is not None
-                    ]
-                    if residuals and np.median(residuals) < 0.002:
+            if candidate is None or best is not None and candidate[0] <= best[0]:
+                continue
+            best = candidate
+            count, h, inliers, src, dst = candidate
+            residual = None
+            if count >= 100 and count / len(src) > 0.75:
+                selected = inliers.ravel().astype(bool)
+                source = src[selected]
+                if cv2.contourArea(cv2.convexHull(source)) > 0.08 and np.linalg.cond(h) < 1e5:
+                    residual, sufficient = _fit_error(h, source, dst[selected])
+                    if sufficient:
                         break
         if best is None:
             self.reg_info = {
@@ -326,14 +337,13 @@ class Room:
                 "motion": round(motion, 5),
             }
             return
-        count, h, inliers, src, dst = best
         selected = inliers.ravel().astype(bool)
-        residual = float(
-            np.median(
-                [np.linalg.norm(np.array(project(h, p)) - q) for p, q in zip(src[selected], dst[selected])]
-            )
-        )
-        spread = cv2.contourArea(cv2.convexHull(src[selected]))
+        source = src[selected]
+        if residual is None:
+            residual, _ = _fit_error(h, source, dst[selected])
+        if not math.isfinite(residual):
+            raise ValueError("invalid_projection")
+        spread = cv2.contourArea(cv2.convexHull(source))
         drift = max(np.linalg.norm(np.array(project(h, p)) - p) for p in ([0, 0], [1, 0], [1, 1], [0, 1]))
         # Rotation of a fixed PTZ can be compensated with background correspondences.
         # Require distributed inliers; a small patch or person cannot define the room.
@@ -373,10 +383,10 @@ class Room:
             and math.dist(center, self.keyframe_center) > 0.035
             and now - self.keyframe_at > 0.6
         ):
-            canonical = [project(h, p) for p in pts]
-            keep = [i for i, q in enumerate(canonical) if q is not None and all(-3 < v < 4 for v in q)]
-            if len(keep) > 80:
-                self.keyframes.append((np.float32([canonical[i] for i in keep]), desc[keep]))
+            canonical = _project_points(h, pts)
+            keep = ((canonical > -3) & (canonical < 4)).all(axis=1)
+            if np.count_nonzero(keep) > 80:
+                self.keyframes.append((np.float32(canonical[keep]), desc[keep]))
                 self.keyframes = self.keyframes[-16:]
                 self.keyframe_at = now
                 self.keyframe_center = center
