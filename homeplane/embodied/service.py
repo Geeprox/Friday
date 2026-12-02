@@ -582,6 +582,18 @@ class EmbodiedService:
         camera(camera_id)
         if self.closed or not self.configured():raise ValueError('embodied_not_configured')
         if enabled is False:await self.stop_preview(camera_id)
+        if enabled is None and self.process and self.process.returncode is None:
+            try:
+                response = await self._internal_response(f'/api/internal/cameras/{camera_id}/power', timeout=38)
+            except (OSError, httpx.NetworkError, httpx.ConnectTimeout, httpx.RemoteProtocolError):
+                pass  # 工作进程启动时本地接口可能尚未就绪，沿用独立查询。
+            except httpx.HTTPError:
+                raise ValueError('camera_power_unavailable') from None
+            else:
+                if response.status_code == 200:
+                    return response.json()
+                if response.status_code not in (403, 404):
+                    raise ValueError('camera_power_unavailable')
         request=dict(camera=camera_id,action='read' if enabled is None else 'set')
         if enabled is not None:request.update(enabled=enabled,revision=revision,event_id=event_id)
         process=await asyncio.create_subprocess_exec(str(PYTHON),'-B','-m','homeplane.embodied.camera_power',
@@ -628,14 +640,17 @@ class EmbodiedService:
         finally:
             if process.returncode is None:process.kill();await process.wait()
 
+    async def _internal_response(self, path, body=None, *, timeout):
+        return await self.client.request(
+            "GET" if body is None else "POST", self._url(path), json=body,
+            headers={"Origin": f"http://127.0.0.1:{int(configuration()['viewer_port'])}",
+                     "X-Friday-Worker": (PRIVATE / "control-key").read_text().strip()}, timeout=timeout)
+
     async def _identity_request(self, path, body=None):
         if not self.process or self.process.returncode is not None:
             raise ValueError("identity_not_running")
         try:
-            response = await self.client.request(
-                "GET" if body is None else "POST", self._url(path), json=body,
-                headers={"Origin": f"http://127.0.0.1:{int(configuration()['viewer_port'])}",
-                         "X-Friday-Worker": (PRIVATE / "control-key").read_text().strip()}, timeout=8)
+            response = await self._internal_response(path, body, timeout=8)
             if response.status_code != 200:
                 raise ValueError(response.json().get("detail", "identity_enrollment_unavailable"))
             return response.json()

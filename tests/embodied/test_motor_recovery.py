@@ -165,6 +165,105 @@ def primary_scope():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['uncontended', 'closed', 'failed', 'cancelled'])
+async def test_shutter_read_between_registration_and_dispatch(outcome):
+    from homeplane.embodied.room_session import RegistrationLock
+
+    scope, sent = primary_scope()
+    lock = scope['room_lock'] = RegistrationLock()
+    first, second = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    async def read_shutter(_):
+        reads.append(lock.locked())
+        if len(reads) == 1:
+            first.set()
+            return True
+        second.set()
+        if outcome == 'failed':
+            raise TimeoutError('read_timeout')
+        if outcome == 'cancelled':
+            await asyncio.Future()
+        return False
+
+    scope['camera_is_open'] = read_shutter
+    if outcome == 'uncontended':
+        assert (await scope['motor_step']('left'))['native_code'] == 0
+        assert reads == [False] and len(sent) == 1
+        return
+
+    await lock.acquire()
+    task = asyncio.create_task(scope['motor_step']('left'))
+    await first.wait()
+    lock.release()
+    await asyncio.wait_for(second.wait(), 1)
+    if outcome == 'cancelled':
+        task.cancel()
+    error = {'failed': TimeoutError, 'closed': RuntimeError, 'cancelled': asyncio.CancelledError}[outcome]
+    with pytest.raises(error):
+        await task
+    assert reads == [True, True] and not sent and not scope['motor_waiters'] and not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_shutter_closed_while_a_woken_registration_waiter_is_cancelled():
+    from homeplane.embodied.room_session import RegistrationLock
+
+    scope, sent = primary_scope()
+    lock = scope['room_lock'] = RegistrationLock()
+    assert await lock.acquire() is True
+    queued = asyncio.Event()
+    opened = [True]
+    reads = []
+
+    async def register():
+        queued.set()
+        async with lock:
+            pytest.fail('等待配准的任务已被取消')
+
+    async def read_shutter(_):
+        reads.append(opened[0])
+        if len(reads) == 1:
+            asyncio.get_running_loop().call_soon(opened.__setitem__, 0, False)
+        return opened[0]
+
+    scope['camera_is_open'] = read_shutter
+    predecessor = asyncio.create_task(register())
+    await queued.wait()
+    lock.release()
+    predecessor.cancel()
+    assert not lock.locked()
+    try:
+        with pytest.raises(RuntimeError, match='privacy_shutter_closed'):
+            await scope['motor_step']('left')
+        assert reads == [True, False] and not sent
+    finally:
+        await asyncio.gather(predecessor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_registration_lock_detects_a_queued_handoff_even_when_currently_unlocked():
+    from homeplane.embodied.room_session import RegistrationLock
+
+    lock = RegistrationLock()
+    await lock.acquire()
+    waiting = asyncio.Event()
+
+    async def first_waiter():
+        waiting.set()
+        async with lock as immediate:
+            assert not immediate
+
+    queued = asyncio.create_task(first_waiter())
+    await waiting.wait()
+    lock.release()
+    assert not lock.locked()
+    async with lock as immediate:
+        assert not immediate
+    await queued
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['tracking', 'post_move', 'decision'])
 async def test_primary_revalidates_actual_inputs_after_waiting(change):
     scope, sent = primary_scope()

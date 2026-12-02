@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import marshal
 import os
+import stat
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent
@@ -14,15 +17,30 @@ MODELS = DATA / "models"
 PYTHON = DATA / "runtime/bin/python"
 VISION = DATA / "bin/friday-vision"
 SOCKETS = DATA / "bin/camera-sockets.dylib"
+_configuration_cache = None
 
 
 def configuration():
-    path = PRIVATE / "config.json"
-    if path.is_symlink() or path.stat().st_mode & 0o077:
-        raise ValueError("invalid_config")
-    value = json.loads(path.read_text())
+    global _configuration_cache
+    try:
+        fd = os.open(PRIVATE / "config.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("invalid_config") from error
+        raise
+    with os.fdopen(fd) as stream:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise ValueError("invalid_config")
+        content = stream.read()
+    # 每次核对实际内容，包含原地等长改写。内存快照只来自已校验的 JSON，各调用者可独立修改。
+    cached = _configuration_cache
+    if cached is not None and content == cached[0]:
+        return marshal.loads(cached[1])
+    value = json.loads(content)
     if value.get("version") != 1 or not 1 <= len(value.get("cameras", [])) <= 8:
         raise ValueError("invalid_config")
+    _configuration_cache = content, marshal.dumps(value)
     return value
 
 

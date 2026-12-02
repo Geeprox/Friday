@@ -5,6 +5,50 @@ from homeplane.embodied.camera_power import PowerController
 SELECTED={'id':'cam_aaaaaaaaaa','device':{'did':'synthetic-registered-device'}}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['hot', 'worker_starts', 'worker_crashed', 'sdk_error', 'write'])
+async def test_power_uses_existing_worker_only_for_readback(monkeypatch, case):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from homeplane.embodied import service
+
+    owner = service.EmbodiedService()
+    owner.process = SimpleNamespace(returncode=None)
+    monkeypatch.setattr(service, 'camera', lambda _: SELECTED)
+    monkeypatch.setattr(owner, 'configured', lambda: True)
+    readback = dict(camera=SELECTED['id'], enabled=True, revision='a' * 64)
+    status = {'hot': 200, 'worker_starts': 404, 'sdk_error': 409}.get(case, 200)
+    warm = AsyncMock(return_value=httpx.Response(status, json=readback))
+    if case == 'worker_crashed':
+        warm.side_effect = httpx.RemoteProtocolError('worker_gone')
+    monkeypatch.setattr(owner, '_internal_response', warm)
+    child = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(json.dumps(readback).encode(), None)))
+    spawn = AsyncMock(return_value=child)
+    monkeypatch.setattr(service.asyncio, 'create_subprocess_exec', spawn)
+    try:
+        options = dict(enabled=True, revision='a' * 64, event_id='test') if case == 'write' else {}
+        if case == 'sdk_error':
+            with pytest.raises(ValueError, match='camera_power_unavailable'):
+                await owner.camera_power(SELECTED['id'])
+        else:
+            assert await owner.camera_power(SELECTED['id'], **options) == readback
+        if case in ('worker_starts', 'worker_crashed', 'write'):
+            assert spawn.await_count == 1
+            payload = json.loads(child.communicate.await_args.args[0])
+            assert payload == dict(camera=SELECTED['id'], action='set' if options else 'read', **options)
+        else:
+            spawn.assert_not_awaited()
+        if case == 'write':
+            warm.assert_not_awaited()
+        else:
+            warm.assert_awaited_once_with('/api/internal/cameras/cam_aaaaaaaaaa/power', timeout=38)
+    finally:
+        await owner.client.aclose()
+
+
 class IO:
     def __init__(self):self.enabled=False;self.writes=[];self.fail=False
     async def read(self):return self.enabled

@@ -202,7 +202,7 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
 
     @router.get("/api/embodied/status")
     async def status():
-        return await service.status()
+        return JSONResponse(await service.status())
 
     @router.post('/api/embodied/practice/start')
     async def practice_start(request: PracticeStart):
