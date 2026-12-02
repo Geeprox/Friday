@@ -6,6 +6,7 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 
 import httpx
@@ -40,8 +41,6 @@ from .archive_contracts import (
     ArchivePlaybackRequest,
     ArchiveResolution,
     ArchiveResolveRequest,
-    ArchiveSegmentRef,
-    ArchiveTimeRange,
 )
 from .archive_index import ArchiveIndex
 from .archive_playback import ArchivePlayer
@@ -54,13 +53,13 @@ from .arl_rule_planning import (
     RuleAnalysisResult,
     RuleAnalysisReview,
 )
+from .console_schemas import API_MODELS
 from .contracts import ActionRequest, ActionTrace, Event, Snapshot
 from .core import HomeCore
 from .core_rule_contracts import (
     CoreRuleApproval,
     CoreRulePlan,
     CoreRuleProposal,
-    CoreRuleRecord,
     CoreRuleRun,
 )
 from .core_rules import CoreRuleRuntime, CoreRules
@@ -118,6 +117,23 @@ from .simulator import Simulator
 from .store import TraceStore
 
 SNAPSHOT_TIMEOUT_SECONDS = 5
+
+
+@cache
+def public_contracts_json() -> bytes:
+    """静态模型随进程版本固定，缓存编码后的字节，让 HTTP 中间件逐请求设置响应头。"""
+    models = {name: model.model_json_schema() for name, model in API_MODELS.items()}
+    return JSONResponse({"schema_version": 1, **models}).body
+
+
+@cache
+def query_contract_fields():
+    return {
+        "request": HomeQuery.model_json_schema(),
+        "result": HomeQueryResult.model_json_schema(),
+        "arl_proposal": arl_query_descriptor(),
+        "registered_in_arl": False,
+    }
 
 
 class GeekCredential(BaseModel):
@@ -671,13 +687,8 @@ def create_app(
 
     @app.get("/api/query/contracts")
     async def query_contracts():
-        return {
-            "request": HomeQuery.model_json_schema(),
-            "result": HomeQueryResult.model_json_schema(),
-            "arl_proposal": arl_query_descriptor(),
-            "registered_in_arl": False,
-            "consumer_adoption": query_adoption.status() if query_adoption else HomeQueryAdoption.unconfigured_status(),
-        }
+        adoption = query_adoption.status() if query_adoption else HomeQueryAdoption.unconfigured_status()
+        return JSONResponse({**query_contract_fields(), "consumer_adoption": adoption})
 
     @app.post("/api/query", response_model=HomeQueryResult)
     async def household_query(request: HomeQuery):
@@ -703,52 +714,7 @@ def create_app(
 
     @app.get("/api/contracts")
     async def contracts():
-        return {
-            "schema_version": 1,
-            "snapshot": Snapshot.model_json_schema(),
-            "action_request": ActionRequest.model_json_schema(),
-            "action_trace": ActionTrace.model_json_schema(),
-            "light_plan_request": LightPlanRequest.model_json_schema(),
-            "light_execution_trace": LightExecutionTrace.model_json_schema(),
-            "device_plan_request": DevicePlanRequest.model_json_schema(),
-            "geek_session_status": GeekSessionView.model_json_schema(),
-            "geek_inventory": GeekInventoryView.model_json_schema(),
-            "media_probe_request": MediaProbeRequest.model_json_schema(),
-            "media_probe_result": MediaProbeResult.model_json_schema(),
-            "measurement_edit": EditMeasurement.model_json_schema(),
-            "measurement_exclude": ExcludeMeasurement.model_json_schema(),
-            "measurement_change": MeasurementChange.model_json_schema(),
-            "measurement_settings": MeasurementSettingsView.model_json_schema(),
-            "measurement_group": EditMeasurementGroup.model_json_schema(),
-            "calibration_preview_request": PreviewRelativeCalibration.model_json_schema(),
-            "calibration_preview": CalibrationPreview.model_json_schema(),
-            "calibration_approval": ApproveRelativeCalibration.model_json_schema(),
-            "rule_ir": RuleIR.model_json_schema(),
-            "rule_compilation": RuleCompilation.model_json_schema(),
-            "rule_deployment": RuleDeployment.model_json_schema(),
-            "rule_run": RuleRun.model_json_schema(),
-            "rule_text_request": RuleTextRequest.model_json_schema(),
-            "rule_text_context": RuleTextContext.model_json_schema(),
-            "rule_text_result": RuleTextResult.model_json_schema(),
-            "core_rule_proposal": CoreRuleProposal.model_json_schema(),
-            "core_rule_plan": CoreRulePlan.model_json_schema(),
-            "core_rule_record": CoreRuleRecord.model_json_schema(),
-            "core_rule_approval": CoreRuleApproval.model_json_schema(),
-            "core_rule_run": CoreRuleRun.model_json_schema(),
-            "rule_analysis_request": RuleAnalysisRequest.model_json_schema(),
-            "rule_analysis_context": RuleAnalysisContext.model_json_schema(),
-            "rule_analysis_review": RuleAnalysisReview.model_json_schema(),
-            "rule_analysis_approval": RuleAnalysisApproval.model_json_schema(),
-            "rule_analysis_result": RuleAnalysisResult.model_json_schema(),
-            "archive_time_range": ArchiveTimeRange.model_json_schema(),
-            "archive_camera_edit": ArchiveCameraEdit.model_json_schema(),
-            "archive_resolve_request": ArchiveResolveRequest.model_json_schema(),
-            "archive_segment_ref": ArchiveSegmentRef.model_json_schema(),
-            "archive_resolution": ArchiveResolution.model_json_schema(),
-            "archive_playback_request": ArchivePlaybackRequest.model_json_schema(),
-            "archive_playback_plan": ArchivePlaybackPlan.model_json_schema(),
-            "archive_playback_cancel": ArchivePlaybackCancel.model_json_schema(),
-        }
+        return Response(public_contracts_json(), media_type="application/json")
 
     @app.get("/api/rules/core/context")
     async def core_rule_context():

@@ -1,3 +1,4 @@
+import {decodeBase64} from './base64-bytes.js';
 import {mountCameraConnection} from './camera-connection.js';
 import {mountConnectionSetup,mountCameraSetup} from './connection-setup.js';
 import {mainDeviceControls} from './device-controls.js';
@@ -385,7 +386,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
     if(!pickerIsCurrent(entry)||entry.read!==read||report.intent_revision!==entry.revision)return;
     if(report.status==='waiting'){setStatus('等'+kindNames[entry.kind]+'入镜');return;}
     if(report.status!=='ready'||!validTargetView(report))throw Error('invalid_target_view');
-    const bytes=Uint8Array.from(atob(report.jpeg),value=>value.charCodeAt(0));
+    const bytes=decodeBase64(report.jpeg);
     const bitmap=await createImageBitmap(new Blob([bytes],{type:'image/jpeg'}));
     try{
      if(!pickerIsCurrent(entry)||entry.read!==read||document.hidden)return;

@@ -23,6 +23,8 @@ Python 依赖边界由 `uv run --no-sync python scripts/check_architecture.py` �
 [架构治理](architecture-governance.md)记录。
 
 控制台、家庭资料和文件管家的 Schema 导出共用 `homeplane/schema_export.py`。
+控制台的 HTTP 契约和 CLI 导出使用 `homeplane/console_schemas.py` 中的模型列表。
+服务在进程内复用固定的模型描述。查询契约每次请求都从当前应用读取消费方绑定状态。
 用 `tests/test_schema_exports.py` 复现现有三个入口并检查已跟踪结果。历史差异由该测试列出；
 同步时核对公开文件的消费方和兼容版本，然后撤掉已解除的记录。
 

@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .contracts import ActionRequest, ActionTrace, Snapshot
 from .simulator import Simulator
 
 
@@ -107,79 +106,9 @@ def main():
         runtime = ARLRuntime(lambda: Path(settings.config.arl_home) if settings.config.arl_home else DEFAULT_HOME)
         print(json.dumps({**readiness(adapter), "arl": asyncio.run(runtime.status())}, ensure_ascii=False, indent=2))
     elif args.command == "schema":
-        from .action_contracts import (
-            DevicePlanRequest,
-            HomeDeviceAuthority,
-            LightAuthority,
-            LightExecutionTrace,
-            LightPlanRequest,
-        )
-        from .archive_contracts import (
-            ArchiveCameraEdit,
-            ArchivePlaybackCancel,
-            ArchivePlaybackPlan,
-            ArchivePlaybackRequest,
-            ArchiveResolution,
-            ArchiveResolveRequest,
-            ArchiveSegmentRef,
-            ArchiveTimeRange,
-        )
-        from .arl_rule_planning import (
-            RuleAnalysisApproval,
-            RuleAnalysisContext,
-            RuleAnalysisRequest,
-            RuleAnalysisResult,
-            RuleAnalysisReview,
-        )
-        from .contracts import PhysicalDevice
-        from .core_rule_contracts import CoreRuleApproval, CoreRulePlan, CoreRuleProposal, CoreRuleRecord, CoreRuleRun
-        from .diagnostics import DiagnosticsExportRequest, DiagnosticsPolicy, DiagnosticsReport
-        from .geek_contracts import BackgroundRequest, ConnectionIntent, GeekInventoryView, GeekSessionView
-        from .measurement_settings_contracts import (
-            ApproveRelativeCalibration,
-            CalibrationPreview,
-            EditMeasurement,
-            EditMeasurementGroup,
-            ExcludeMeasurement,
-            MeasurementChange,
-            MeasurementSettingsView,
-            PreviewRelativeCalibration,
-        )
-        from .media_contracts import MediaProbeRequest, MediaProbeResult
-        from .query_contracts import HomeQuery, HomeQueryResult
-        from .rule_contracts import ModeLease, RuleCompilation, RuleEvaluation, RuleIR, RuleTrial
-        from .rule_deployment import (
-            ManagedRuleRecord,
-            RemoveRuleAction,
-            RuleApproval,
-            RuleDeployment,
-            RulePlanRef,
-        )
-        from .rule_runtime import RuleRun
-        from .rule_text import RuleTextContext, RuleTextRequest, RuleTextResult
-        from .schema_export import write_schemas
+        from .console_schemas import export_console_schemas
 
-        aliases = {
-            "GeekBackgroundRequest": BackgroundRequest,
-            "GeekConnectionIntent": ConnectionIntent,
-            "GeekSessionStatus": GeekSessionView,
-            "GeekInventory": GeekInventoryView,
-        }
-        models = (
-            MediaProbeRequest, MediaProbeResult, DiagnosticsExportRequest, DiagnosticsPolicy, DiagnosticsReport,
-            Snapshot, ActionRequest, ActionTrace, PhysicalDevice, LightPlanRequest, LightExecutionTrace, LightAuthority,
-            ArchiveCameraEdit, ArchiveResolution, ArchiveResolveRequest, ArchiveSegmentRef, ArchiveTimeRange,
-            ArchivePlaybackCancel, ArchivePlaybackPlan, ArchivePlaybackRequest,
-            DevicePlanRequest, HomeDeviceAuthority,
-            RuleIR, RuleCompilation, RuleEvaluation, ModeLease, RuleTrial, ManagedRuleRecord,
-            RemoveRuleAction, RuleApproval, RuleDeployment, RulePlanRef, RuleRun, HomeQuery, HomeQueryResult,
-            EditMeasurement, ExcludeMeasurement, MeasurementChange, MeasurementSettingsView,
-            EditMeasurementGroup, PreviewRelativeCalibration, CalibrationPreview, ApproveRelativeCalibration,
-            RuleTextContext, RuleTextRequest, RuleTextResult,
-            RuleAnalysisApproval, RuleAnalysisContext, RuleAnalysisRequest, RuleAnalysisResult, RuleAnalysisReview,
-            CoreRuleApproval, CoreRulePlan, CoreRuleProposal, CoreRuleRecord, CoreRuleRun,
-        )
-        write_schemas("schemas", {**aliases, **{model.__name__: model for model in models}})
+        export_console_schemas("schemas")
     else:
         async def run():
             try:

@@ -4,7 +4,7 @@ import asyncio
 import time
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # 只允许在唤醒与设备动作之前明确放弃的语句转交另一路。
 RETRY_OTHER_MIC = object()
@@ -22,6 +22,7 @@ class Utterance:
     ended: float
     level: float
     wake_only: bool = False
+    offered_at: float = 0.0
 
 
 @dataclass(slots=True)
@@ -106,13 +107,19 @@ class VoiceRouting:
             candidates, except_window = active.alternates, active.window
         if self._duplicates(item, now, except_window=except_window):
             return False
+        loop = asyncio.get_running_loop()
+        offered_at = loop.time()
         previous = candidates.get(camera)
-        if (item.wake_only and previous and not previous[1].wake_only
-                and self._eligible(*previous, now, except_window=except_window)):
-            return False
+        if previous and self._eligible(*previous, now, except_window=except_window):
+            prior_service, prior = previous
+            if item.wake_only and not prior.wake_only:
+                return False
+            if (prior_service is service and prior.epoch == item.epoch and prior.source == item.source
+                    and overlaps((prior.started, prior.ended), (item.started, item.ended))):
+                offered_at = prior.offered_at
+        item = replace(item, offered_at=offered_at)
         candidates[camera] = (service, item)
-        asyncio.get_running_loop().call_later(
-            self.START_LIMIT - (now - item.captured), self._expire, camera, item.captured)
+        loop.call_later(self.START_LIMIT - (now - item.captured), self._expire, camera, item.captured)
         if self.task is None:
             self.task = asyncio.create_task(self._dispatch(), name='friday-voice-routing')
         return True
@@ -127,12 +134,19 @@ class VoiceRouting:
             if candidate is not None and candidate[1].captured == captured:
                 active.alternates.pop(camera)
 
-    def _select(self, now):
-        fresh = [(service, item) for service, item in self.pending.values()
-                 if self._eligible(service, item, now)]
-        self.pending.clear()
+    def _select(self, now, scheduler_now):
+        delay = min(item.offered_at for _, item in self.pending.values()) + self.COLLECT_SECONDS - scheduler_now
+        if delay > 0:
+            return delay, None
+        fresh, later = [], {}
+        for camera, (service, item) in self.pending.items():
+            if self._eligible(service, item, now):
+                fresh.append((service, item))
+            elif item.offered_at + self.COLLECT_SECONDS > scheduler_now:
+                later[camera] = (service, item)
         if not fresh:
-            return None
+            self.pending = later
+            return 0, None
         _, first = min(fresh, key=lambda row: (row[1].started, row[0].camera_id))
         window = first.started, first.ended
         candidates = []
@@ -140,20 +154,28 @@ class VoiceRouting:
             if overlaps(window, (item.started, item.ended)):
                 candidates.append((service, item))
             else:
-                self.pending[service.camera_id] = (service, item)
+                later[service.camera_id] = (service, item)
+        # 收集窗口从首份语音段入队计时，可以和前一次识别并行。
+        delay = min(item.offered_at for _, item in candidates) + self.COLLECT_SECONDS - scheduler_now
+        if delay > 0:
+            return delay, None
+        self.pending = later
         # 仅可识别唤醒词的短片段不能抢占同一句的完整语音。
         # 注视只在收音证据接近时加权，入镜本身不影响录入资格。
         service, item = max(candidates, key=_priority)
         window = min(item.started for _, item in candidates), max(item.ended for _, item in candidates)
         alternates = {other.camera_id: (other, audio) for other, audio in candidates
                       if other.camera_id != service.camera_id}
-        return service, item, _ActiveUtterance(service.camera_id, window, not item.wake_only, alternates)
+        return 0, (service, item, _ActiveUtterance(service.camera_id, window, not item.wake_only, alternates))
 
     async def _dispatch(self):
+        scheduler = asyncio.get_running_loop().time
         try:
             while self.pending:
-                await asyncio.sleep(self.COLLECT_SECONDS)
-                selection = self._select(self.clock())
+                delay, selection = self._select(self.clock(), scheduler())
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    continue
                 if selection is None:
                     continue
                 service, item, active = selection

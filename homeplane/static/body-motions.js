@@ -1,3 +1,5 @@
+import {decodeBase64} from './base64-bytes.js';
+
 /* MakeHuman CC0 continuous surface; Desk Break MIT skeletal motion.
  * Notices and exact adaptations live in motion-art/body/provenance.json.
  * A single renderer draws the visible tutorials; individual tiles are 2D copies.
@@ -122,7 +124,7 @@ function fail(){failed=true;if(raf)cancelAnimationFrame(raf);raf=null;for(const 
 function prepare(item){
   void load().then(data=> {
     if(!tiles.has(item)||reduced?.matches)return;
-    if(!renderer){atlas=document.createElement('canvas');renderer=data.adapter.createBodyRenderer(data.THREE,atlas,data.model,{pixelRatio:ratio,outlineWidth:.010});atlas.addEventListener('webglcontextlost',fail);}
+    if(!renderer){atlas=document.createElement('canvas');renderer=data.adapter.createBodyRenderer(data.THREE,atlas,data.model,{pixelRatio:ratio,outlineWidth:.010,decodeBase64});atlas.addEventListener('webglcontextlost',fail);}
     item.dirty=true;paint(performance.now());schedule();
   }).catch(fail);
 }

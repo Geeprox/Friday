@@ -983,6 +983,8 @@ def test_owner_api_composition_reuses_existing_core_and_event_loop(tmp_path, mon
         report = client.portal.call(lambda: app.state.query_adoption.read(arguments, deadline=time.monotonic()+1))
         assert report["items"] and report["simulated"]
         assert report["permission_scope"]["subject"] == "mio"
+        client.portal.call(app.state.query_adoption.close)
+        assert client.get("/api/query/contracts").json()["consumer_adoption"]["lifecycle"] == "closed"
     assert app.state.query_adoption.closed and app.state.queries.closed
 
 

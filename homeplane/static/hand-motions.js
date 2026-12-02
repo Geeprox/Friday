@@ -1,3 +1,5 @@
+import {decodeBase64} from './base64-bytes.js';
+
 /* User-approved Godot XR Tools hand model/poses. Notices in motion-art/godot-xr.
  * Visible tutorials share one WebGL context and one clock. Each tile keeps a
  * 2D copy; hidden, paused and reduced-motion tiles need no animation loop.
@@ -20,7 +22,7 @@ function schedule(){if(!raf&&!document.hidden&&[...tiles].some(canAnimate)&&!fai
 function ensureRenderer(data){
  if(renderer)return;
  atlas=document.createElement('canvas');
- renderer=data.adapter.createHandRenderer(data.THREE,atlas,data.model,data.poses,{pixelRatio:ratio});
+ renderer=data.adapter.createHandRenderer(data.THREE,atlas,data.model,data.poses,{pixelRatio:ratio,decodeBase64});
  atlas.addEventListener('webglcontextlost',fail);
 }
 function paint(at,initial=false){

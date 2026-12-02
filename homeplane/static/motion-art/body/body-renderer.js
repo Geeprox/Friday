@@ -4,8 +4,9 @@
  * explicitly Friday-authored MIT candidates, Copyright (c) 2026 Friday contributors.
  * See provenance.json and authored-poses.json for exact sources and adaptations.
  * Inject existing Three; one context, no owned RAF or timer. */
-export function createBodyRenderer(THREE,canvas,model,{pixelRatio=1.5,yaw=20,outlineWidth=.010}={}){
- const buffers=model.buffers.map(b=>Uint8Array.from(atob(b.uri.split(',')[1]),c=>c.charCodeAt(0)).buffer),types={5121:Uint8Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array},dims={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT4:16},memo=new Map();
+const standaloneDecode = encoded => Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+export function createBodyRenderer(THREE,canvas,model,{pixelRatio=1.5,yaw=20,outlineWidth=.010,decodeBase64=standaloneDecode}={}){
+ const buffers=model.buffers.map(b=>decodeBase64(b.uri.split(',')[1]).buffer),types={5121:Uint8Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array},dims={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT4:16},memo=new Map();
  function read(i){if(memo.has(i))return memo.get(i);const a=model.accessors[i],v=model.bufferViews[a.bufferView],T=types[a.componentType],offset=(v.byteOffset||0)+(a.byteOffset||0);if(v.byteStride)throw Error('Unsupported interleaved body accessor');const data=new T(buffers[v.buffer].slice(offset,offset+a.count*dims[a.type]*T.BYTES_PER_ELEMENT));memo.set(i,data);return data;}
  const attrs={position:[],normal:[],skinIndex:[],skinWeight:[],outlineMask:[],color:[]},indices=[];let base=0;
  for(const p of model.meshes[0].primitives){const position=read(p.attributes.POSITION),color=new THREE.Color(p.extras?.fill||0xffffff),colors=new Float32Array(position.length);for(let i=0;i<position.length;i+=3){colors[i]=color.r;colors[i+1]=color.g;colors[i+2]=color.b;}attrs.color.push(colors);for(const[gltf,key]of[['POSITION','position'],['NORMAL','normal'],['JOINTS_0','skinIndex'],['WEIGHTS_0','skinWeight']])attrs[key].push(read(p.attributes[gltf]));attrs.outlineMask.push(p.attributes._OUTLINE_MASK!==undefined?read(p.attributes._OUTLINE_MASK):new Float32Array(position.length/3).fill(1));for(const index of read(p.indices))indices.push(base+index);base+=position.length/3;}

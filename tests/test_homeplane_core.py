@@ -190,6 +190,38 @@ def test_bounded_trace_retention(tmp_path):
     store.close()
 
 
+def test_retention_expires_old_reports_before_counting_and_preserves_pending(tmp_path):
+    now = datetime.now(UTC)
+    recent = now.isoformat()
+    expired = (now - timedelta(days=14)).isoformat()
+    store = TraceStore(tmp_path / "actions.sqlite", max_rows=2, wall_now=lambda: now)
+    try:
+        with store.connection:
+            for key, created, status in (
+                ("in_flight", expired, "sent"), ("done1", recent, "completed"),
+                ("done2", recent, "completed"), ("waiting", recent, "accepted"),
+                ("old_report_arrived_last", expired, "completed"),
+            ):
+                store.connection.execute("INSERT INTO light_actions VALUES (?,?,?,?,?)",
+                                         (key, key, created, status, "{}"))
+        store.prune()
+        assert {r[0] for r in store.connection.execute("SELECT id FROM light_actions")} == {
+            "in_flight", "done2", "waiting",
+        }
+        with store.connection:
+            store.connection.executemany("INSERT INTO events VALUES (?,?,?)",
+                                         ((key, recent, "{}") for key in ("first", "second", None)))
+        store.prune()
+        assert store.connection.execute("SELECT id FROM events ORDER BY rowid").fetchall() == [
+            ("first",), ("second",), (None,),
+        ]
+        store.max_rows = 0
+        store.prune()
+        assert not store.connection.execute("SELECT id FROM events").fetchall()
+    finally:
+        store.close()
+
+
 def test_invalid_payload_never_enters_journal(client):
     version = client.get('/api/snapshot').json()['version']
     for desired in ({'brightness': True}, {'token': 'test-secret'}, {'power': {'nested': 'bad'}}):

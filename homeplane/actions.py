@@ -152,22 +152,19 @@ class ActionController:
         if isinstance(authority, HomeDeviceAuthority):
             if not adapter.health().get("registry_available"):
                 return []
+            registered = {
+                (function_id, binding.external_id)
+                for device in snapshot.devices if device.category == "device" and not device.simulated
+                for binding in device.bindings if binding.source == "ha-device-registry"
+                for function_id in device.function_ids
+            }
+            allowed = None if authority.external_entity_ids is None else set(authority.external_entity_ids)
             return [
                 e.id
                 for e in snapshot.entities
-                if bindings(e)
-                and (authority.external_entity_ids is None
-                     or bindings(e)[0] in authority.external_entity_ids)
-                and any(
-                    d.category == "device"
-                    and not d.simulated
-                    and e.id in d.function_ids
-                    and any(
-                        b.source == "ha-device-registry" and b.external_id == bindings(e)[1]
-                        for b in d.bindings
-                    )
-                    for d in snapshot.devices
-                )
+                if (bound := bindings(e))
+                and (allowed is None or bound[0] in allowed)
+                and (e.id, bound[1]) in registered
                 and admitted_capabilities(adapter, e, authority)
             ]
         entity = next((e for e in snapshot.entities if e.id == authority.target), None)
@@ -184,10 +181,16 @@ class ActionController:
 
     def decorate(self, snapshot):
         targets = self.targets(snapshot)
+        target_ids = set(targets)
+        device_capabilities = [{} for _ in snapshot.devices]
+        devices_by_function = {}
+        for device, capabilities in zip(snapshot.devices, device_capabilities, strict=True):
+            for function_id in set(device.function_ids):
+                devices_by_function.setdefault(function_id, []).append(capabilities)
         entities = []
         authority, _ = self.authority()
         for entity in snapshot.entities:
-            if entity.id in targets:
+            if entity.id in target_ids:
                 caps = [c for c in entity.capabilities if c.name not in OPERATIONS]
                 # 1 is the API's numeric bound, NOT a verified hardware minimum.
                 if isinstance(authority, HomeDeviceAuthority):
@@ -205,12 +208,14 @@ class ActionController:
                     )
                 entity = entity.model_copy(update={"capabilities": caps})
             entities.append(entity)
-        devices = []
-        for device in snapshot.devices:
-            caps = {
-                (c.name, c.access): c for e in entities if e.id in device.function_ids for c in e.capabilities
-            }
-            devices.append(device.model_copy(update={"capabilities": list(caps.values())}))
+            # 按原实体顺序合并，同一能力由最后一个匹配功能提供。
+            for capabilities in devices_by_function.get(entity.id, ()):
+                for capability in entity.capabilities:
+                    capabilities[capability.name, capability.access] = capability
+        devices = [
+            device.model_copy(update={"capabilities": list(capabilities.values())})
+            for device, capabilities in zip(snapshot.devices, device_capabilities, strict=True)
+        ]
         return snapshot.model_copy(
             update={"entities": entities, "devices": devices, "action_targets": targets}
         )

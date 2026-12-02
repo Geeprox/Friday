@@ -11,6 +11,7 @@ _FILES.update({name:_HERE/'static/game-art'/name for name in
                 'tennis-near-v1.png','tennis-far-v1.png','beam-glade.webp','beam-fluff.webp')})
 _FILES.update({'friday-icon.png':_SHARED/'brand/friday.png',
                'body-motions.js':_SHARED/'body-motions.js',
+               'base64-bytes.js':_SHARED/'base64-bytes.js',
                'beam-pose.svg':_SHARED/'games-art/beam-pose.svg'})
 _FILES.update({'vendor/'+name:_SHARED/'vendor'/name for name in ('three.module.js','three.core.js')})
 _FILES.update({'motion-art/body/'+name:_SHARED/'motion-art/body'/name for name in ('body.gltf','body-renderer.js')})

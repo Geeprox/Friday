@@ -1,5 +1,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
-const source=fs.readFileSync('homeplane/static/werewolf-camera-view.js','utf8').replace('export function mountSeatCamera','function mountSeatCamera');
+const source=fs.readFileSync('homeplane/static/werewolf-camera-view.js','utf8').replace(/^import .*;$/gm,'').replace('export function mountSeatCamera','function mountSeatCamera');
+let decodeBase64;
+test.before(async()=>{({decodeBase64}=await import('../homeplane/static/base64-bytes.js'));});
 const settle=()=>new Promise(setImmediate),all=n=>[n,...n.children.flatMap(all)];
 const photo=()=>({available:true,camera:'cam_1234567890',session:'SYNTHETIC-camera',ttl_ms:980,width:640,height:360,jpeg:Buffer.from('SYNTHETIC-codec-input').toString('base64'),people:[{track:7,box:{x:.1,y:.2,w:.3,h:.6}}]});
 const key=track=>({camera:'cam_1234567890',session:'SYNTHETIC-camera',track});
@@ -17,7 +19,7 @@ function harness(){
  const document={hidden:false,createElement:tag=>new Element(tag),addEventListener:(k,v)=>events.set(k,v),removeEventListener:k=>events.delete(k)};
  const setTimeout=(fn,delay)=>{const n=++id;timers.set(n,{fn,at:now+delay});return n;},clearTimeout=id=>timers.delete(id);
  const context=vm.createContext({document,console,AbortController,performance:{now:()=>now},setTimeout,clearTimeout,Uint8Array,Blob,
-  atob:s=>Buffer.from(s,'base64').toString('binary'),
+  decodeBase64,
   createImageBitmap:async blob=>{if(decode)return decode(blob);return{width:nextPhoto.width,height:nextPhoto.height,close(){closed++;}};}});
  vm.runInContext(source,context);
  const section=new Element('section'),heading=new Element('div');section.append(heading);
@@ -73,6 +75,14 @@ test('page hiding clears the picture and aborts its read; a late response cannot
 test('a codec size mismatch cannot put numbers on the wrong image',async()=>{
  const h=harness();let closed=0;h.decode(async()=>({width:360,height:640,close(){closed++;}}));h.button('显示画面').onclick();await settle();
  assert.equal(h.frame().hidden,true);assert.equal(h.draws.length,0);assert.deepEqual(h.labels(),[]);assert.equal(h.view.candidates([key(7)]).length,0);assert.equal(closed,1);h.view.dispose();
+});
+
+test('错误 Base64 后自动重试，并显示下一张有效画面和编号',async()=>{
+ const h=harness();h.setPhoto({...photo(),jpeg:'%%%invalid!'});
+ h.button('显示画面').onclick();await settle();
+ assert.equal(h.frame().hidden,true);assert.equal(h.draws.length,0);assert.deepEqual(h.labels(),[]);
+ h.setPhoto(photo());await h.advance(400);
+ assert.equal(h.requests.length,2);assert.equal(h.frame().hidden,false);assert.deepEqual(h.labels(),[7]);h.view.dispose();
 });
 
 test('an unavailable source and a changed source each clear the original correspondence',async()=>{

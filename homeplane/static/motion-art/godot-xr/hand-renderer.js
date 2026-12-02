@@ -3,8 +3,9 @@
  * Inject the app's existing Three r180 module. One canvas / renderer; no RAF.
  * Caller supplies visibility/reduced-motion policy and a <=24fps shared clock.
  */
-export function createHandRenderer(THREE,canvas,model,poses,{pixelRatio=1.5,outlineWidth=.0016,yaw=35,side=1}={}){
- const buffers=model.buffers.map(b=>Uint8Array.from(atob(b.uri.split(',')[1]),c=>c.charCodeAt(0)).buffer),types={5121:Uint8Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array},sizes={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT4:16};
+const standaloneDecode = encoded => Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+export function createHandRenderer(THREE,canvas,model,poses,{pixelRatio=1.5,outlineWidth=.0016,yaw=35,side=1,decodeBase64=standaloneDecode}={}){
+ const buffers=model.buffers.map(b=>decodeBase64(b.uri.split(',')[1]).buffer),types={5121:Uint8Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array},sizes={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT4:16};
  const read=i=>{const a=model.accessors[i],v=model.bufferViews[a.bufferView],T=types[a.componentType],o=(v.byteOffset||0)+(a.byteOffset||0);if(v.byteStride)throw Error('Unexpected interleaved hand data');return new T(buffers[v.buffer].slice(o,o+a.count*sizes[a.type]*T.BYTES_PER_ELEMENT));};
  const skin=model.skins[0],joints=new Set(skin.joints),primitive=model.meshes[0].primitives[0],geometry=new THREE.BufferGeometry();
  for(const[a,b,n]of [['POSITION','position',3],['NORMAL','normal',3],['JOINTS_0','skinIndex',4],['WEIGHTS_0','skinWeight',4]])geometry.setAttribute(b,new THREE.BufferAttribute(read(primitive.attributes[a]),n));

@@ -7,38 +7,13 @@ one send claim, reported readback only. Physical effect remains unconfirmed.
 import math
 import re
 from datetime import UTC, datetime
+from typing import get_args
 
+from .action_contracts import DeviceOperation
 from .contracts import Capability
-
 from .runtime_log import observe
 
-OPERATIONS = (
-    "light.set",
-    "switch.set",
-    "fan.set",
-    "fan.percentage",
-    "climate.mode",
-    "climate.power",
-    "climate.temperature",
-    "climate.fan_mode",
-    "light.color_temperature",
-    "cover.position",
-    "cover.tilt",
-    "cover.state",
-    "lock.set",
-    "number.value",
-    "select.option",
-    "media_player.power",
-    "media_player.volume",
-    "media_player.mute",
-    "media_player.playback",
-    "humidifier.power",
-    "humidifier.humidity",
-    "humidifier.mode",
-    "water_heater.power",
-    "water_heater.mode",
-
-)
+OPERATIONS = get_args(DeviceOperation)
 BINDING = re.compile(r"^(light|switch|fan|climate|cover|lock|number|select|media_player|humidifier|water_heater)\.[a-z0-9_]+$")
 
 
