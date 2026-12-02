@@ -12,6 +12,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import APIRouter, FastAPI
+from fastapi.responses import JSONResponse
 
 from homeplane.embodied import safety, safety_api
 from homeplane.embodied.camera_director import CameraDirector
@@ -1119,7 +1120,8 @@ async def verify_public_recording_health(monitor, monkeypatch):
     monkeypatch.setattr(service_module, 'PRIVATE', monitor.store.path.parent)
     monkeypatch.setattr(service_module, 'configuration', lambda: {'cameras': [{'id': camera}]})
     app = FastAPI()
-    app.add_api_route('/api/embodied/status', actual('homeplane/embodied/api.py', 'status', {'service': owner}))
+    app.add_api_route('/api/embodied/status', actual('homeplane/embodied/api.py', 'status',
+                                                     {'service': owner, 'JSONResponse': JSONResponse}))
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
             response = await client.get('/api/embodied/status')

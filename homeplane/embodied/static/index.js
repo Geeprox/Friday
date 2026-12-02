@@ -1,3 +1,4 @@
+const loadCalibrationCodec = () => import('./base64-bytes.js');
 const debugView=new URLSearchParams(location.search).get('debug')==='1';
 
 const $=id=>document.getElementById(id),key=new URLSearchParams(location.search).get('k')||sessionStorage.getItem('friday-view-key')||'',url=p=>p+'?k='+encodeURIComponent(key),v=$('video'),vc=v.getContext('2d'),map=$('map'),mc=map.getContext('2d'),hc=$('hand').getContext('2d');
@@ -37,12 +38,12 @@ async function edit(){
  try{
   if(editCameraMode){if(!await cameraMode('hold'))throw Object.assign(new Error(),{userMessage:'镜头尚未准备好，请稍后再试'});$('cameraMode').value='hold';}
   if(editRequest!==request)return;
-  const response=await fetch(url('/api/calibration'),{signal:request.controller.signal});
+  const [response,{decodeBase64}]=await Promise.all([fetch(url('/api/calibration'),{signal:request.controller.signal}),loadCalibrationCodec()]);
   if(!response.ok)throw await editorFailure(response,'暂时无法打开校准，请稍后重试');
   const value=await response.json(),reference=value._reference;
   if(editRequest!==request)return;
   if(!reference||typeof reference.jpeg!=='string'||!reference.meta||!Array.isArray(value.anchors)||!Array.isArray(value.seats)||!value._source?.frame)throw new Error();
-  const bytes=Uint8Array.from(atob(reference.jpeg),c=>c.charCodeAt(0));
+  const bytes=decodeBase64(reference.jpeg);
   delete value._reference;draft=value;const meta={...reference.meta};delete meta.camera_control;frozen={jpeg:bytes.buffer,meta};editing=true;
   $('cameraMode').disabled=true;$('mapTitle').textContent='位置图';document.body.classList.add('calibrating');$('editor').style.display='grid';
   $('seatCount').value=draft.seats.length;$('autoSeats').checked=draft.dynamic_seats!==false;$('seatCount').disabled=draft.dynamic_seats!==false;

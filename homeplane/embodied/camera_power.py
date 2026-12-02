@@ -16,7 +16,7 @@ logging.getLogger('miot').setLevel(logging.CRITICAL)
 
 
 class PowerTransport:
-    def __init__(self,selected):
+    def __init__(self,selected,login):
         from miot.cloud import MIoTHttpClient
         from .miot_spec import camera_property
         self.selected=selected
@@ -25,7 +25,6 @@ class PowerTransport:
         props=[p for s in selected.get('spec',{}).get('services',[]) if s.get('iid')==self.ref[0]
                for p in s.get('properties',[]) if p.get('iid')==self.ref[1]]
         if len(props)!=1 or props[0].get('format')!='bool':raise ValueError('camera_power_unavailable')
-        login=json.loads((PRIVATE/'miot-session.json').read_text())
         self.api=MIoTHttpClient(cloud_server=selected.get('region','cn'),access_token=login['access_token'])
 
     async def read(self):
@@ -92,11 +91,11 @@ class PowerController:
         finally:os.close(fd)
 
 
-async def run():
+async def camera_power(request):
     from .miot_session import MiSession
-    await MiSession(PRIVATE).current()
-    request=json.loads(sys.stdin.read(2048));selected=camera(request['camera'])
-    io=PowerTransport(selected)
+    login=await MiSession(PRIVATE).current()
+    selected=camera(request['camera'])
+    io=PowerTransport(selected,login)
     try:
         owner=PowerController(selected,io,camera_storage(selected['id']))
         if request['action']=='read':return await owner.status()
@@ -106,5 +105,5 @@ async def run():
 
 
 if __name__=='__main__':
-    try:print(json.dumps(asyncio.run(run())))
+    try:print(json.dumps(asyncio.run(camera_power(json.loads(sys.stdin.read(2048))))))
     except Exception:print(json.dumps({'status':'unavailable','code':'camera_power_unavailable'}))

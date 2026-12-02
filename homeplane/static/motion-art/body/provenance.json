@@ -3,7 +3,7 @@
   "created_at": "2026-11-04T17:14:41.361841+00:00",
   "replacement_for": "Source-bound real outfit materials and19 transparent fallbacks only; no production edits by producer",
   "model_sha256": "ca3aad40450568c9bf0781ec73c2bd3e625913f30b351808273446ef47f99997",
-  "renderer_sha256": "4cdd424aba27e31f19f43c9929dd38cd91c151bb3c45ab03cbe2cd974e3ae736",
+  "renderer_sha256": "0da2c38a75552966f233259d253ee2d52a74987fb094518c0282f475acc149fc",
   "base": {
     "model_sha256": "4b7f192011f43a21c833a5e00822d077bfaf56685b08da0060d57b3d32599969",
     "geometry_nodes_skin_and_original_seven_clips_unchanged": false,

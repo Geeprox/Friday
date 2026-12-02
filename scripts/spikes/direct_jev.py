@@ -16,7 +16,8 @@ from typing import Callable
 
 import httpx
 
-from homeplane.decision import TASKS, CalibrationProfile, DecisionRequest, DecisionResult
+from homeplane.decision import TASKS, CalibrationProfile as CalibrationProfile, DecisionRequest, DecisionResult
+from homeplane.decision_providers import ConservativeDecisionGate, ProviderTaskCalibration
 
 JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 
@@ -52,69 +53,6 @@ class TrustedTokenAccounting:
     model: str
     version: str
     count_payload: Callable[[dict], int]
-
-
-@dataclass(frozen=True)
-class ProviderTaskCalibration:
-    provider_id: str
-    model: str
-    task_version: str
-    profile: CalibrationProfile
-
-
-class ConservativeDecisionGate:
-    """Reusable score/identity/calibration gate. Labels never authorize a device action."""
-    def __init__(self, provider_id: str, model: str, profiles: dict[str, ProviderTaskCalibration] | None = None):
-        self.provider_id, self.model = provider_id, model
-        self.profiles = profiles or {}
-
-    def check_profile(self, request: DecisionRequest) -> str | None:
-        entry = self.profiles.get(request.task_id)
-        if entry and (entry.provider_id != self.provider_id or entry.model != self.model or
-                      entry.task_version != request.task_version or entry.profile.task_id != request.task_id):
-            return "calibration_scope_mismatch"
-        return None
-
-    def apply(self, request: DecisionRequest, scores: dict, result: DecisionResult) -> DecisionResult:
-        result.shadow, result.actionable, result.abstained = True, False, True
-        result.label, result.unknown_reason = "unknown", None
-        result.scores, result.calibrated_scores = {}, {}
-        if request.task_id not in TASKS or request.task_version != "1":
-            result.unknown_reason = "unsupported_task_version"
-            return result
-        if time.monotonic() >= request.deadline:
-            result.unknown_reason = "expired"
-            return result
-        reason = self.check_profile(request)
-        if reason:
-            result.unknown_reason = reason
-            return result
-        labels = TASKS[request.task_id][1]
-        if (not isinstance(scores, dict) or set(scores) != set(labels) or
-                any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
-                    for v in scores.values()) or not .999 <= sum(scores.values()) <= 1.001):
-            result.unknown_reason = "invalid_scores"
-            return result
-        result.scores = dict(scores)
-        entry = self.profiles.get(request.task_id)
-        profile = entry.profile if entry else CalibrationProfile(request.task_id)
-        result.calibration_version = profile.version
-        scaled = {label: max(score, 1e-12) ** (1 / profile.temperature) for label, score in scores.items()}
-        total = sum(scaled.values())
-        result.calibrated_scores = {label: score / total for label, score in scaled.items()}
-        ranking = sorted(result.calibrated_scores, key=result.calibrated_scores.get, reverse=True)
-        winner = ranking[0]
-        result.metrics["shadow_prediction"] = winner
-        if not profile.holdout_validated:
-            result.unknown_reason = "uncalibrated_task"
-        elif (winner == "unknown" or result.calibrated_scores[winner] < profile.minimum_score or
-              result.calibrated_scores[winner] - result.calibrated_scores[ranking[1]] < profile.minimum_margin):
-            result.unknown_reason = "insufficient_evidence"
-        else:
-            result.label, result.abstained = winner, False
-        # Explicitly reassert invariants even when a caller provided a mutable result.
-        result.shadow, result.actionable = True, False
-        return result
 
 
 class JevDecisionProvider:

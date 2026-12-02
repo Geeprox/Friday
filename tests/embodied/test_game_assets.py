@@ -12,7 +12,7 @@ from homeplane.embodied.static_page import static_asset
 
 def test_game_graphics_are_an_exact_public_allowlist():
     for name in ('games.js','game-scenes.js','game-teaching.js','summer-props.png',
-                 'body-motions.js','motion-art/body/body.gltf','vendor/three.core.js',
+                 'body-motions.js','base64-bytes.js','motion-art/body/body.gltf','vendor/three.core.js',
                  'quest-stream-scene.png','quest-camp-scene.png','quest-props.png','quest-lantern.webp',
                  'tennis-near-v1.png','tennis-far-v1.png','beam-pose.svg','beam-glade.webp','beam-fluff.webp','beam-scene.js'):
         path=game_asset_path(name)

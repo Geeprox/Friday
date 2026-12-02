@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from homeplane.embodied import home_service
-from homeplane.embodied import voice_activity
+from homeplane.embodied import voice_activity, voice_routing
 from homeplane.embodied.camera_audio import AudioIngress, PCMFramer, deliver_audio
 from homeplane.embodied.camera_director import CameraDirector
 from homeplane.embodied.intent import address
@@ -301,30 +301,47 @@ async def test_collected_voice_is_revoked_before_the_shared_transcriber(revocati
 
 
 @pytest.mark.asyncio
-async def test_distinct_phrases_use_the_shared_transcriber_in_order():
-    clock = clock_at(10)
-    route = VoiceRouting(lambda: True, clock=clock.monotonic)
-    route.COLLECT_SECONDS = 0
+@pytest.mark.parametrize('collection, elapsed, waits_expected', [
+    (0, 0, []), (.35, .2, [.35, .15]), (.35, .42, [.35]),
+])
+async def test_distinct_phrases_collect_while_the_transcriber_is_busy(
+        monkeypatch, collection, elapsed, waits_expected):
+    domain_clock = clock_at(10)
+    scheduler = clock_at(100)
+    scheduler.call_later = asyncio.get_running_loop().call_later
+    waits = []
+
+    async def wait(delay):
+        waits.append(delay)
+        scheduler.at += delay
+
+    monkeypatch.setattr(voice_routing, 'asyncio', SimpleNamespace(**(vars(asyncio) | {
+        'sleep': wait, 'get_running_loop': lambda: scheduler,
+    })))
+    route = VoiceRouting(lambda: True, clock=domain_clock.monotonic)
+    route.COLLECT_SECONDS = collection
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def hold(*_):
         entered.set()
         await release.wait()
 
-    first = SimpleNamespace(camera_id=CAMERA['id'], current=Mock(return_value=True),
-                            spawn=asyncio.create_task, transcribe=AsyncMock(side_effect=hold))
-    second = SimpleNamespace(camera_id=OTHER['id'], current=Mock(return_value=True),
-                             spawn=asyncio.create_task, transcribe=AsyncMock())
-    route.offer(first, candidate(clock.at))
+    first = SimpleNamespace(camera_id='first', current=lambda *_: True, spawn=asyncio.create_task,
+                            transcribe=AsyncMock(side_effect=hold))
+    second = SimpleNamespace(camera_id='second', current=lambda *_: True, spawn=asyncio.create_task,
+                             transcribe=AsyncMock())
+    assert route.offer(first, candidate(domain_clock.at))
     async with asyncio.timeout(1):
         await entered.wait()
-        clock.at += 2
-        route.offer(second, candidate(clock.at))
+        domain_clock.at += 2
+        assert route.offer(second, candidate(domain_clock.at))
+        scheduler.at += elapsed
         await asyncio.sleep(0)
         second.transcribe.assert_not_awaited()
         release.set()
         await route.task
     second.transcribe.assert_awaited_once()
+    assert waits == pytest.approx(waits_expected)
 
 
 def test_cameras_share_model_weights_with_independent_voice_state_and_reload_after_failure(monkeypatch):

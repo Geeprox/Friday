@@ -25,6 +25,20 @@ _SLOTS = threading.BoundedSemaphore(8)
 _SESSIONS = weakref.WeakSet()
 
 
+class RegistrationLock(asyncio.Lock):
+    """进入时报告拿锁是否让出了事件循环，供云台决定是否重读快门。"""
+
+    async def __aenter__(self):
+        yielded = asyncio.Event()
+        # 回调先于任何等待后的任务唤醒，即使前序等待者已被取消。
+        marker = asyncio.get_running_loop().call_soon(yielded.set)
+        try:
+            await self.acquire()
+            return not yielded.is_set()
+        finally:
+            marker.cancel()
+
+
 class RoomSession:
     def __init__(self, folder, *, scope=None, command=None, startup_timeout=4, timeout=0.6, retry_delay=2):
         self.command = tuple(

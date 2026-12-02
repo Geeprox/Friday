@@ -37,7 +37,7 @@ from homeplane.embodied.plugins import configure
 from homeplane.embodied.previews import PreviewPool, camera_is_open
 from homeplane.embodied.interaction import recent_preview_gestures
 from homeplane.embodied.ptz_control import CameraLease, LocalFollower, SearchPlanner, Transport
-from homeplane.embodied.room_session import RoomSession, close_rooms
+from homeplane.embodied.room_session import RegistrationLock, RoomSession, close_rooms
 from homeplane.embodied.room_protocol import unavailable_layout
 from homeplane.embodied.scene_process import SceneProcess
 from homeplane.embodied.calibration_save import CalibrationSaver
@@ -102,7 +102,7 @@ room = None
 calibration_frames = CalibrationFrames()
 processed_times = collections.deque(maxlen=120)
 captured_times = collections.deque(maxlen=120)
-room_lock = asyncio.Lock()
+room_lock = RegistrationLock()
 camera_lease = None
 camera_planner = None
 motor_waiters = {}
@@ -364,7 +364,7 @@ previews = PreviewPool(identity_store=identity_store, continuous=True, recognize
     review_pending=safety.review_pending, fall_pending=safety.fall_pending,
     sound_cue=camera_motion_cue, sound_view=safety.offer_sound_search_frame,
     focus=lambda cid:getattr(secondary_homes.get(cid),'camera_focus',None),
-    occupied_elsewhere=lambda cid: (cid!=SELECTED['id'] and bool(view().get('people')))
+    occupied_elsewhere=lambda cid: (cid!=SELECTED['id'] and bool(view(primary_only=True).get('people')))
         or any(other!=cid and previews.status(other)['state']=='live' and item.get('people',0)
                for other,item in previews.sessions.items()))
 registry = RecognizerRegistry()
@@ -405,8 +405,8 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
         if not await camera_is_open(SELECTED):
             close_primary_view()
             raise RuntimeError('privacy_shutter_closed')
-        async with room_lock:
-            if not await camera_is_open(SELECTED):
+        async with room_lock as acquired_immediately:
+            if not acquired_immediately and not await camera_is_open(SELECTED):
                 close_primary_view()
                 raise RuntimeError('privacy_shutter_closed')
             # Registration and privacy reads may have waited. No await separates
@@ -587,28 +587,20 @@ async def notify():
         changed.notify_all()
 
 
-def view():
+def view(*, primary_only=False):
     now = time.monotonic()
     result = dict(state)
     result.pop('_patrol_view', None)
     result.pop('_preview_gestures', None)
     result.pop('_wake_source', None)
-    result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
-        frame_mono=last_frame,now=now)
-    result["game"] = games.viewer_state()
-    result["recording"] = recorder.public()
-    result['safety_recording'] = safety.recording_status()
-    result["home"] = home.public()
-    result["voice_sessions"] = [dict(camera=cid,**{key:service.public().get(key) for key in ("enabled","voice","reason","last_transcript","last_event","voice_command","audio_input","audio_analysis")}) for cid,service in [(SELECTED["id"],home),*secondary_homes.items()]]
-    result['interactions'] = fleet.public(now)
-    result['voice_input'] = not (PRIVATE/'voice-input-paused').exists()
     if camera_planner and result.get('camera_control'):
         result['camera_control'] = camera_intent_readback(result['camera_control'], mode=camera_planner.mode,
             revision=camera_planner.intent_revision, status=camera_planner.intent_status)
     result["frame_age_ms"] = (
         round((time.time() - state.get("received_at", time.time())) * 1000) if last_frame else None
     )
-    if result['status'] == 'live' and result["frame_age_ms"] is not None and result["frame_age_ms"] > 1500:
+    stale = result['status'] == 'live' and result["frame_age_ms"] is not None and result["frame_age_ms"] > 1500
+    if stale:
         result.update(
             status="unavailable",
             reason="stream_stale",
@@ -616,16 +608,9 @@ def view():
             people=[],
             hands=[],
             room=None,
-            game=dict(result['game'], status="paused", reason="实时画面已过期", players=[]),
         )
     if result['status'] != 'live' and result.get('camera_control'):
         result['camera_control'] = dict(result['camera_control'], view_usable=False, target_locked=False)
-    if result['status'] != 'live':
-        result['game'] = dict(result['game'], players=[])
-        if result['game'].get('mode') != 'off' and result['game'].get('status') != 'complete':
-            result['game'].update(status='paused', reason='实时画面已过期')
-        if result['game']['source_recovery']['required']:
-            result['game']['source_recovery'] = dict(result['game']['source_recovery'],ready=False,phase='camera')
     pet_current = (result['status'] == 'live' and camera_planner and camera_planner.mode in PET_MODES
                    and result.get('animals_intent') == camera_planner.intent_revision
                    and result.get('animals_current') is True)
@@ -639,6 +624,28 @@ def view():
     recognition = ('running' if recognizing else 'recovering'
                    if primary_state == 'connecting' and state.get('recognition') == 'recovering' else 'waiting')
     result['recognition'] = recognition
+    if primary_only:
+        return result
+    result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
+        frame_mono=last_frame,now=now)
+    result["game"] = games.viewer_state()
+    if result['status'] != 'live':
+        result['game'] = dict(result['game'], players=[])
+        if stale or (result['game'].get('mode') != 'off' and result['game'].get('status') != 'complete'):
+            result['game'].update(status='paused', reason='实时画面已过期')
+        if result['game']['source_recovery']['required']:
+            result['game']['source_recovery'] = dict(result['game']['source_recovery'],ready=False,phase='camera')
+    result["recording"] = recorder.public()
+    result['safety_recording'] = safety.recording_status()
+    result["home"] = home.public()
+    result["voice_sessions"] = [
+        dict(camera=cid, **{key: snapshot.get(key) for key in (
+            "enabled", "voice", "reason", "last_transcript", "last_event", "voice_command", "audio_input", "audio_analysis")})
+        for cid, snapshot in [(SELECTED["id"], result["home"]),
+                              *((cid, service.public()) for cid, service in secondary_homes.items())]
+    ]
+    result['interactions'] = fleet.public(now)
+    result['voice_input'] = not (PRIVATE/'voice-input-paused').exists()
     primary = dict(camera=SELECTED['id'], state=primary_state, frames=state['processed_frames'],
                    recognition=recognition,
                    latency_ms=state.get('pipeline_ms') if recognizing else None)
@@ -1317,18 +1324,33 @@ async def safety_policy_changed():
     return {'revision': safety.policy_revision}
 
 
-def identity_authorized(request):
-    if request.client.host not in {"127.0.0.1", "::1"} or not secrets.compare_digest(
-        request.headers.get("x-friday-worker", ""), (PRIVATE / "control-key").read_text().strip()
-    ):
+def require_internal_worker(request):
+    if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
         raise HTTPException(403)
+    try:
+        key = (PRIVATE / "control-key").read_text().strip()
+    except OSError:
+        raise HTTPException(403) from None
+    if not key or not secrets.compare_digest(request.headers.get("x-friday-worker", ""), key):
+        raise HTTPException(403)
+
+
+@app.get("/api/internal/cameras/{camera_id}/power")
+async def camera_power_status(camera_id: str, request: Request):
+    require_internal_worker(request)
+    from homeplane.embodied.camera_power import camera_power
+    try:
+        return await camera_power(dict(camera=camera_id, action='read'))
+    except Exception:
+        raise HTTPException(409, detail='camera_power_unavailable') from None
 
 
 @app.get("/api/internal/identity")
 async def identity_status(request: Request):
-    identity_authorized(request)
-    primary=dict(camera=SELECTED["id"], session=identities.session, state=view()['status'],
-                reason=identities.reason, diagnostics=identities.diagnostics(), tracks=identities.public() if view()['status']=='live' else [])
+    require_internal_worker(request)
+    status = view(primary_only=True)['status']
+    primary=dict(camera=SELECTED["id"], session=identities.session, state=status,
+                reason=identities.reason, diagnostics=identities.diagnostics(), tracks=identities.public() if status=='live' else [])
     sessions=[dict(primary)]
     for camera_id,item in previews.sessions.items():
         recognizer=item.get('recognizer')
@@ -1340,11 +1362,11 @@ async def identity_status(request: Request):
 
 @app.post("/api/internal/identity/register")
 async def identity_register(request: Request):
-    identity_authorized(request)
+    require_internal_worker(request)
     body = await request.json()
     if set(body) != {"camera", "session", "track", "person"}:
         raise HTTPException(409, "identity_session_changed")
-    pipeline=identities if body['camera']==SELECTED['id'] and view()['status']=='live' else None
+    pipeline=identities if body['camera']==SELECTED['id'] and view(primary_only=True)['status']=='live' else None
     if pipeline is None:
         entry=previews.sessions.get(body['camera'],{})
         recognizer=entry.get('recognizer')
@@ -1439,10 +1461,7 @@ async def speech_audio(token: str):
 
 @app.post("/api/internal/cover")
 async def internal_cover(request: Request):
-    if request.client.host not in {"127.0.0.1", "::1"} or not secrets.compare_digest(
-        request.headers.get("x-friday-worker", ""), (PRIVATE / "control-key").read_text().strip()
-    ):
-        raise HTTPException(403)
+    require_internal_worker(request)
     from datetime import UTC, datetime
 
     from homeplane.action_contracts import HomeDeviceAuthority
@@ -1503,7 +1522,7 @@ async def start_preview(camera_id: str, request: Request):
     if request.client.host not in {"127.0.0.1", "::1"}:
         raise HTTPException(403)
     if camera_id == SELECTED["id"]:
-        return {"state": view()["status"], "camera": camera_id, "primary": True}
+        return {"state": view(primary_only=True)["status"], "camera": camera_id, "primary": True}
     return await previews.start(camera_id)
 
 
@@ -1519,17 +1538,16 @@ async def preview_status(camera_id: str, request: Request):
     if request.client.host not in {"127.0.0.1", "::1"}:
         raise HTTPException(403)
     if camera_id == SELECTED["id"]:
-        report = view()
-        session = report['camera_sessions'][0]
+        report = view(primary_only=True)
         return {
             "state": report["status"],
             "camera": camera_id,
             "frames": state["processed_frames"],
             "primary": True,
-            "recognition": session['recognition'],
+            "recognition": report['recognition'],
             "hand_gestures": [name for name, stamp in state.get("_preview_gestures", {}).items()
-                              if 0 <= time.time() - stamp < 2] if session["recognition"] == "running" else [],
-            "frame_available": session['recognition'] == 'recovering' and bool(primary_recovery_frame()),
+                              if 0 <= time.time() - stamp < 2] if report["recognition"] == "running" else [],
+            "frame_available": report['recognition'] == 'recovering' and bool(primary_recovery_frame()),
             "camera_control": report.get('camera_control'),
             "pet_tracking": report.get('pet_tracking'),
             "follow_target_available": report['status'] == 'live' and (report.get('camera_control') or {}).get('owner') == 'friday',
@@ -1543,7 +1561,7 @@ async def preview_frame(camera_id: str, request: Request):
         raise HTTPException(403)
     if camera_id == SELECTED['id']:
         recovery_frame = primary_recovery_frame()
-        frame = recovery_frame[0] if recovery_frame else last_preview if view()['status'] == 'live' else None
+        frame = recovery_frame[0] if recovery_frame else last_preview if view(primary_only=True)['status'] == 'live' else None
     else:
         frame = previews.frame(camera_id)
     if not frame:
@@ -1650,7 +1668,7 @@ async def practice_stop(request: Request):
 
 @app.get('/api/wall')
 async def camera_wall_status():
-    primary = view()
+    primary = view(primary_only=True)
     states = {c['id']: previews.status(c['id']) for c in configuration()['cameras'] if c['id'] != SELECTED['id']}
     states[SELECTED['id']] = dict(state=primary['status'],
         recognition='running' if primary['status']=='live' else 'waiting',
@@ -1882,7 +1900,7 @@ async def recording_file(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"ready": True, "video_live": view()["status"] == "live"}
+    return {"ready": True, "video_live": view(primary_only=True)["status"] == "live"}
 
 
 @app.get("/api/status")
@@ -1890,12 +1908,12 @@ async def status():
     result = view()
     result.pop("frame", None)
     result['safety_review'] = safety.review_status()
-    return result
+    return JSONResponse(result)
 
 
 @app.get("/api/frame")
 async def frame():
-    return view()
+    return JSONResponse(view())
 
 
 @app.get("/api/live")
@@ -2063,7 +2081,7 @@ async def control(action: str, request: Request):
             room.reset_seats()
     else:
         raise HTTPException(404)
-    return {"status": view()["status"]}
+    return {"status": view(primary_only=True)["status"]}
 
 
 @app.websocket("/ws")

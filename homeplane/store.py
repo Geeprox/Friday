@@ -66,12 +66,15 @@ class TraceStore:
     def prune(self):
         cutoff = (self.wall_now() - timedelta(days=self.retention_days)).isoformat()
         with self.connection:
-            self.connection.execute("DELETE FROM traces WHERE created < ?", (cutoff,))
-            self.connection.execute("DELETE FROM light_actions WHERE created < ? AND status NOT IN ('sent','accepted')", (cutoff,))
-            self.connection.execute("DELETE FROM events WHERE created < ?", (cutoff,))
-            self.connection.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY rowid DESC LIMIT ?)", (self.max_rows,))
-            self.connection.execute("DELETE FROM traces WHERE id NOT IN (SELECT id FROM traces ORDER BY rowid DESC LIMIT ?)", (self.max_rows,))
-            self.connection.execute("DELETE FROM light_actions WHERE status NOT IN ('sent','accepted') AND id NOT IN (SELECT id FROM light_actions ORDER BY rowid DESC LIMIT ?)", (self.max_rows,))
+            for table in ("events", "traces", "light_actions"):
+                eligible = " AND status NOT IN ('sent','accepted')" if table == "light_actions" else ""
+                self.connection.execute(f"DELETE FROM {table} WHERE created < ?{eligible}", (cutoff,))
+                if self.max_rows >= 0:
+                    beyond_limit = f"rowid <= (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)"
+                    # 旧表的文本主键允许 NULL。保留这些库原先按 ID 裁剪时的 SQL 语义。
+                    if self.connection.execute(f"SELECT 1 FROM {table} WHERE id IS NULL LIMIT 1").fetchone():
+                        beyond_limit = f"id NOT IN (SELECT id FROM {table} ORDER BY rowid DESC LIMIT ?)"
+                    self.connection.execute(f"DELETE FROM {table} WHERE {beyond_limit}{eligible}", (self.max_rows,))
 
     def light_action(self, action_id=None, *, key=None):
         self.prune()

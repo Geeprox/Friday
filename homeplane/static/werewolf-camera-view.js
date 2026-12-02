@@ -1,3 +1,4 @@
+import {decodeBase64} from './base64-bytes.js';
 const element=(tag,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;return n;};
 
 // A view of an existing source, never a request to start recognition or capture.
@@ -27,7 +28,7 @@ export function mountSeatCamera(section,{heading,session,phase,round,api,isCurre
    const data=await api(phase?{session,phase,round}:{session},controller.signal);if(!current(token))return;
    if(!data.available){clear(hostOpens?'镜头画面暂不可用。':'画面暂不可用，可检查摄像头设置。',true);onChange();return;}
    if(!Number.isFinite(data.ttl_ms)||data.ttl_ms<=0||data.ttl_ms>1000||typeof data.jpeg!=='string'||data.jpeg.length>2700000||!Array.isArray(data.people))throw Error('invalid_frame');
-   const bytes=Uint8Array.from(atob(data.jpeg),c=>c.charCodeAt(0));
+   const bytes=decodeBase64(data.jpeg);
    const bitmap=await createImageBitmap(new Blob([bytes],{type:'image/jpeg'}));
    try{
     if(!current(token))return;

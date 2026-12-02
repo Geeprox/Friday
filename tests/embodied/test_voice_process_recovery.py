@@ -419,6 +419,24 @@ def original_voice_projection(home, secondary_homes=None):
     return scope['result']
 
 
+def test_each_camera_voice_session_uses_one_snapshot():
+    class Voice:
+        def __init__(self):
+            self.calls = 0
+
+        def public(self):
+            self.calls += 1
+            return dict(voice=self.calls, reason=self.calls)
+
+    primary = Voice()
+    secondaries = {str(i): Voice() for i in range(3)}
+    for expected in (1, 2):
+        result = original_voice_projection(primary, secondaries)
+        assert result['home']['voice'] == expected
+        assert all(row['voice'] == row['reason'] == expected for row in result['voice_sessions'])
+        assert all(service.calls == expected for service in (primary, *secondaries.values()))
+
+
 def voice_row(report):
     project = Path(__file__).resolve().parents[2]
     code = '''import {readFileSync} from 'node:fs';

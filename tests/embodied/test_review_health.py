@@ -1,10 +1,12 @@
 """用合成画面和声音验证复核状态与当前采集来源的对应。"""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.responses import JSONResponse
 
 from homeplane.embodied import service as service_module
 from homeplane.embodied.safety import SafetyPolicy
@@ -69,12 +71,13 @@ async def test_sound_readback_reports_pressure_and_revokes_old_worker_status(tmp
     owner.configured = lambda: True
     owner.process = SimpleNamespace(returncode=None)
     owner.capture_enabled = True
-    scope = dict(view=lambda: {'status': 'live', 'frame': 'SYNTHETIC', 'people': []}, safety=runtime)
+    scope = dict(view=lambda: {'status': 'live', 'frame': 'SYNTHETIC', 'people': []}, safety=runtime,
+                 JSONResponse=JSONResponse)
     actual_worker_functions({'status'}, scope)
 
     async def request(path):
         assert path == '/api/status'
-        snapshot = await scope['status']()
+        snapshot = json.loads((await scope['status']()).body)
         assert 'frame' not in snapshot
         return snapshot
 

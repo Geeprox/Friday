@@ -16,7 +16,8 @@ function harness(fetch){
  for(const id of ['edit','cameraMode','cameraStatus','status','editor','seatCount','autoSeats','editerror','editopenerror','empty','mapTitle'])nodes.set(id,make());
  const save=make(),cancel=make();save.textContent='保存';
  nodes.get('editor').querySelector=selector=>selector.includes('save()')?save:selector.includes('cancel()')?cancel:null;
- const context=vm.createContext({console,AbortSignal,AbortController,setTimeout,clearTimeout,Blob,Uint8Array,atob,btoa,
+ const context=vm.createContext({console,AbortSignal,AbortController,setTimeout,clearTimeout,Blob,Uint8Array,btoa,
+  loadCalibrationCodec:()=>import('../homeplane/static/base64-bytes.js'),
   document:{body:{classList:{add(){},remove(){}}}},$:(id)=>nodes.get(id),url:path=>path,
   fetch:async(path,options={})=>{if(path==='/api/camera'){modes.push(JSON.parse(options.body).mode);return response({})}return fetch(path,options)},
   createImageBitmap:async()=>({close(){}}),render:(item)=>renders.push(item),draw(){},options(){},coordinateInput:()=>true});
