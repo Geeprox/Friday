@@ -474,9 +474,6 @@ async def test_actual_worker_callback_cannot_rearm_or_dispatch_after_source_reti
     actual('homeplane/embodied/worker.py', 'clear_interactions', scope)
     clear = actual('homeplane/embodied/worker.py', 'clear_camera', scope)
     actual('homeplane/embodied/worker.py', 'secondary_frame_current', scope)
-    actual('homeplane/embodied/worker.py', 'sync_camera_input', scope)
-    service.input_revision = 0
-    service.sync_input = lambda: 0
 
     def retire(at):
         if at == phase:

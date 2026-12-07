@@ -22,7 +22,9 @@ WORKER = Path("homeplane/embodied/worker.py")
 def actual(name, scope):
     scope.setdefault('party_camera',PartyCamera())
     if name in {'dispatch_interactions', 'secondary_observation'}:
-        actual('interaction_game_window', scope)
+        from tests.embodied.test_camera_audio import actual as camera_callback
+
+        return camera_callback(str(WORKER), name, scope)
     node = next(
         n
         for n in ast.parse(WORKER.read_text()).body
@@ -173,6 +175,7 @@ async def test_queued_gestures_use_the_original_camera_and_game_window(monkeypat
     dispatch = actual("dispatch_interactions", scope)
     event = dict(
         camera=camera,
+        _input_revision=0,
         session="SYNTHETIC",
         action="on",
         target="SYNTHETIC-light",
@@ -220,6 +223,7 @@ async def test_a_primary_gesture_from_before_a_waiting_home_callback_cannot_reen
     )
     event = dict(
         camera="primary",
+        _input_revision=0,
         session="SYNTHETIC",
         action="on",
         target="SYNTHETIC-light",

@@ -62,12 +62,13 @@ async def test_delayed_receipt_keeps_trigger_time_and_rule_metadata(monkeypatch)
                  games=SimpleNamespace(mode='off', control_context='synthetic-game', control_revision=0),
                  party_camera=PartyCamera(), practice=RecognitionPractice(),
                  home=SimpleNamespace(armed=True, spawn=lambda coro: tasks.append(asyncio.create_task(coro))),
-                 secondary_homes={}, fleet=fleet, wall=SimpleNamespace(notice=lambda *_: None))
+                 secondary_homes={}, fleet=fleet, wall=SimpleNamespace(notice=lambda *_: None),
+                 PRIVATE=None, camera_input_revision=lambda _camera, *, directory: 0)
     exec(compile(ast.Module(body=[source_guard, game_window, dispatch], type_ignores=[]), '<合成手势分发>', 'exec'), scope)
     event = dict(camera='synthetic-camera', session='synthetic-session', track=7,
                  target='lamp', action='on', event_id='synthetic-history',
                  binding='a' * 32, revision=3, gesture='hand.open_palm', scope='home',
-                 triggered_at=1794024000.25, observed_mono=20)
+                 triggered_at=1794024000.25, observed_mono=20, _input_revision=0)
     try:
         await scope['dispatch_interactions']([event])
         await asyncio.wait_for(waiting.wait(), 1)

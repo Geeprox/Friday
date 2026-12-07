@@ -411,6 +411,7 @@ async def test_queued_household_gestures_cannot_cross_a_party_hold_but_other_cam
         event_id="SYNTHETIC",
         binding="a" * 32,
         revision=1,
+        _input_revision=0,
         observed_mono=10.0,
     )
     await dispatch([event])

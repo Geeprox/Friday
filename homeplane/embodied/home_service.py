@@ -235,7 +235,7 @@ class HomeService:
     @observe("embodied.command")
     async def command(self, action, event_id, source, *, input_revision=None):
         options = {"input_revision": input_revision} if input_revision is not None else {}
-        receipt = await bridge.command("窗帘", action, event_id, camera_id=self.camera_id, **options)
+        receipt = await bridge.command("窗帘", action, event_id, camera_id=getattr(self, "camera_id", None), **options)
         self.state["last_event"] = {"source": source, "action": action, "receipt": receipt, "at": time.time()}
         return receipt
 
