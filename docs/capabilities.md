@@ -14,7 +14,7 @@
 | 镜头回看 | 从镜头详情打开该镜头的录像，按已保存且当前有效的录像目录对应读取列表。日期筛选保留镜头范围。选择片段后进入保护播放 | 使用合成目录、原录像 API 和保护播放路径验证。真实目录配置、录像读回和原生播放仍待验收 |
 | Camera spatial mapping | Empty unconfigured layout, explicit manual projection and preserved legacy editing candidates. Actual image anchors support body games and current player pointing without floor coordinates; owned subprocesses isolate native registration/layout/visibility waits, and immutable editor snapshots bind draft to reference pixels. Spatial failure keeps video while suspending spatial input; damaged optional calibration falls back without overwriting files | Manual point/reference correctness, actual background registration and household geometry still require acceptance. Unit-canvas editing handles are not an observed floor plan; synthetic rules do not prove physical location accuracy |
 | 逐镜头家居互动 | 在摄像头详情持久保存语音与手势开关。其他镜头可继续接收输入 | 设定修订变化会撤销该镜头旧的声音和手势 |
-| 房间视角恢复 | 已登记的自动镜头可经 Miloco 返回原有米家预置位，并用两次新画面确认覆盖。主、备用参考关联同一预置位 | 可用性取决于摄像头的预置位、当前家庭授权和足够清晰的背景 |
+| 房间视角恢复 | 已登记的自动镜头可经 Miloco 返回原有米家预置位，并用两次新画面确认覆盖。主参考及最多两份备用背景关联同一预置位 | 可用性取决于摄像头的预置位、当前家庭授权和足够清晰的背景 |
 | Camera following | 人物和宠物均可按画面上下边缘调整构图。上下转向使用同一目标的两帧连续观测，发送时再核对当前框、来源和方向。每台镜头同一时间只处理一次转向，子进程再次拒绝过期指令 | 两个原摄像头入口与合成目标已覆盖方向和过期拒绝。真实云台移动、低处目标识别率和家庭可用性仍待验收 |
 | 全屋语音与唤醒 | 同时接收获授权镜头的语音，选择同一句的收音来源并去重。自动跟随镜头可响应单独说出的唤醒词，通过新画面确认人物或短时环视。 | 合成音频和帧验证主副镜头的收音入口、选择、去重和云台请求。真实音质、转向和长时稳定性待验收 |
 | 镜头巡视 | 摄像头详情可开始或停止一轮巡视。单轮巡视先平视，再降低视角横扫，最后抬回。人在本镜头或其他镜头中时，选定镜头仍按路线巡视，待复核的异常优先停留。每步以同一来源的两次新背景配准确认方向，最多预留十二次请求。详情显示当轮已确认的视角数与结果，关闭实时画面后仍可停止当轮。遇到视角无法确认、来源更换或游戏占用时结束当前路线 | 原主副镜头控制循环覆盖有人在场时的十步路线与异常留档。合成 API 覆盖新一轮、断流停止和过期请求。真实云台步幅、低纹理场景和房间覆盖待验 |

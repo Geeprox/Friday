@@ -51,14 +51,15 @@ Web 控制面与合成示例，不下载模型、Miloco SDK 或家庭数据。
 
 ### 自动回到房间视角
 
-已经登记并允许云台接管的镜头可为已有的米家预置位保存一张空房参考。光线变化较大的房间可以在同一预置位加一份备用参考。处于自动模式且空闲时，镜头发现覆盖偏离会尝试返回。新画面确认覆盖后，状态才显示房间视角可用。手动接管、互动、游戏和待复核事件优先。
+已经登记并允许云台接管的镜头可为已有的米家预置位保存一张空房参考。光线变化较大的房间可以在同一预置位加最多两份备用参考。处于自动模式且空闲时，镜头发现覆盖偏离会尝试返回。新画面确认覆盖后，状态才显示房间视角可用。手动接管、互动、游戏和待复核事件优先。
 
 ```sh
 python -m homeplane.embodied.camera_view_reference --camera "$camera_id" --preset "$preset" < "$reference_jpeg"
 python -m homeplane.embodied.camera_view_reference --camera "$camera_id" --preset "$preset" --alternate < "$alternate_jpeg"
+python -m homeplane.embodied.camera_view_reference --camera "$camera_id" --preset "$preset" --additional < "$additional_jpeg"
 ```
 
-在摄像头识别环境运行，先把镜头标识、预置位编号和自己的空房 JPEG 路径填入上述变量。移除备用参考时使用 `--clear --alternate`。已有参考继续使用原镜头登记和预置位，换机或更换预置位后需重新确认画面。
+在摄像头识别环境运行，先把镜头标识、预置位编号和自己的空房 JPEG 路径填入上述变量。需要移除某份备用参考时，将该份的选项与 `--clear` 一起使用。已有参考继续使用原镜头登记和预置位，换机或更换预置位后需重新确认画面。
 
 ## 2. 准备 Miloco
 

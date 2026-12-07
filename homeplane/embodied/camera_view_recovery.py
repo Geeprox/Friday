@@ -6,6 +6,7 @@ from dataclasses import dataclass
 MAX_FRAME_AGE = 1.5
 SETTLE_SECONDS = 2
 VERIFY_SECONDS = 8
+CONFIRMATION_SPAN = SETTLE_SECONDS + MAX_FRAME_AGE
 BAD_SECONDS = 3
 RETRY_SECONDS = 30
 RECOVERED_HOLD = 20
@@ -63,8 +64,14 @@ class CameraViewRecovery:
             self.state = "unconfirmed"
         else:
             self.state = evidence["state"] if evidence else None
+        # 短暂缺样只暂停回位确认。受阻、明确的部分视野和来源变化仍会撤销前一次匹配。
+        retain_match = (self.attempts > 0 and self.good_at is not None
+                        and 0 <= now - self.good_at <= CONFIRMATION_SPAN
+                        and sample.get("status") == "live" and sample.get("scene_visible") is not False)
         if not evidence:
-            self._clear_samples()
+            self.bad_since = None
+            if not retain_match:
+                self._clear_samples()
             return None
         at = evidence["at"]
         if self.sent_at is not None and (
@@ -73,7 +80,9 @@ class CameraViewRecovery:
         if self.stamp is not None and at < self.stamp:
             return None
         if self.stamp is not None and at - self.stamp > MAX_FRAME_AGE:
-            self._clear_samples()
+            self.bad_since = None
+            if not retain_match:
+                self._clear_samples()
         distinct = at != self.stamp
         self.stamp = at
         if evidence["state"] == "covered":
@@ -87,7 +96,8 @@ class CameraViewRecovery:
                     self.state, self.waiting = "covered", False
                 self.good_at = at
             return None
-        self.good_at = None
+        if evidence["state"] != "unknown" or not retain_match:
+            self.good_at = None
         if not idle or not scope[1]:
             self.bad_since = None
             return None

@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from homeplane.embodied.camera_director import CameraDirector, visible_scene
-from homeplane.embodied.camera_view_reference import ALTERNATE_REFERENCE_FILE, REFERENCE_FILE, save_reference
+from homeplane.embodied.camera_view_reference import (
+    ADDITIONAL_REFERENCE_FILE, ALTERNATE_REFERENCE_FILE, REFERENCE_FILE, save_reference,
+)
 from homeplane.embodied.camera_view_recovery import ViewRecall
 from homeplane.embodied.room_session import RoomSession
 
@@ -115,9 +117,20 @@ async def test_same_preset_alternate_recovers_coverage_without_replacing_primary
         assert (await feed(crop))["state"] == "partial"
         assert (await feed(encode(np.full_like(other_light, 127))))["state"] == "unknown"
 
+        third = encode(scene(541))
+        original_alternate = backup.read_bytes()
+        save_reference(tmp_path, 7, third, additional=True)
+        assert canonical.read_bytes() == initial and backup.read_bytes() == original_alternate
+        assert (tmp_path / ADDITIONAL_REFERENCE_FILE).stat().st_mode & 0o777 == 0o600
+        added = await feed(third)
+        assert added["state"] == "covered" and added["revision"] != result["revision"]
+        assert (await feed(alternate))["revision"] == added["revision"]
+        assert (await feed(encode(np.full_like(other_light, 127))))["state"] == "unknown"
+
         new_revision = save_reference(tmp_path, 7, original)
         stale_alternate = await feed(alternate)
         assert stale_alternate["state"] == "unknown" and stale_alternate["revision"] == new_revision
+        assert (await feed(third))["state"] == "unknown"
         assert (await feed(original))["state"] == "covered"
         canonical.unlink()
         assert await feed(alternate) is None
@@ -154,6 +167,27 @@ def test_camera_uses_new_matching_frames_to_confirm_recall_and_preserves_recent_
     director.choose(sample(17.4, quality="covered", observed=17.3), 17.4)
     assert director.public()["room_view"] == "covered"
     assert director.view_recovery.holding(36)
+
+
+@pytest.mark.parametrize(("interruption", "confirmed"), [("unknown", True), ("missing", True),
+    ("partial", False), ("obscured", False), ("expired", False), ("new_source", False)])
+def test_two_new_room_matches_across_a_short_unmeasured_view(interruption, confirmed):
+    director = CameraDirector(presets=[dict(idx=7)])
+    ready_recall(director)
+    director.reference_dispatched(14.1)
+    director.choose(sample(16.5, quality="covered"), 16.5)
+    middle = sample(17.4, quality=interruption if interruption in ("partial", "unknown") else "unknown")
+    if interruption == "missing":
+        middle["room_coverage"] = None
+    if interruption == "obscured":
+        middle["scene_visible"] = False
+    if interruption == "new_source":
+        middle["session_id"] = "replacement"
+    director.choose(middle, 17.4)
+    assert director.public()["room_view"] != "covered"
+    now = 20.1 if interruption == "expired" else 18.4
+    director.choose(sample(now, quality="covered"), now)
+    assert director.view_recovery.holding(now) is confirmed
 
 
 def test_view_recall_drops_stale_sources_and_yields_to_current_intent():

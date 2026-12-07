@@ -18,6 +18,7 @@ from .room_protocol import MAX_JPEG
 
 REFERENCE_FILE = "room-view-reference.json"
 ALTERNATE_REFERENCE_FILE = "room-view-reference-alternate.json"
+ADDITIONAL_REFERENCE_FILE = "room-view-reference-additional.json"
 MAX_REFERENCE = 140_000
 MAX_FEATURES = 1000
 UNIT_CORNERS = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
@@ -126,16 +127,29 @@ class ViewReferenceProbe:
     def __init__(self, folder):
         self.path = folder / REFERENCE_FILE
         self.alternate_path = folder / ALTERNATE_REFERENCE_FILE
-        self.signature = self.reference = self.alternate = self.revision = self.result = None
+        self.additional_path = folder / ADDITIONAL_REFERENCE_FILE
+        self.signature = self.reference = self.revision = self.result = None
+        self.alternates = ()
         self.next_read = self.next_measurement = 0.
+
+    def _load_alternates(self, paths):
+        for path in paths:
+            try:
+                other = ViewReference.read(path, primary_revision=self.reference.revision)
+                if other.preset == self.reference.preset:
+                    yield other
+            except (ValueError, OSError, RecursionError):
+                continue
 
     def observe(self, room, points, descriptors, visible, now, *, stable):
         if now >= self.next_read:
             self.next_read = now + 1
-            signature = (_file_signature(self.path), _file_signature(self.alternate_path))
+            paths = (self.path, self.alternate_path, self.additional_path)
+            signature = tuple(map(_file_signature, paths))
             if signature != self.signature:
                 self.signature = signature
-                self.reference = self.alternate = self.revision = self.result = None
+                self.reference = self.revision = self.result = None
+                self.alternates = ()
                 self.next_measurement = 0.
                 if signature[0] is not None:
                     try:
@@ -144,15 +158,10 @@ class ViewReferenceProbe:
                         pass
                 if self.reference is not None:
                     self.revision = self.reference.revision
-                    if signature[1] is not None:
-                        try:
-                            alternate = ViewReference.read(self.alternate_path, primary_revision=self.revision)
-                            if alternate.preset == self.reference.preset:
-                                self.alternate = alternate
-                                pair = self.revision + alternate.revision
-                                self.revision = hashlib.sha256(pair.encode("ascii")).hexdigest()[:24]
-                        except (ValueError, OSError, RecursionError):
-                            pass
+                    self.alternates = tuple(self._load_alternates(paths[1:]))
+                    if self.alternates:
+                        revisions = self.revision + "".join(other.revision for other in self.alternates)
+                        self.revision = hashlib.sha256(revisions.encode("ascii")).hexdigest()[:24]
         if not stable or self.reference is None:
             self.result = None
             return None
@@ -161,11 +170,14 @@ class ViewReferenceProbe:
                 or not visible and self.result["state"] != "unknown"):
             self.next_measurement = now + .6
             result = self.reference.measure(room, points, descriptors, visible, now)
-            if visible and result["state"] != "covered" and self.alternate is not None:
-                other = self.alternate.measure(room, points, descriptors, visible, now)
-                if (other["overlap"] is not None
-                        and (result["overlap"] is None or other["overlap"] > result["overlap"])):
-                    result = other
+            if visible:
+                for alternate in self.alternates:
+                    if result["state"] == "covered":
+                        break
+                    other = alternate.measure(room, points, descriptors, visible, now)
+                    if (other["overlap"] is not None
+                            and (result["overlap"] is None or other["overlap"] > result["overlap"])):
+                        result = other
             self.result = dict(result, revision=self.revision)
         return self.result
 
@@ -178,12 +190,13 @@ def _file_signature(path):
     return info.st_ino, info.st_mtime_ns, info.st_size, info.st_mode, info.st_uid
 
 
-def save_reference(folder, preset, picture, *, alternate=False):
+def save_reference(folder, preset, picture, *, alternate=False, additional=False):
     from .camera_director import visible_scene_luma
     from .camera_state import atomic
     from .room_engine import DEFAULT, Room, decode_luma
 
-    if type(preset) is not int or not 0 <= preset < 2 ** 31 or not 0 < len(picture) <= MAX_JPEG:
+    if (alternate and additional or type(preset) is not int or not 0 <= preset < 2 ** 31
+            or not 0 < len(picture) <= MAX_JPEG):
         raise ValueError("invalid_room_view_reference")
     image = decode_luma(picture)
     if not visible_scene_luma(image):
@@ -197,12 +210,12 @@ def save_reference(folder, preset, picture, *, alternate=False):
                 points=np.round(points.astype(float), 5).tolist(),
                 descriptors=base64.b64encode(descriptors.tobytes()).decode("ascii"))
     destination = folder / REFERENCE_FILE
-    if alternate:
+    if alternate or additional:
         primary = ViewReference.read(destination)
         if primary.preset != preset:
             raise ValueError("alternate_reference_wrong_preset")
         data["primary_revision"] = primary.revision
-        destination = folder / ALTERNATE_REFERENCE_FILE
+        destination = folder / (ADDITIONAL_REFERENCE_FILE if additional else ALTERNATE_REFERENCE_FILE)
     atomic(destination, data)
     return data["revision"]
 
@@ -218,17 +231,22 @@ def main():
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--preset", type=int, help="已核对的米家预置位编号，从标准输入读取当前空房 JPEG")
     actions.add_argument("--clear", action="store_true", help="移除此镜头的恢复参考")
-    parser.add_argument("--alternate", action="store_true", help="为同一预置位补录背景参考，或仅移除这份参考")
+    alternatives = parser.add_mutually_exclusive_group()
+    alternatives.add_argument("--alternate", action="store_true", help="补录或移除同一预置位的备用背景")
+    alternatives.add_argument("--additional", action="store_true", help="补录或移除同一预置位的额外背景")
     args = parser.parse_args()
     try:
         folder = camera_storage(args.camera)
         if args.clear:
-            if not args.alternate:
-                (folder / REFERENCE_FILE).unlink(missing_ok=True)
-            (folder / ALTERNATE_REFERENCE_FILE).unlink(missing_ok=True)
+            names = (REFERENCE_FILE, ALTERNATE_REFERENCE_FILE, ADDITIONAL_REFERENCE_FILE)
+            if args.alternate or args.additional:
+                names = (ADDITIONAL_REFERENCE_FILE if args.additional else ALTERNATE_REFERENCE_FILE,)
+            for name in names:
+                (folder / name).unlink(missing_ok=True)
             print("已移除恢复参考")
         else:
-            save_reference(folder, args.preset, sys.stdin.buffer.read(MAX_JPEG + 1), alternate=args.alternate)
+            save_reference(folder, args.preset, sys.stdin.buffer.read(MAX_JPEG + 1),
+                           alternate=args.alternate, additional=args.additional)
             print("已保存恢复参考")
     except (ValueError, OSError, KeyError, cv2.error):
         parser.exit(1, "无法保存或移除恢复参考，请核对镜头和空房画面。\n")
