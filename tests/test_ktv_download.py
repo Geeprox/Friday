@@ -213,6 +213,30 @@ def test_non_numeric_or_out_of_range_song_ids_never_launch(environment, value):
     assert result["code"] == "invalid_request" and calls == []
 
 
+@pytest.mark.parametrize(
+    ("probe_version", "ffmpeg_version", "ready"),
+    [("9.1", "9.1", True), ("9.1", "9.0.2", False), ("9.10", "9.10", False)],
+)
+def test_media_validators_require_a_matching_supported_release(environment, monkeypatch, probe_version, ffmpeg_version, ready):
+    adapter, make, _ = environment
+    make()
+    run = download._run
+
+    def versioned(argv, *args, **kwargs):
+        if argv[1:] == ["-version"]:
+            tool = Path(argv[0]).name
+            version = {"ffprobe": probe_version, "ffmpeg": ffmpeg_version}[tool]
+            return f"{tool} version {version} fixture\n".encode()
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(download, "_run", versioned)
+    result = adapter.acquire("123456", timeout=5)
+    if ready:
+        assert result["status"] == "ready" and result["full_decode_verified"]
+    else:
+        assert result["detail_code"] == "validation_tool_version_mismatch"
+
+
 def test_real_mp3_attached_cover_is_not_counted_as_a_second_audio_stream(environment, monkeypatch, tmp_path):
     adapter, make, _ = environment
     if not adapter.ffmpeg.is_file() or not adapter.ffprobe.is_file():
@@ -246,7 +270,7 @@ def test_real_mp3_attached_cover_is_not_counted_as_a_second_audio_stream(environ
 
     monkeypatch.setattr(download, "_run", runner)
     result = adapter.acquire("123456", timeout=20)
-    assert result["status"] == "ready" and result["full_decode_verified"] is True
+    assert result["status"] == "ready" and result["full_decode_verified"] is True, result["detail_code"]
 
 
 def test_multiple_audio_streams_still_rejected(environment, monkeypatch):

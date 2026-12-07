@@ -41,7 +41,7 @@ MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_CACHE_ENTRIES = 8192
 CACHE_METADATA_RESERVE = 1024 * 1024
 DECODER_VERSION = "1.5.1"
-FFMPEG_VERSION = "9.0.2"
+FFMPEG_VERSIONS = ("9.0.2", "9.1")
 CLIENT_VERSION = "3.1.12"
 CLIENT_BUILD = "3444"
 CLIENT_RESOURCE_SHA256 = "1bf0665902409a3059d1abd79b01c9a37881de18372053950cf2cc8eebf9263b"
@@ -508,11 +508,17 @@ class NetEaseDownloadAdapter:
         )
         if version.decode(errors="replace").strip() != "ncmdump version " + DECODER_VERSION:
             raise DownloadError("decode_failed", "decoder_version_mismatch")
+        # 两个验证工具必须来自同一受支持的 FFmpeg 版本。
+        matching_versions = FFMPEG_VERSIONS
         for tool, name in [(self.ffprobe, "ffprobe"), (self.ffmpeg, "ffmpeg")]:
             version = _run(
                 [str(tool), "-version"], cancel, min(deadline, time.monotonic() + 5), job, capture=True
             )
-            if not version.startswith((name + " version " + FFMPEG_VERSION + " ").encode()):
+            matching_versions = tuple(
+                supported for supported in matching_versions
+                if version.startswith(f"{name} version {supported} ".encode())
+            )
+            if not matching_versions:
                 raise DownloadError("decode_failed", "validation_tool_version_mismatch")
         output = _directory(job / "decoded", create=True)
         _run([str(self.decoder), str(copied), "-o", str(output)], cancel, deadline, job)

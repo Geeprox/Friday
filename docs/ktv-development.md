@@ -106,7 +106,7 @@ KTV 设置中的「音源授权与下载品质」默认优先下载 320 kbps MP3
 
 ![音源下载品质](screenshots/ktv-source-quality.png)
 
-正式下载入口为 Mac 本地接口适配器，使用固定版本 `@neteasecloudmusicapienhanced/api` 4.41.1 的窄 stdin/stdout 桥，不启动该库的通用 HTTP 服务。只允许登录状态、歌曲详情和正式下载 URL 等固定操作；没有任意 URL 或方法调用。客户端下载 URI 已从运行服务中禁用，既有 NCM 文件仍可离线校验复用。
+正式下载入口为 Mac 本地接口适配器，使用固定版本 `@neteasecloudmusicapienhanced/api` 4.41.1 的窄 stdin/stdout 桥，不启动该库的通用 HTTP 服务。只允许登录状态、歌曲详情和正式下载 URL 等固定操作；没有任意 URL 或方法调用。客户端下载 URI 已从运行服务中禁用，既有 NCM 文件仍可离线校验复用。校验已有 NCM 时，Mac 上的 `ffmpeg` 和 `ffprobe` 须同为 9.0.2 或同为 9.1。封面可作为独立图像流存在，音轨仍须完整解码。
 
 Friday「家庭 KTV」和兼容的本机 `/console` 均在当前设置页上显示音源授权弹窗。打开弹窗时读取现有授权状态。点击「打开网易云官方登录」或「重新授权」后，由用户在官方窗口完成认证。可用右上角关闭按钮或 Esc 返回原设置位置。官方窗口只保存下载所需 Cookie 到 `source-account/session.json`（0600），不读取浏览器或原客户端现有凭据。接口二维码遭风控拒绝时停止轮询，不反复重试或伪装环境。登录成功和真实新歌下载分别验收。
 
