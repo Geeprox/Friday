@@ -139,6 +139,21 @@ sys.stdin.read()
     assert not workspace_references.workspace_in_use(root)
 
 
+@pytest.mark.parametrize("other_process", [False, True])
+def test_mac_scan_matches_the_owned_lock_without_full_filename(tmp_path, monkeypatch, other_process):
+    lock = tmp_path / "running.lock"
+    lock.touch()
+    info = lock.stat()
+    pid = os.getpid() + other_process
+    records = f"p{pid}\0\nf4\0D{info.st_dev:x}\0i{info.st_ino}\0\n".encode()
+    scan = subprocess.CompletedProcess([], 0, stdout=records, stderr=b"")
+
+    monkeypatch.setattr(workspace_references.sys, "platform", "darwin")
+    monkeypatch.setattr(workspace_references, "_scan", lambda *_args, **_kwargs: scan)
+
+    assert workspace_references.workspace_in_use(tmp_path, own_lock=lock) is other_process
+
+
 def test_cleanup_preserves_workspace_when_reference_scan_is_incomplete(tmp_path, monkeypatch):
     def incomplete(*_args, **_kwargs):
         return subprocess.CompletedProcess([], 0, stdout=b"p1\0\n", stderr=b"lsof: unexpected warning\n")

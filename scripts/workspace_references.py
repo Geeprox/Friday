@@ -31,13 +31,17 @@ def workspace_in_use(root, *, own_lock=None):
     """检查当前可见的引用，只允许本进程持有指定的锁文件。"""
     root = root.resolve(strict=True)
     darwin = sys.platform == "darwin"
+    allowed_identity = None
     if darwin:
         # Darwin 的 libproc 会直接返回设备和 inode。用这些字段核对本地文件，
         # 避免为了扫描目标目录而逐一 stat 其他挂载点。
         identities = set()
         for entry in chain((root,), root.rglob("*")):
             info = entry.lstat()
-            identities.add((info.st_dev, info.st_ino))
+            identity = info.st_dev, info.st_ino
+            identities.add(identity)
+            if entry == own_lock:
+                allowed_identity = identity
         scan = _scan(["-b", "-F0pfDin"], timeout=10, attempts=2)
         diagnostics = _DARWIN_SKIPPED_STAT.sub(b"", scan.stderr)
         if scan.returncode != 0 or not scan.stdout:
@@ -63,14 +67,14 @@ def workspace_in_use(root, *, own_lock=None):
         if pid is None or b"f" not in fields:
             raise OSError("workspace_reference_scan_incomplete")
         name = fields.get(b"n", b"")
-        if pid == own_pid and name == allowed_name:
+        identity = (int(fields[b"D"], 16), int(fields[b"i"])) if darwin and b"D" in fields and b"i" in fields else None
+        # Darwin 的 -b 模式可能省略完整文件名。仍只放行本进程持有的同一个锁文件。
+        if pid == own_pid and (name == allowed_name or allowed_identity is not None and identity == allowed_identity):
             continue
         if not darwin:
             return True
         if name == name_prefix or name.startswith(name_prefix + b"/"):
             return True
-        if b"D" in fields and b"i" in fields:
-            identity = (int(fields[b"D"], 16), int(fields[b"i"]))
-            if identity in identities:
-                return True
+        if identity in identities:
+            return True
     return False
