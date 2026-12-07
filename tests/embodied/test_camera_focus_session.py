@@ -54,7 +54,7 @@ async def frame(camera, origin, session, *, active=True, registration="locked", 
         scope.update(people=list(people), detection={"faces": []},
                      layout={"registration": {"status": registration}}, now=now, capture=None,
                      SELECTED={"id": h.camera_id}, identities=SimpleNamespace(session=session),
-                     voice_captured_mono=now)
+                     voice_captured_mono=now, camera_active=active)
         code = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
         exec(compile(code, str(WORKER), "exec"), scope)
         await scope["receive"]()

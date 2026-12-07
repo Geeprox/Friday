@@ -38,6 +38,7 @@ class Transport:
         from .miot_spec import camera_properties
 
         selected = camera(camera_id)
+        self.selected = selected
         self.refs = camera_properties(selected)
         self.did = selected["device"]["did"]
         self.region = selected.get('region', 'cn')
@@ -97,6 +98,14 @@ class Transport:
         if result.get("code") != 0:
             raise RuntimeError("camera_write_code_" + str(result.get("code")))
         return {"code": 0, "property": name, "value": value}
+
+    async def recall(self, preset, before_send):
+        from .miloco_preset import recall
+
+        async with self._io_lock:
+            if self._closed:
+                raise RuntimeError("camera_transport_closed")
+            await recall(self.selected, self.refs, preset, before_send)
 
     async def close(self):
         async with self._io_lock:
@@ -237,6 +246,23 @@ class CameraLease:
         began = time.monotonic()
         await self.io.write("active_preset", int(preset))
         self.event("preset_command_accepted", preset=preset)
+        await self.read_until({"active_preset": preset})
+        self.active = preset
+        self.event("preset_acknowledged", preset=preset, latency_ms=round((time.monotonic() - began) * 1000))
+
+    async def recall(self, preset, before_send):
+        if preset not in {row["idx"] for row in self.presets} or type(preset) is not int:
+            raise ValueError("unknown_preset")
+        began = time.monotonic()
+
+        def dispatch():
+            if self.lock_fd is None or not self.snapshot or self.snapshot.get("status") != "owned":
+                raise RuntimeError("camera_not_owned")
+            before_send()
+            self.event("preset_command_start", preset=preset)
+
+        await self.io.recall(preset, dispatch)
+        self.event("preset_command_accepted", preset=preset, transport="miloco")
         await self.read_until({"active_preset": preset})
         self.active = preset
         self.event("preset_acknowledged", preset=preset, latency_ms=round((time.monotonic() - began) * 1000))

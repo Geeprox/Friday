@@ -54,6 +54,8 @@ from homeplane.embodied.camera_wall import CameraWall
 from homeplane.embodied.stable_tracks import StableTracks as Tracks
 from homeplane.embodied.pet_tracks import PetTracks
 from homeplane.embodied.camera_audio import AudioIngress, WakeCameraCue
+from homeplane.embodied.camera_interaction import active_revision as camera_input_revision
+from homeplane.embodied.camera_view_recovery import ViewRecall
 from homeplane.embodied.voice_routing import VoiceRouting
 from homeplane.embodied.vision_pipe import VisionProcess
 from homeplane.people.live import IdentityStore, analyze, close_identity
@@ -114,7 +116,8 @@ party_camera = PartyCamera()
 recorder = PageRecording(DATA / "recordings")
 record_lock = asyncio.Lock()
 voice_routing = VoiceRouting(lambda: interaction_enabled and not (PRIVATE / 'voice-input-paused').exists())
-home = HomeService(SELECTED['id'], voice_routing=voice_routing, show_cover=lambda: games.selected_mode == "home")
+home = HomeService(SELECTED['id'], voice_routing=voice_routing, show_cover=lambda: games.selected_mode == "home",
+                   input_revision=lambda: camera_input_revision(SELECTED['id'], directory=PRIVATE))
 from homeplane.embodied.interaction import InteractionEngine
 from homeplane.embodied.interaction_fleet import InteractionFleet
 from homeplane.embodied.practice import RecognitionPractice
@@ -151,6 +154,17 @@ def interaction_game_window(camera_id, now):
     return game_window, party_window[:2], game_active
 
 
+def sync_camera_input(service, camera_id, now):
+    before = service.input_revision
+    revision = service.sync_input()
+    if revision != before:
+        item = fleet.cameras.get(camera_id)
+        if item is not None:
+            fleet.clear(camera_id)
+            item['engine'].require_release('input_paused', not_before=now)
+    return revision
+
+
 async def dispatch_interactions(events):
     for event in events:
         game, party, _ = interaction_game_window(event['camera'], time.monotonic())
@@ -161,11 +175,16 @@ async def dispatch_interactions(events):
             if blocked or expected_window != (game, party):
                 return
             service = home if e['camera'] == SELECTED['id'] else secondary_homes.get(e['camera'])
-            if not (interaction_enabled and service and service.armed and interaction_source_current(e)
-                    and fleet.current(e,time.monotonic())) or practice.suppresses(e['camera']):return
+            input_revision = e['_input_revision']
+            if not (interaction_enabled and service and service.armed
+                    and camera_input_revision(e['camera'], directory=PRIVATE) == input_revision
+                    and interaction_source_current(e) and fleet.current(e,time.monotonic())):
+                return
+            if practice.suppresses(e['camera']):
+                return
             from homeplane.embodied.bridge import command
             receipt = await command(None,e['action'],e['event_id'],target=e['target'],camera_id=e['camera'],
-                gesture={k:e[k] for k in ('binding','revision','observed_mono')})
+                gesture={k:e[k] for k in ('binding','revision','observed_mono')}, input_revision=input_revision)
             action={'open':'打开','close':'关闭','on':'开启','off':'关闭'}.get(e['action'],'设备控制')
             outcome='设备状态已更新' if receipt.get('reached_target') else '指令已发送' if receipt.get('acknowledged') else '未执行'
             wall.notice(e['camera'],action+' · '+outcome)
@@ -322,7 +341,14 @@ async def secondary_observation(observation, process):
         time.time()-(time.monotonic()-observation['captured_mono']),
         hands=observation['hands'],
         moving=observation['registration'].get('status') in {'moving','settling','lost','stale'})
-    active=interaction_enabled
+    if camera_id not in secondary_homes:
+        secondary_homes[camera_id] = HomeService(
+            camera_id, voice_provider=home, voice_routing=voice_routing,
+            input_revision=lambda: camera_input_revision(camera_id, directory=PRIVATE),
+        )
+    service = secondary_homes[camera_id]
+    input_revision = sync_camera_input(service, camera_id, observation['now'])
+    active = interaction_enabled and input_revision is not None
     game_window, party_window, game_active = interaction_game_window(camera_id, observation['now'])
     events=fleet.update(camera_id,observation['session'],observation['people'],observation['hands'],
         observation['registration'],active and not game_active,observation['now'],
@@ -331,11 +357,9 @@ async def secondary_observation(observation, process):
     for event in events:
         event['_game_window'] = game_window
         event['_party_window'] = party_window
+        event['_input_revision'] = input_revision
     await dispatch_interactions(events)
     if not secondary_frame_current(observation, process):return
-    if camera_id not in secondary_homes:
-        secondary_homes[camera_id] = HomeService(camera_id, voice_provider=home, voice_routing=voice_routing)
-    service=secondary_homes[camera_id]
     if active and not service.enabled:await service.enable()
     if not secondary_frame_current(observation, process):return
     service.armed=active
@@ -372,10 +396,13 @@ bindings = ActionBindings(registry)
 configure(registry, bindings, games, home)
 
 
-async def motor_step(direction, observed=None, expected_intent=None, decision_current=None):
-    global motor_sequence, motion_generation, motor_last_sent
-    if direction not in ("left", "right", "up", "down"):
+async def motor_step(direction, observed=None, expected_intent=None, decision_current=None, *, recall_started=None):
+    global motor_sequence
+    reference = direction if not isinstance(direction, str) and isinstance(direction, ViewRecall) else None
+    if reference is None and direction not in ("left", "right", "up", "down"):
         raise ValueError("invalid_motor_direction")
+    if reference is not None and (observed is None or decision_current is None or recall_started is None):
+        raise ValueError("invalid_room_view_recall")
     if state.get('status')=='shutter_closed':raise RuntimeError('privacy_shutter_closed')
     if (
         not capture
@@ -401,48 +428,63 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
     expires = min(began+1.5, observed+1.5) if observed is not None else began+1.5
     sent = False
     home.runtime_log.record('embodied.command','start',correlation=correlation)
+    def reserve_motion():
+        global motion_generation, motor_last_sent
+        # 校验和派发之间不等待，避免旧画面或旧模式仍然推动云台。
+        if state.get('status')=='shutter_closed':raise RuntimeError('privacy_shutter_closed')
+        if (capture is not owned_capture or getattr(owned_capture, 'returncode', None) is not None
+                or camera_lease is not owned_lease
+                or not camera_lease.snapshot or camera_lease.snapshot.get('status')!='owned'):
+            raise RuntimeError('camera_not_owned')
+        if motion_generation != owned_motion_generation:
+            raise RuntimeError('capture_source_changed')
+        if expected_intent is not None and (camera_planner is not owned_planner
+                or not camera_planner or camera_planner.intent_revision != expected_intent):
+            raise RuntimeError('camera_intent_changed')
+        now = time.monotonic()
+        if observed is not None and (not 0 <= now-observed <= 1.5
+                or camera_planner and camera_planner.mode=='hold'
+                or state.get('status')!='live' or state.get('tracking_current') is not True
+                or not 0 <= now-last_frame <= 1.5 or last_frame <= motor_last_sent
+                or decision_current is not None and not decision_current()):
+            raise RuntimeError('stale_input')
+        if now >= expires:
+            raise RuntimeError('motor_request_expired')
+        motion_generation += 1
+        safety.clear_view(SELECTED['id'])
+        calibration_frames.clear()
+        motor_last_sent = now
+        state['_patrol_view'] = state['room_coverage'] = state['room_view_source'] = None
+        state['scene'] = {'objects': []}
+        identities.discard()
+        fleet.clear(SELECTED['id'])
+        home.selected = False
+        home.epoch += 1
+        home.vad = []
+        home.pending_audio = None
+        if room:
+            room.expect_motion(now, 2)
+
     try:
         if not await camera_is_open(SELECTED):
             close_primary_view()
             raise RuntimeError('privacy_shutter_closed')
+        if reference is not None:
+            def dispatch_recall():
+                nonlocal sent
+                reserve_motion()
+                recall_started(time.monotonic())
+                sent = True
+
+            await owned_lease.recall(reference.preset, dispatch_recall)
+            home.runtime_log.record('embodied.command', 'result', correlation=correlation,
+                elapsed_ms=round((time.monotonic() - began) * 1000))
+            return {'status': 'acknowledged'}
         async with room_lock:
             if not await camera_is_open(SELECTED):
                 close_primary_view()
                 raise RuntimeError('privacy_shutter_closed')
-            # Registration and privacy reads may have waited. No await separates
-            # the final authority/observation check from reserving and writing.
-            if state.get('status')=='shutter_closed':raise RuntimeError('privacy_shutter_closed')
-            if (capture is not owned_capture or camera_lease is not owned_lease
-                    or not camera_lease.snapshot or camera_lease.snapshot.get('status')!='owned'):
-                raise RuntimeError('camera_not_owned')
-            if motion_generation != owned_motion_generation:
-                raise RuntimeError('capture_source_changed')
-            if expected_intent is not None and (camera_planner is not owned_planner
-                    or not camera_planner or camera_planner.intent_revision != expected_intent):
-                raise RuntimeError('camera_intent_changed')
-            now = time.monotonic()
-            if observed is not None and (not 0 <= now-observed <= 1.5
-                    or camera_planner and camera_planner.mode=='hold'
-                    or state.get('status')!='live' or state.get('tracking_current') is not True
-                    or not 0 <= now-last_frame <= 1.5 or last_frame <= motor_last_sent
-                    or decision_current is not None and not decision_current()):
-                raise RuntimeError('stale_input')
-            if now >= expires:
-                raise RuntimeError('motor_request_expired')
-            motion_generation += 1
-            safety.clear_view(SELECTED['id'])
-            calibration_frames.clear()
-            motor_last_sent = now
-            state['_patrol_view'] = None
-            state['scene'] = {'objects': []}
-            identities.discard()
-            fleet.clear(SELECTED['id'])
-            home.selected = False
-            home.epoch += 1
-            home.vad = []
-            home.pending_audio = None
-            if room:
-                room.expect_motion(now, 2)
+            reserve_motion()
             capture.stdin.write((json.dumps(dict(action='motor_step', direction=direction,
                 request_id=request_id, expires_mono=expires))+'\n').encode())
             sent = True
@@ -484,7 +526,7 @@ async def camera_search():
         planner.intent_status = intent.status
         if os.environ.get("FRIDAY_CAMERA_HOLD")=="1":planner.mode="hold"
         camera_planner = planner
-        director = CameraDirector()
+        director = CameraDirector(presets=lease.presets)
         from homeplane.embodied.camera_follow_picker import CameraFollowPicker
 
         planner.follow_picker = CameraFollowPicker(director, lambda: primary_follow_sample(),
@@ -534,11 +576,20 @@ async def camera_search():
                             review_pending=safety.review_pending(SELECTED['id'], current.get('session_id')),
                             fall_pending=safety.fall_pending(SELECTED['id'], current.get('session_id')),
                             sound_cue=camera_motion_cue(SELECTED['id'], current, director.sound_search_cue))
-                    await motor_step(direction, sample['_local_received'], expected_intent=planner.intent_revision,
-                                     decision_current=decision_current)
-                    director.sent(time.monotonic())
-                    lease.event('local_follow_impulse', direction=direction)
-                except (RuntimeError, OSError, TimeoutError) as error:
+                    if isinstance(direction, str):
+                        await motor_step(direction, sample['_local_received'], expected_intent=planner.intent_revision,
+                                         decision_current=decision_current)
+                        director.sent(time.monotonic())
+                        lease.event('local_follow_impulse', direction=direction)
+                    else:
+                        await motor_step(direction, sample['_local_received'], expected_intent=planner.intent_revision,
+                                         decision_current=decision_current, recall_started=director.reference_dispatched)
+                except (RuntimeError, ValueError, OSError, TimeoutError) as error:
+                    if not isinstance(direction, str):
+                        director.view_recovery.refused(time.monotonic(), error)
+                        state['camera_control'] = dict(planner.public(lease.presets), **director.public())
+                        await asyncio.sleep(.3)
+                        continue
                     # Capture connection is not ready during startup; retry only
                     # after a new fresh observation, with no queued motor commands.
                     if str(error) not in {'stale_input', 'camera_intent_changed', 'motor_busy', 'motor_request_expired', 'capture_source_changed'}:
@@ -591,6 +642,8 @@ def view():
     now = time.monotonic()
     result = dict(state)
     result.pop('_patrol_view', None)
+    result.pop('room_coverage', None)
+    result.pop('room_view_source', None)
     result.pop('_preview_gestures', None)
     result.pop('_wake_source', None)
     result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
@@ -1092,7 +1145,9 @@ async def run_source(my_generation):
                     continue
                 last_selection = games.selected_mode
                 game_window, party_window, game_active = interaction_game_window(SELECTED['id'], time.monotonic())
-                gesture_active = interaction_enabled and not game_active
+                input_revision = sync_camera_input(home, SELECTED['id'], now)
+                camera_active = interaction_enabled and input_revision is not None
+                gesture_active = camera_active and not game_active
                 practice.observe(SELECTED['id'], identities.session, people, hands,
                     layout['registration'], now, now-(time.time()-item['received_at']),
                     hands_sampled=detection.get('hands_sampled', True))
@@ -1103,10 +1158,11 @@ async def run_source(my_generation):
                 for event in interaction_events:
                     event['_game_window'] = game_window
                     event['_party_window'] = party_window
+                    event['_input_revision'] = input_revision
                 voice_now = time.monotonic()
                 voice_captured_mono = voice_now - (time.time() - item['received_at'])
                 home.audio_allowed=fleet.voice(SELECTED['id'],voice_now,session=identities.session,
-                    enabled=interaction_enabled and home.armed and 0 <= voice_now-now <= 1.5
+                    enabled=camera_active and home.armed and 0 <= voice_now-now <= 1.5
                         and not (PRIVATE/'voice-input-paused').exists())
                 await home.observe(
                     people,
@@ -1114,7 +1170,7 @@ async def run_source(my_generation):
                     layout["registration"],
                     now,
                     capture,
-                    interaction_enabled and home.armed,
+                    camera_active and home.armed,
                     fleet.cameras.get(SELECTED['id'], {}).get('owner'),
                     gestures_enabled=False,
                     sound_review=safety.sound_requested(SELECTED['id']),
@@ -1156,6 +1212,8 @@ async def run_source(my_generation):
                     animals_intent=pet_revision if pet_active else None,pet_tracking=pet_tracks.public(),
                     scene_visible=scene_visible,
                     _patrol_view=getattr(frame_room, 'patrol_view', None) if registered else None,
+                    room_coverage=getattr(frame_room, 'room_coverage', None) if registered else None,
+                    room_view_source=getattr(frame_room, 'nonce', None) if registered else None,
                     _wake_source=(item.get('capture_session'), item.get('camera_source_context')),
                     reason=None,
                     frame=item["jpeg"],

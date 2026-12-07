@@ -41,6 +41,8 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/camera-perception-status.png':
         '9a7df5a50fee28fcad2b18e745566e6a70ab560bb29bbd278c57d885bf02d3f8',
     # 摄像头详情使用合成色条和固定的手势读数。
+    'docs/screenshots/camera-interaction-settings.png':
+        'f700093133a85f9ef36be52a2e1fd4549c485c7e161a5583c379b36996ad9b5e',
     'docs/screenshots/camera-preview-gesture.png':
         '1cca10f09119fdad225215834f98d96cdf5acc4a75d5f8bdc5448f2687133b48',
     # 固定合成灯具配置示例，无家庭设备或写入请求。

@@ -21,6 +21,15 @@ CAMERA=dict(id='cam_1111111111',device={'did':'synthetic-camera'})
 def actual(path, name, scope):
     if path.endswith('/worker.py') and name in {'secondary_observation', 'dispatch_interactions'}:
         actual(path, 'interaction_game_window', scope)
+        if name == 'secondary_observation':
+            actual(path, 'sync_camera_input', scope)
+            for service in scope.get('secondary_homes', {}).values():
+                if not hasattr(service, 'sync_input'):
+                    service.input_revision = 0
+                    service.sync_input = lambda: 0
+        if name == 'dispatch_interactions':
+            scope.setdefault('PRIVATE', None)
+            scope.setdefault('camera_input_revision', lambda _camera, *, directory: 0)
     nodes=[n for n in ast.walk(ast.parse(Path(path).read_text()))
            if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name==name]
     assert len(nodes)==1

@@ -5,7 +5,7 @@ const cameraPanel=source.slice(source.indexOf(' function cameraPanel('),source.i
 const stopPreview=source.slice(source.indexOf(' function stopPreview('),source.indexOf('\n function cameraPanel('));
 const all=n=>[n,...n.children.flatMap(all)],settle=()=>new Promise(setImmediate);
 
-function panel({supported=true,recognition=true,powerEnabled=true,initialMode='auto',handGestures=[]}={}){
+function panel({supported=true,recognition=true,powerEnabled=true,initialMode='auto',handGestures=[],interactionEnabled=true}={}){
  class Element{
   constructor(tag){this.tagName=tag;this.children=[];this.attrs={};this.textContent='';this.isConnected=true;this.hidden=false;this.classList={toggle(){}};}
   append(...nodes){this.children.push(...nodes);}setAttribute(k,v){this.attrs[k]=String(v);}removeAttribute(k){delete this.attrs[k];}
@@ -14,6 +14,7 @@ function panel({supported=true,recognition=true,powerEnabled=true,initialMode='a
  const h=(tag,text,attrs={})=>{const n=new Element(tag);n.textContent=text||'';for(const[k,v]of Object.entries(attrs)){n.setAttribute(k,v);if(k==='class')n.className=v;if(k==='hidden')n.hidden=true;}return n;};
  const add=(n,...children)=>{n.append(...children);return n;};
  const slot=new Element('section'),requests=[],pending={},routes=[];let mode=initialMode,phase=mode==='survey'?'patrolling':'following',tick,deferRead=false,deferControl=false,deferPower=false;
+ let interactionRevision=0;
  let state='live',revision=0,result=null,confirmed=mode==='survey'?4:0,oldReport=null,failRead=false,interruption=null;
  const report=()=>({state,primary:true,recognition_enabled:recognition,recognition:recognition?'running':'waiting',hand_gestures:handGestures,camera_control:{owner:'friday',mode,phase,
   intent_revision:String(revision),survey_result:result,survey_confirmed_moves:confirmed,survey_total_steps:10,survey_interruption:interruption,
@@ -31,6 +32,13 @@ function panel({supported=true,recognition=true,powerEnabled=true,initialMode='a
    if(deferPower)return new Promise(resolve=>pending.power=()=>resolve(report()));
    return report();
   }
+   if(path.endsWith('/interaction')){
+    if(body){
+     assert.equal(body.expected_revision,interactionRevision);
+     interactionEnabled=body.enabled;interactionRevision++;
+    }
+    return {enabled:interactionEnabled,revision:interactionRevision};
+   }
    if(path.endsWith('/preview/stop'))return{state:'stopped'};
    if(path.endsWith('/control')){if(deferControl){deferControl=false;return new Promise(resolve=>pending.control=()=>resolve(apply(body.mode)));}return apply(body.mode);}
    if(path.endsWith('/preview')){if(body)return{preview_token:'synthetic-preview',state:'live'};if(failRead){failRead=false;throw Error('synthetic_disconnect');}const value=oldReport||report();oldReport=null;if(deferRead){deferRead=false;return new Promise(resolve=>pending.read=()=>resolve(value));}return value;}
@@ -162,4 +170,22 @@ test('镜头预览显示稳定手势并在停止查看时清空',async()=>{
  assert.equal(label.hidden,false);assert.equal(label.textContent,'刚识别到拇指向下');
  await c.click('停止查看');
  assert.equal(label.hidden,true);assert.equal(label.textContent,'');
+});
+
+
+test('逐镜头互动开关读取保存状态且不操作镜头电源',async()=>{
+ const c=panel({interactionEnabled:false});await settle();
+ const label='允许这台镜头接收语音和手势';
+ const toggle=c.button(label);
+ assert.equal(toggle.attrs.role,'switch');
+ assert.equal(toggle.attrs['aria-checked'],'false');
+ assert.equal(toggle.textContent,'已关闭');
+ await c.click(label);
+ assert.equal(toggle.attrs['aria-checked'],'true');
+ assert.equal(toggle.textContent,'已开启');
+ await c.click(label);
+ assert.equal(toggle.attrs['aria-checked'],'false');
+ const changes=c.requests.filter(r=>r.body).map(r=>[r.path,r.body.enabled,r.body.expected_revision]);
+ assert.deepEqual(changes,[['/api/embodied/cameras/cam_1111111111/interaction',true,0],
+  ['/api/embodied/cameras/cam_1111111111/interaction',false,1]]);
 });

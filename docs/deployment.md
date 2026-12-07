@@ -32,6 +32,10 @@ Web 控制面与合成示例，不下载模型、Miloco SDK 或家庭数据。
 下，收到唤醒词的镜头会根据当前画面确认人物，画面无人时短时查看两侧。看向稳定画面的镜头
 说出指令时，Friday 也可以根据确认的注视接收。要使用已关闭的镜头，请先在米家打开它。
 
+在摄像头详情用「语音与手势」暂停或恢复这台镜头的家居互动。其他镜头、该镜头的预览和独立启用的监测照常运行。设置在重启后保留。恢复后重新说一次指令，或先放下手再重新做动作。
+
+![摄像头详情显示语音与手势开关，合成示例](screenshots/camera-interaction-settings.png)
+
 **运动训练时可以保留窗帘手势规则吗？** 可以。进入体感游戏后，主镜头和登记在同一房间
 的副镜头暂停设备手势。退出游戏后，先放松手臂，再重新做一次绑定动作。家庭语音和其他房间的
 设备手势继续可用。镜头归属以自己的房间登记为准。
@@ -44,6 +48,18 @@ Web 控制面与合成示例，不下载模型、Miloco SDK 或家庭数据。
 下图使用固定合成输入，不连接设备；参见[感知状态示例](../fixtures/homeplane/camera-perception.html)。
 
 ![互动控制中的画面、感知延迟和镜头关闭状态（合成示例）](screenshots/camera-perception-status.png)
+
+### 自动回到房间视角
+
+已经登记并允许云台接管的镜头可为已有的米家预置位保存一张空房参考。光线变化较大的房间可以在同一预置位加最多两份备用参考。处于自动模式且空闲时，镜头发现覆盖偏离会尝试返回。新画面确认覆盖后，状态才显示房间视角可用。手动接管、互动、游戏和待复核事件优先。
+
+```sh
+python -m homeplane.embodied.camera_view_reference --camera "$camera_id" --preset "$preset" < "$reference_jpeg"
+python -m homeplane.embodied.camera_view_reference --camera "$camera_id" --preset "$preset" --alternate < "$alternate_jpeg"
+python -m homeplane.embodied.camera_view_reference --camera "$camera_id" --preset "$preset" --additional < "$additional_jpeg"
+```
+
+在摄像头识别环境运行，先把镜头标识、预置位编号和自己的空房 JPEG 路径填入上述变量。需要移除某份备用参考时，将该份的选项与 `--clear` 一起使用。已有参考继续使用原镜头登记和预置位，换机或更换预置位后需重新确认画面。
 
 ## 2. 准备 Miloco
 
@@ -61,7 +77,7 @@ python3 scripts/setup-dependencies.py prepare
 ./scripts/install-miloco.sh data/deployment/miloco/v2026.10.16/install.sh --agent-platform=openclaw --agent-prepare
 ```
 
-按上游输出打开本机页面，完成小米账号绑定，再按同一平台指南运行 `--agent-finish` 及所需参数。Friday 的安装入口复核脚本摘要，并在官方安装阶段成功后登记授权恢复组件。需要查阅离线指南时，`python3 scripts/setup-dependencies.py miloco-source` 会核对版本对应的 Git 提交并返回源码目录。已有可用家庭服务的日常启动不重复安装。
+按上游输出打开本机页面，完成小米账号绑定，再按同一平台指南运行 `--agent-finish` 及所需参数。Friday 的安装入口复核脚本摘要，并在官方安装阶段成功后登记授权恢复组件。需要查阅离线指南时，`python3 scripts/setup-dependencies.py miloco-source` 会核对版本对应的 Git 提交并返回源码目录。已有可用家庭服务的日常启动不重复安装。桌面会读取官方 Miloco 运行配置里的本机凭据路径。通过 `MILOCO_HOME` 或部署专用凭据路径指定的独立实例仍然优先。
 
 ## 3. 摄像头与媒体
 

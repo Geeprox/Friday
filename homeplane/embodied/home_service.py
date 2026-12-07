@@ -54,8 +54,10 @@ def voice_command_outcome(receipt):
 
 class HomeService:
     def __init__(self, camera_id=None, voice_provider=None, *, voice_preferences=None, voice_routing=None,
-                 show_cover=None):
+                 show_cover=None, input_revision=None):
         self.camera_id = camera_id
+        self.read_input_revision = input_revision or (lambda: 0)
+        self.input_revision = 0
         self.voice_provider = voice_provider
         self.voice_routing = voice_routing
         self.voice_preferences=voice_preferences or read_preferences
@@ -178,7 +180,8 @@ class HomeService:
             self.poller = asyncio.create_task(self.poll_curtain())
         self.enabled = True
         self.state['enabled'] = True
-        self.ensure_voice()
+        if self.read_input_revision() is not None:
+            self.ensure_voice()
         # Muting Friday's replies must not silently turn off gaze/voice input.
         if VOICE_INPUT_PAUSED.exists():
             self.discard_audio()
@@ -211,9 +214,28 @@ class HomeService:
         t.add_done_callback(self.jobs.discard)
         return t
 
+    def sync_input(self):
+        revision = self.read_input_revision()
+        if revision != self.input_revision:
+            self.input_revision = revision
+            self.epoch += 1
+            self.discard_audio()
+            self.pending_audio = self.camera_focus = self.wake_camera = None
+            self.selected = False
+            self.gesture.reset()
+            self.attention.update([], [], time.monotonic())
+            self.gate_sent = -100.0
+            if self.voice_routing is not None:
+                self.voice_routing.discard(self.camera_id)
+        return revision
+
+    def input_current(self, revision):
+        return revision is not None and self.read_input_revision() == revision
+
     @observe("embodied.command")
-    async def command(self, action, event_id, source):
-        receipt = await bridge.command("窗帘", action, event_id, camera_id=getattr(self,'camera_id',None))
+    async def command(self, action, event_id, source, *, input_revision=None):
+        options = {"input_revision": input_revision} if input_revision is not None else {}
+        receipt = await bridge.command("窗帘", action, event_id, camera_id=getattr(self, "camera_id", None), **options)
         self.state["last_event"] = {"source": source, "action": action, "receipt": receipt, "at": time.time()}
         return receipt
 
@@ -222,7 +244,8 @@ class HomeService:
         sound_review=False, session_id=None, captured_mono=None,
     ):
         session = session_id if type(session_id) is str and 0 < len(session_id) <= 128 else None
-        selected = bool(selected and self.enabled and self.armed and session is not None)
+        input_revision = self.sync_input()
+        selected = bool(selected and self.enabled and self.armed and session is not None and input_revision is not None)
         continuous = 0 <= time.monotonic() - self.last_video < CAMERA_INPUT_MAX_AGE
         source_changed = session != self.camera_session or not continuous
         if selected != self.selected or source_changed:
@@ -256,7 +279,8 @@ class HomeService:
         elif gestures_enabled:
             event = self.gesture.update(next((p for p in people if p["id"] == owner), None), now)
             if event:
-                self.spawn(self.command(event["action"], event["id"], "window_gesture"))
+                self.spawn(self.command(event["action"], event["id"], "window_gesture",
+                                        input_revision=input_revision))
         if capture and capture.stdin and now - self.gate_sent > 0.4:
             self.gate_sent = now
             # Keep the wake-word path available even with no qualified face. Audio is
@@ -346,7 +370,8 @@ class HomeService:
         return await asyncio.shield(job)
 
     def listening(self, now):
-        return (self.selected and self.audio_allowed and not VOICE_INPUT_PAUSED.exists()
+        return (self.selected and self.audio_allowed and self.input_current(self.input_revision)
+                and not VOICE_INPUT_PAUSED.exists()
                 and self.voice_status() in ("ready", "transcribing")
                 and now >= self.reply_until and 0 <= now - self.last_video < CAMERA_INPUT_MAX_AGE
                 and (self.voice_routing is None or self.voice_routing.listening(now)))
@@ -465,6 +490,7 @@ class HomeService:
         return bool(
             self.selected
             and self.armed
+            and self.input_current(self.input_revision)
             and epoch == self.epoch
             and 0 <= now - captured < 45
             and 0 <= now - self.last_video < CAMERA_INPUT_MAX_AGE
@@ -512,6 +538,7 @@ class HomeService:
         start = cue.confirmed_mono if cue.confirmed_mono is not None else cue.captured
         if (not 0 <= now - start < WAKE_CAMERA_SECONDS
                 or sample.get('session_id') != cue.session
+                or not self.input_current(self.input_revision)
                 or VOICE_INPUT_PAUSED.exists()):
             self.wake_camera = None
             return None
@@ -540,7 +567,8 @@ class HomeService:
             return
         answer = await bridge.question(text,camera_id=self.camera_id,
             request_id=hashlib.sha256(f'voice-query:{self.camera_id}:{event}:{epoch}:{captured}'.encode()).hexdigest(),
-            captured_mono=captured,voice_revision=policy.revision,attending=attending)
+            captured_mono=captured, voice_revision=policy.revision, attending=attending,
+            input_revision=self.input_revision)
         if not current() or answer.valid_until <= datetime.now(UTC):
             command.update(state='expired',updated_at=time.time())
             self.state['reason']='这次提问已过期，请重新说一次'
@@ -560,7 +588,8 @@ class HomeService:
             return
         answer=await bridge.task(text,camera_id=self.camera_id,
             request_id=hashlib.sha256(f'voice-task:{self.camera_id}:{event}:{epoch}:{captured}'.encode()).hexdigest(),
-            captured_mono=captured,voice_revision=policy.revision,attending=attending)
+            captured_mono=captured, voice_revision=policy.revision, attending=attending,
+            input_revision=self.input_revision)
         if not current() or answer.valid_until<=datetime.now(UTC):
             if answer.proposal_ref:await bridge.discard_task(answer.proposal_ref)
             command.update(state='expired',updated_at=time.time())
@@ -713,6 +742,7 @@ class HomeService:
                     plan["action"],
                     event,
                     "local_voice" if task.get("provider") == "local_rules" else "arl_codex_voice",
+                    input_revision=self.input_revision,
                 )
                 self.state["reason"] = (
                     "窗帘位置已读回"
@@ -722,7 +752,8 @@ class HomeService:
                     else "窗帘执行暂不可用"
                 )
             elif plan["route"] == "home":
-                receipt = await bridge.command(plan["device"], plan["action"], event, camera_id=self.camera_id)
+                receipt = await bridge.command(plan["device"], plan["action"], event, camera_id=self.camera_id,
+                                               input_revision=self.input_revision)
                 self.state["last_event"] = {"source": "voice", "receipt": receipt, "at": time.time()}
                 self.state["reason"] = (
                     "已读回目标状态"

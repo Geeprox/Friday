@@ -214,7 +214,8 @@ async def test_primary_vision_failure_restarts_only_recognition_and_rebinds_fres
         practice=SimpleNamespace(suppresses=lambda _:False,observe=Mock()), party_camera=PartyCamera(),
         registry=SimpleNamespace(observe=Mock(return_value=[])), dispatch_interactions=AsyncMock(),
         calibration_frames=SimpleNamespace(clear=Mock(),publish=Mock()),rate=lambda _:0,
-        recorder=SimpleNamespace(public=lambda:{}),configuration=lambda:{'cameras':[camera]})
+        recorder=SimpleNamespace(public=lambda:{}),configuration=lambda:{'cameras':[camera]},
+        sync_camera_input=lambda *_: 0)
     owner['home'].gesture = SimpleNamespace(reset=Mock())
     owner['home'].observe = AsyncMock()
     owner['home'].speaking = False
@@ -313,7 +314,7 @@ async def test_secondary_vision_failure_keeps_preview_and_privacy_gate_on_same_c
     from tests.embodied.test_secondary_stream_recovery import CAMERA
 
     capture, failed, replacement, clock, queue, frame, spawn = camera_ports(monkeypatch, fault)
-    lease = SimpleNamespace(snapshot={'before': {'camera_power': True}},
+    lease = SimpleNamespace(snapshot={'before': {'camera_power': True}}, presets=(),
                             acquire=AsyncMock(),release=AsyncMock(return_value=True))
     io = SimpleNamespace(close=AsyncMock())
     identities = SimpleNamespace(discard=Mock(), close=Mock())

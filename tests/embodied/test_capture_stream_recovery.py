@@ -327,6 +327,7 @@ async def test_original_supervisor_retries_after_fault_and_a_replacement_receive
 
 
 def frame_continuation(scope):
+    scope.setdefault("sync_camera_input", lambda *_: 0)
     """Original post-Vision pipeline with inert recognition/layout ports."""
     from homeplane.embodied.interaction import recent_preview_gestures
     scope['recent_preview_gestures'] = recent_preview_gestures

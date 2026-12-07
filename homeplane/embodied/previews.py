@@ -7,6 +7,7 @@ import secrets
 import time
 
 from .capture_environment import capture_environment
+from .camera_view_recovery import ViewRecall
 from .paths import DATA, MODELS, PROJECT, PYTHON, camera, camera_storage
 from .camera_director import CameraDirector
 from .interaction import recent_preview_gestures
@@ -407,7 +408,7 @@ class PreviewPool:
                         if queue.full():queue.get_nowait()
                         queue.put_nowait({'type':'error', 'reason':reason})
             receiver = asyncio.create_task(receive())
-            director = CameraDirector()
+            director = CameraDirector(presets=lease.presets if lease is not None else ())
             director.apply_mode(item['mode'], item.get('mode_revision', 0))
             previous_control = item.get('camera_control') or {}
             interruption = (previous_control.get('survey_interruption')
@@ -434,7 +435,9 @@ class PreviewPool:
                     _wake_source=(observation.get('capture_session'), observation.get('camera_source_context'))
                         if observation else None,
                     _follow_jpeg=observation.get('safety_jpeg') if observation else None,
-                    _patrol_view=observation.get('_patrol_view') if observation else None)
+                    _patrol_view=observation.get('_patrol_view') if observation else None,
+                    room_coverage=observation.get('room_coverage') if observation else None,
+                    room_view_source=observation.get('room_view_source') if observation else None)
             def follow_sample():
                 sample = current_sample()
                 last_motor_sent = item.get('last_motor_sent', -100)
@@ -444,7 +447,11 @@ class PreviewPool:
                 item['follow_picker'] = CameraFollowPicker(director, follow_sample,
                     lambda: (item['mode'], item['mode_revision']), lambda mode: self._set_mode(selected['id'], item, mode))
             async def send_motion(direction, observed=None, expected_epoch=None):
-                if direction not in {'left','right','up','down'}:raise ValueError('invalid_motor_direction')
+                reference = direction if not isinstance(direction, str) and isinstance(direction, ViewRecall) else None
+                if reference is None and direction not in {'left','right','up','down'}:
+                    raise ValueError('invalid_motor_direction')
+                if reference is not None and (lease is None or observed is None or expected_epoch is None):
+                    raise ValueError('invalid_room_view_recall')
                 if item['privacy_closed']:raise RuntimeError('privacy_shutter_closed')
                 if not item.get('source_active'):raise RuntimeError('capture_source_changed')
                 if motion_lock.locked():raise RuntimeError('motor_busy')
@@ -457,11 +464,7 @@ class PreviewPool:
                     waiters[request_id] = future
                     sent = False
                     self.runtime_log.record('embodied.command','start',correlation=correlation)
-                    try:
-                        if process.returncode is not None:raise RuntimeError('camera_not_owned')
-                        if not await camera_is_open(selected):
-                            privacy_closed()
-                            raise RuntimeError('privacy_shutter_closed')
+                    def reserve_motion():
                         if item['privacy_closed']:raise RuntimeError('privacy_shutter_closed')
                         if not item.get('source_active'):raise RuntimeError('capture_source_changed')
                         if process.returncode is not None:raise RuntimeError('camera_not_owned')
@@ -484,6 +487,25 @@ class PreviewPool:
                         item['last_motor_sent'] = now
                         if recognizer is not None:recognizer.mark_motion(now)
                         if self.on_motion:self.on_motion(selected['id'])
+
+                    try:
+                        if process.returncode is not None:
+                            raise RuntimeError('camera_not_owned')
+                        if not await camera_is_open(selected):
+                            privacy_closed()
+                            raise RuntimeError('privacy_shutter_closed')
+                        if reference is not None:
+                            def dispatch_recall():
+                                nonlocal sent
+                                reserve_motion()
+                                director.reference_dispatched(time.monotonic())
+                                sent = True
+
+                            await lease.recall(reference.preset, dispatch_recall)
+                            self.runtime_log.record('embodied.command', 'result', correlation=correlation,
+                                elapsed_ms=round((time.monotonic() - began) * 1000))
+                            return {'status': 'acknowledged'}
+                        reserve_motion()
                         process.stdin.write((json.dumps(dict(action='motor_step',direction=direction,
                             request_id=request_id,expires_mono=expires))+'\n').encode())
                         sent = True
@@ -503,9 +525,11 @@ class PreviewPool:
                             elapsed_ms=round((time.monotonic()-began)*1000))
                         raise
                     except Exception as error:
-                        if str(error) not in {'stale_input', 'camera_intent_changed', 'motor_request_expired',
-                                              'privacy_shutter_closed', 'capture_source_changed', 'source_closed',
-                                              'capture_stream_unavailable'}:
+                        if reference is not None:
+                            director.view_recovery.refused(time.monotonic(), error)
+                        elif str(error) not in {'stale_input', 'camera_intent_changed', 'motor_request_expired',
+                                                'privacy_shutter_closed', 'capture_source_changed', 'source_closed',
+                                                'capture_stream_unavailable'}:
                             director.failed(time.monotonic())
                         self.runtime_log.record('embodied.command','result',correlation=correlation,
                             result='unavailable',code='runtime_error',elapsed_ms=round((time.monotonic()-began)*1000))
@@ -550,7 +574,7 @@ class PreviewPool:
                     if direction:
                         try:
                             await send_motion(direction,sample['_local_received'],epoch)
-                        except (RuntimeError, OSError, TimeoutError):
+                        except (RuntimeError, ValueError, OSError, TimeoutError):
                             if item['privacy_closed']:return
                     await asyncio.sleep(.3)
             if lease is not None and self.recognize:motion_task=asyncio.create_task(direct())

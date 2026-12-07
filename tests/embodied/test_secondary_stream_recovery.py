@@ -62,6 +62,7 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
 
     class Lease:
         snapshot = {'before': {'camera_power': True}}
+        presets = ()
 
         def __init__(self, *_, **__):
             pass
@@ -207,7 +208,7 @@ async def test_continuous_owner_reconnects_after_cleanup_failure(tmp_path, monke
     leases, recognizers = [], []
 
     def lease(*_, **__):
-        owner = SimpleNamespace(snapshot={'before': {'camera_power': True}},
+        owner = SimpleNamespace(snapshot={'before': {'camera_power': True}}, presets=(),
                                 acquire=AsyncMock(), release=AsyncMock(return_value=True))
         leases.append(owner)
         return owner
@@ -322,7 +323,7 @@ async def test_background_owner_waits_for_native_stream_recovery(
                               stdin=SimpleNamespace(write=Mock(), drain=AsyncMock()), wait=AsyncMock())
     capture.terminate = capture.kill = lambda: setattr(capture, 'returncode', 0)
     spawn = AsyncMock(return_value=capture)
-    lease = SimpleNamespace(snapshot={'before': {'camera_power': True}}, acquire=AsyncMock(),
+    lease = SimpleNamespace(snapshot={'before': {'camera_power': True}}, presets=(), acquire=AsyncMock(),
                             release=AsyncMock(return_value=True))
     async def shutter_read(_):
         nonlocal now, readback_refresh
@@ -609,8 +610,8 @@ async def test_identity_cleanup_error_still_reaps_the_original_native_vision_chi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('camera', ['primary', 'secondary'])
-@pytest.mark.parametrize('change', [None, 'retire', 'replace'])
-async def test_queued_original_gesture_rechecks_source_even_if_clear_callback_failed(monkeypatch, camera, change):
+@pytest.mark.parametrize('change', [None, 'retire', 'replace', 'interaction'])
+async def test_queued_original_gesture_rechecks_source_even_if_clear_callback_failed(monkeypatch, tmp_path, camera, change):
     from homeplane.embodied import bridge
     primary = 'synthetic-primary'
     cid = primary if camera == 'primary' else CAMERA['id']
@@ -627,13 +628,14 @@ async def test_queued_original_gesture_rechecks_source_even_if_clear_callback_fa
         secondary_homes={CAMERA['id']: SimpleNamespace(armed=True)},
         fleet=SimpleNamespace(current=Mock(return_value=True), receipts=deque()),
         practice=SimpleNamespace(suppresses=lambda _: False), wall=SimpleNamespace(notice=Mock()),
-        time=SimpleNamespace(monotonic=lambda: 10, time=lambda: 1000))
+        time=SimpleNamespace(monotonic=lambda: 10, time=lambda: 1000), PRIVATE=tmp_path,
+        camera_input_revision=lambda _camera, directory: 2 if change == 'interaction' else 0)
     command = AsyncMock(return_value={'status': 'synthetic', 'acknowledged': False, 'reached_target': False})
     monkeypatch.setattr(bridge, 'command', command)
     actual('homeplane/embodied/worker.py', 'interaction_source_current', scope)
     dispatch = actual('homeplane/embodied/worker.py', 'dispatch_interactions', scope)
     event = dict(camera=cid, session='original-session', action='on', target='synthetic-light',
-                 event_id='synthetic-event', binding='synthetic-binding', revision=1, observed_mono=10)
+                 event_id='synthetic-event', binding='synthetic-binding', revision=1, observed_mono=10, _input_revision=0)
     await dispatch([event])
     assert len(jobs) == 1
     # Keep the old service/fleet permissive on purpose: source ownership must

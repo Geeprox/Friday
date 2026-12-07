@@ -142,6 +142,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
  function cameraPanel(d,slot,{start=false}={}){
   stopPreview();
   const endpoint='/api/embodied/cameras/'+d.id;
+  let interactionSetting=null;
   let power=null,pending=false,viewing=false,previewEpoch=0,previewTimer=null,previewToken=null;
   let modePending=false,directionPending=false,followReport=null,cameraControl=null,previousIntent=null;
   let modeVersion=0,pollSequence=0,appliedPoll=0;
@@ -588,10 +589,29 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
   const viewBar=add(h('div',null,{class:'camera-view-bar'}),status,gestures,viewActions);
   const picture=add(h('div',null,{class:'camera-picture'}),pickerTools,frame,targetPhoto,targetChoices,viewBar,surveyRow);
   add(liveControls,add(h('div'),h('h3','镜头模式'),followControls),add(h('div'),h('h3','调整视角'),cameraControls));
+  const interaction=btn('正在读取…',async()=>{
+   if(!owns()||!interactionSetting||interaction.disabled)return;
+   interaction.disabled=true;
+   try{
+    await api(endpoint+'/interaction',{enabled:!interactionSetting.enabled,expected_revision:interactionSetting.revision});
+   }catch(_){if(owns())toast('设置未保存，请重试。',true);}
+   finally{if(owns())await refreshInteraction();}
+  },{role:'switch','aria-label':'允许这台镜头接收语音和手势','aria-checked':'false'});
+  interaction.disabled=true;
+  async function refreshInteraction(){
+   try{interactionSetting=await api(endpoint+'/interaction');}
+   catch(_){interactionSetting=null;}
+   if(!owns())return;
+   interaction.textContent=interactionSetting?.enabled?'已开启':interactionSetting?'已关闭':'状态待确认';
+   interaction.setAttribute('aria-checked',String(interactionSetting?.enabled===true));
+   interaction.disabled=!interactionSetting;
+  }
+  const inputRow=add(h('div',null,{class:'camera-power-row'}),add(h('div'),ico('microphone'),h('span','语音与手势')),interaction);
   const powerRow=add(h('div',null,{class:'camera-power-row'}),add(h('div'),ico('power'),powerStatus),close,refresh,
     btn('人物识别',()=>go('People'),{class:'text-button'}));
-  add(workspace,picture,liveControls,powerRow);slot.append(workspace);
+  add(workspace,picture,liveControls,powerRow,d.camera?.preview_only===true?null:inputRow);slot.append(workspace);
   previewStop=dispose;
+  if(d.camera?.preview_only!==true)void refreshInteraction();
   void readPower().then(()=>{if(start&&owns()&&power?.enabled)watch.click();});
   void poll();
   previewTimer=setInterval(()=>{

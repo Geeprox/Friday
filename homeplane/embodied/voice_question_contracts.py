@@ -15,6 +15,7 @@ class VoiceQuestion(BaseModel):
     attending: bool
     captured_mono: float = Field(ge=0)
     voice_revision: int = Field(ge=0)
+    input_revision: int = Field(default=0, ge=0)
 
     @field_validator('text')
     @classmethod

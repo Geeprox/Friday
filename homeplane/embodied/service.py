@@ -16,6 +16,7 @@ import httpx
 
 from homeplane.runtime_log import observe
 
+from . import camera_interaction
 from .catalog import MOTION_GAME_MODES, TENNIS_VARIANTS, get_app
 from .game_difficulty import game_difficulty
 from .quest import get_quest_route
@@ -292,6 +293,14 @@ class EmbodiedService:
             )
             for c in configuration()["cameras"]
         ]
+
+    def camera_interaction_settings(self, camera_id, *, enabled=None, expected_revision=None):
+        selected = camera(camera_id)
+        if selected.get("preview_only") is True:
+            raise ValueError("camera_setup_required")
+        setting = (camera_interaction.read(camera_id) if enabled is None else
+                   camera_interaction.save(camera_id, enabled, expected_revision))
+        return vars(setting)
 
     @observe("embodied.start")
     async def start(self, camera_id=None, app_id=None, *, open_privacy=False, expected_intent=None,

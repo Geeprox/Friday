@@ -83,6 +83,10 @@ class VoiceQuestions:
         self.active = {}
 
     def _binding(self, request, key, *, require_fresh=True):
+        from .camera_interaction import active_revision
+
+        if active_revision(request.camera, directory=self.private) != request.input_revision:
+            raise FlowAbort('voice_question_context_changed')
         process = getattr(self.service,'process',None)
         if (self.flow.closed or process is None or process.returncode is not None
                 or not self.service.capture_enabled or not getattr(self.service,'interaction_enabled',False)

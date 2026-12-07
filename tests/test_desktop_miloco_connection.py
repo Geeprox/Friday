@@ -178,3 +178,22 @@ async def test_adapter_failure_and_recovery_reach_desktop_status_without_another
         assert not upstream.controls and token.read_bytes() == saved
     finally:
         await wrapper.close()
+
+def test_desktop_reads_the_official_miloco_profile_without_shell(tmp_path, monkeypatch):
+    import shlex
+
+    for name in ("MILOCO_HOME", "MILOCO_RUNTIME_ENV", "HERMES_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    pointer = tmp_path / ".config/miloco/default.env"
+    pointer.parent.mkdir(parents=True)
+    home = tmp_path / "Hermes Miloco"
+    pointer.write_text(f"MILOCO_HOME={shlex.quote(str(home))}\nMILOCO_AGENT_PLATFORM=hermes\n")
+    settings = SettingsService(tmp_path / "settings.json", token_path=tmp_path / "friday-token.json")
+    assert settings.miloco_config_path == home / "config.json"
+    explicit = tmp_path / "standalone"
+    monkeypatch.setenv("MILOCO_HOME", str(explicit))
+    assert settings.miloco_config_path == explicit / "config.json"
+    monkeypatch.delenv("MILOCO_HOME")
+    pointer.write_text("MILOCO_HOME=/ignored; arbitrary-command\n")
+    assert settings.miloco_config_path == tmp_path / ".openclaw/miloco/config.json"
