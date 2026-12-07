@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from homeplane.miloco_device_access import control_result
 from homeplane.miloco_devices import MilocoDevices, _check_value, _path_addressable
-from homeplane.miloco_protocol import service_token
+from homeplane.miloco_protocol import index_rows, service_token
 from homeplane.miloco_scope import selected_home
 from homeplane.settings import SettingsService
 
@@ -39,12 +39,15 @@ async def recall(selected, refs, preset, before_send, *, devices=None):
     props = {name: "prop.%d.%d" % refs[name] for name in ("camera_power", "presets", "active_preset")}
     origin = devices.settings.miloco_origin
     async with devices._client(expected_origin=origin) as client:
-        (_, home), spec_reply, status = await asyncio.gather(
+        (_, home), inventory, spec_reply, status = await asyncio.gather(
             selected_home(devices, client, origin),
+            devices._request(client, "GET", "device_list"),
             devices._request(client, "GET", endpoint + "/spec"),
             devices._request(client, "GET", endpoint + "/status", params={"iid": ",".join(props.values())}),
         )
-        if home != str(device.get("home_id")):
+        # 旧摄像头登记里的家庭标识可能来自另一个目录。以中枢当前按 DID 返回的家庭为准。
+        current_device = index_rows(inventory, "did").get(did, {})
+        if current_device.get("home_id") != home or current_device.get("model") != selected["model"]:
             raise ValueError("miloco_scope_changed")
         if (not isinstance(spec_reply, dict) or spec_reply.get("did") != did
                 or spec_reply.get("model") != selected["model"] or not isinstance(spec_reply.get("spec"), dict)):

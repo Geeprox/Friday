@@ -37,6 +37,8 @@ async def test_preset_requires_current_home_shutter_preset_and_dispatch(changed,
             data = [dict(home_id="another" if changed == "home" else home, in_use=True)]
         elif path == "user_info":
             data = dict(uid="simulated-user")
+        elif path == "device_list":
+            data = [dict(did=did, home_id=home, model="simulated.model")]
         elif path == f"devices/{did}/spec":
             data = dict(did=did, model="simulated.model", spec=entries)
         elif path == f"devices/{did}/status":
@@ -49,7 +51,7 @@ async def test_preset_requires_current_home_shutter_preset_and_dispatch(changed,
         return httpx.Response(200, json={"code": 0, "data": data})
 
     settings = SettingsService(tmp_path / "state.json", transport=httpx.MockTransport(upstream))
-    selected = dict(model="simulated.model", device=dict(did=did, home_id=home))
+    selected = dict(model="simulated.model", device=dict(did=did, home_id="old-registration"))
     refs = {"camera_power": (2, 1), "presets": (7, 1), "active_preset": (7, 2)}
 
     def current():
