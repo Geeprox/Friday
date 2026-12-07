@@ -19,7 +19,7 @@ from pydantic import Field, StrictBool, StringConstraints, field_validator, mode
 from .arl import ARLError, model_task
 from .contracts import Contract
 from .home_flow_contracts import FlowAbort, FlowChoice, FlowResponse
-from .query_contracts import HomeQuery, HomeQueryResult, ReadScope
+from .query_contracts import HomeQuery, HomeQueryResult, ReadScope, state_entity_id
 
 Label = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128,
                                        pattern=r'^[^\x00-\x1f\x7f]*$')]
@@ -101,12 +101,19 @@ def question_device_kind(entity):
 
 
 def catalogue(snapshot, scope):
-    entities = [e for e in snapshot.entities if scope.all_home or e.room in scope.rooms or e.id in scope.entities]
+    return registered_catalogue(snapshot.entities, scope, (s.id for s in snapshot.states),
+                                (e.id for e in snapshot.derived_entities))
+
+
+def registered_catalogue(functions, scope, state_ids, derived_ids):
+    entities = [e for e in functions if scope.all_home or e.room in scope.rooms or e.id in scope.entities]
+    visible_ids = {e.id for e in entities}
+    registered_ids = {e.id for e in functions} | set(derived_ids)
     capabilities = {c.name for e in entities for c in e.capabilities if c.access == 'read'}
-    for state in snapshot.states:
-        entity = next((e for e in sorted(entities, key=lambda e: -len(e.id)) if state.id.startswith(e.id + ':')), None)
-        if entity:
-            capabilities.add(state.id[len(entity.id)+1:])
+    for state_id in state_ids:
+        owner = state_entity_id(state_id, registered_ids)
+        if owner in visible_ids:
+            capabilities.add(state_id[len(owner)+1:])
     return entities, dict(rooms=sorted({e.room for e in entities if e.room}),
                          capabilities=sorted(capabilities),
                          device_kinds=sorted({kind for e in entities for kind in (e.kind,question_device_kind(e))}))
@@ -131,8 +138,8 @@ class QuestionOperation:
 
 
 class HomeQuestions:
-    def __init__(self, ports, snapshot, runtime=None):
-        self.ports, self.snapshot, self.runtime = ports, snapshot, runtime
+    def __init__(self, ports, load_catalogue, runtime=None):
+        self.ports, self.load_catalogue, self.runtime = ports, load_catalogue, runtime
         self.operations, self.tasks, self.closed = {}, set(), False
 
     @staticmethod
@@ -317,8 +324,7 @@ class HomeQuestions:
                 raise FlowAbort('question_reference_changed')
             if state.report and not request.candidate_id:
                 return state.report.model_copy(update={'turn_id':request.turn_id})
-            snapshot = await self._await(state, context, self.snapshot(context))
-            entities, catalog = catalogue(snapshot, scope)
+            entities, catalog, source = await self._await(state, context, self.load_catalogue(scope))
             selection = state.selection or await self._interpret(request, state, context, catalog)
             if selection.kind == 'unsupported':
                 return self._commit(request, context, state, 'clarify', 'unsupported_home_question',
@@ -347,10 +353,12 @@ class HomeQuestions:
                 query = state.query.model_copy(update={'cursor':None})
                 self.ports.queries.revoke_scope(state.scope)
             deadline = min(state.deadline, context.monotonic() + 3)
+            if source is not None and query.entities:
+                source = source.bind_rooms(query.entities, entities, selection.rooms or catalog['rooms'])
             report = await self._await(state, context, self.ports.queries.read(query,
                 self._check(state, context), deadline=deadline,
                 current_scope=lambda: self._check(state, context),
-                cancelled=lambda: state.cancelled or context.cancelled()), deadline=deadline)
+                cancelled=lambda: state.cancelled or context.cancelled(), question_source=source), deadline=deadline)
             if not isinstance(report, HomeQueryResult):
                 raise FlowAbort('question_read_contract_unavailable')
             expected = self._check(state, context)

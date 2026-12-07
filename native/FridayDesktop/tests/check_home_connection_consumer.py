@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import sys
-import time
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +30,7 @@ if APP:
     exec(compile(source, str(fixture_path), 'exec'), fixture.__dict__)
     assert Path(fixture.backend.__file__).resolve() == consumer
     assert fixture.backend.PRODUCT.resolve() == product
-    for name in ('homeplane.api', 'homeplane.ha', 'homeplane.settings', 'friday.home'):
+    for name in ('homeplane.api', 'homeplane.miloco_home', 'homeplane.miloco_devices', 'homeplane.settings'):
         assert Path(sys.modules[name].__file__).resolve().is_relative_to(product / 'app'), name
     print('CONSUMER: actual packaged backend and domains', APP, flush=True)
 else:
@@ -42,13 +41,12 @@ else:
 backend = fixture.backend
 
 class ConnectionChecks(fixture.LocalConsumerChecks):
-    def saved(self, path, **change):
-        record = {'ha_url':'http://synthetic.invalid:8123', 'access_token':'SYNTHETIC-ACCESS',
-                  'refresh_token':'SYNTHETIC-REFRESH', 'client_id':'SYNTHETIC-CLIENT', 'expires_at':time.time()+3600}
-        record.update(change)
+    def saved(self, record):
+        path = backend.home_settings().miloco_config_path
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record))
-        os.chmod(path, 0o600)
-        return record
+        path.chmod(0o600)
+        return path
 
     async def test_workspace_symlink_never_tightens_a_foreign_target(self):
         target = self.data / 'foreign-target'
@@ -72,70 +70,68 @@ class ConnectionChecks(fixture.LocalConsumerChecks):
         self.assertTrue((await self.client.get('/desktop/status')).json()['homeReadable'])
 
     async def test_native_and_settings_use_same_selected_saved_login(self):
-        self.saved(backend.CREDENTIAL)
-        with patch.object(backend, 'config', lambda: fixture.SettingsConfig(ha_url='http://synthetic.invalid:8123')):
-            native = (await self.client.get('/desktop/status')).json()
-            settings = (await self.client.get('/api/settings/ha/status')).json()
+        path = self.saved({'server': {'token': 'SYNTHETIC-ACCESS'}})
+        before = path.read_bytes()
+        native = (await self.client.get('/desktop/status')).json()
+        settings = (await self.client.get('/api/settings/miloco/status')).json()
         self.assertTrue(native['credentialAvailable'])
         self.assertEqual(native['credentialAvailable'], settings['credential_available'])
         self.assertEqual(settings['authorization_state'], 'saved_record_available')
         self.assertFalse(settings['home_readable'])
-        self.assertEqual(settings['server_acceptance'], 'not_checked')
-        self.assertNotIn('SYNTHETIC-ACCESS', json.dumps(settings))
-        self.assertNotIn(str(backend.CREDENTIAL), json.dumps(settings))
+        self.assertNotIn(str(path), json.dumps(settings))
+        self.assertNotIn('SYNTHETIC-ACCESS', json.dumps([native, settings]))
+        self.assertEqual(path.read_bytes(), before)
 
     async def test_incomplete_or_invalid_new_record_does_not_fall_back_or_claim_ready(self):
-        self.saved(backend.CREDENTIAL)
-        with patch.object(backend, 'config', lambda: fixture.SettingsConfig(ha_url='http://synthetic.invalid:8123')):
-            for value in [None, 'invalid']:
-                self.saved(backend.NEW_CREDENTIAL, expires_at=value)
-                native = (await self.client.get('/desktop/status')).json()
-                public = (await self.client.get('/api/settings/ha/status')).json()
-                self.assertFalse(native['credentialAvailable'])
-                self.assertEqual(native['credentialAvailable'], public['credential_available'])
-                self.assertTrue(backend.CREDENTIAL.exists())
-            self.saved(backend.NEW_CREDENTIAL, expires_at=time.time()-1, refresh_token='')
-            self.assertFalse((await self.client.get('/api/settings/ha/status')).json()['credential_available'])
-            self.saved(backend.NEW_CREDENTIAL, expires_at=time.time()-1)
-            self.assertTrue((await self.client.get('/api/settings/ha/status')).json()['credential_available'])
-            self.saved(backend.NEW_CREDENTIAL)
-            os.chmod(backend.NEW_CREDENTIAL, 0o644)
-            self.assertFalse((await self.client.get('/api/settings/ha/status')).json()['credential_available'])
+        old = self.data / 'data/credentials/home-assistant.json'
+        old.parent.mkdir(parents=True)
+        old.write_text('{"access_token":"SYNTHETIC-LEGACY"}')
+        for record in ({}, {'server': {}}, {'server': {'token': ''}}):
+            self.saved(record)
+            native = (await self.client.get('/desktop/status')).json()
+            public = (await self.client.get('/api/settings/miloco/status')).json()
+            self.assertFalse(native['credentialAvailable'])
+            self.assertEqual(native['credentialAvailable'], public['credential_available'])
+            self.assertFalse(public['home_readable'])
+        path = self.saved({'server': {'token': 'SYNTHETIC-VALID'}})
+        path.chmod(0o644)
+        self.assertFalse((await self.client.get('/api/settings/miloco/status')).json()['credential_available'])
+        self.assertEqual(old.read_text(), '{"access_token":"SYNTHETIC-LEGACY"}')
 
     async def test_first_rejection_remains_observed_when_workspace_was_not_created(self):
-        async def failed(_renewal):
-            raise backend.RealHomeFailure('ha_authorization_rejected', [{'status':401}], phase='home_read')
+        async def failed():
+            raise backend.RealHomeFailure('miloco_authorization_required', phase='home_read')
         with patch.object(backend, 'real_adapter', failed):
             await self.client.post('/desktop/connect')
         self.assertIsNone(self.wrapper.inner)
-        public = (await self.client.get('/api/settings/ha/status')).json()
+        public = (await self.client.get('/api/settings/miloco/status')).json()
         self.assertEqual(public['server_acceptance'], 'unavailable')
         self.assertFalse(public['home_readable'])
         self.assertEqual(public['connection_phase'], 'home_read')
 
     async def test_saved_login_failure_reports_only_fixed_phase_and_usable_recovery(self):
-        async def failed(_renewal):
-            raise backend.RealHomeFailure('ha_configuration_or_protocol_error', [], phase='saved_login')
+        async def failed():
+            raise backend.RealHomeFailure('miloco_invalid_credentials', phase='saved_login')
         with patch.object(backend,'real_adapter',failed):
             report = (await self.client.post('/desktop/connect')).json()
         self.assertEqual(report['failureEvidence']['phase'],'saved_login')
         page = await self.client.get('/desktop/authorization')
-        self.assertIn('本机保存的登录记录暂不可用',page.text)
-        self.assertIn('id="retry"',page.text)
-        self.assertIn('id="login"',page.text)
+        self.assertEqual(page.status_code, 303)
+        self.assertEqual(page.headers['location'], '/desktop/setup')
+        self.assertIn('connection-setup-page.js', (await self.client.get('/desktop/setup')).text)
         self.assertNotIn('SYNTHETIC-ACCESS',page.text)
         self.assertEqual(page.headers['cache-control'],'no-store')
-        denied = await self.client.get('/api/settings/ha/status',headers={'Origin':'https://invalid.example'})
+        denied = await self.client.get('/api/settings/miloco/status',headers={'Origin':'https://invalid.example'})
         self.assertEqual(denied.status_code,403)
 
     async def test_local_workspace_error_is_not_presented_as_server_authorization_rejection(self):
         with patch.object(backend,'local_people_catalog',side_effect=ValueError('SYNTHETIC-PRIVATE-DETAIL')):
             report = (await self.client.post('/desktop/connect')).json()
         self.assertEqual(report['failureEvidence']['phase'],'workspace')
-        page = await self.client.get('/desktop/authorization')
-        self.assertIn('本机工作区准备未完成',page.text)
-        self.assertNotIn('SYNTHETIC-PRIVATE-DETAIL',page.text)
-        self.assertNotIn('Home Assistant 拒绝了现有授权',page.text)
+        public = (await self.client.get('/api/settings/miloco/status')).json()
+        self.assertEqual(public['server_acceptance'], 'not_checked')
+        self.assertEqual(public['connection_phase'], 'workspace')
+        self.assertNotIn('SYNTHETIC-PRIVATE-DETAIL', json.dumps([public, report]))
         self.assertTrue(self.adapters[-1].closed)
 
 if __name__ == '__main__':

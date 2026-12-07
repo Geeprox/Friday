@@ -161,8 +161,8 @@ async def test_spoken_task_is_only_a_draft_then_console_adopts_same_plan_without
             if not runtime.pending:
                 break
         assert [c.url.path for c in o.calls] == [
-            "/api/services/light/turn_on",
-            "/api/services/switch/turn_on",
+            "/api/miot/devices/light/control",
+            "/api/miot/devices/switch/control",
         ]
 
 

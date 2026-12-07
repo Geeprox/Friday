@@ -14,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -26,6 +27,7 @@ from .query_contracts import (
     ReadScope,
     arl_query_descriptor,
     decode_arl_query,
+    state_entity_id,
 )
 
 
@@ -161,7 +163,7 @@ class HomeQueries:
         adapter = self.core.adapter
         return (
             id(adapter),
-            getattr(adapter, "boot_id", getattr(adapter, "_boot", None)),
+            (getattr(adapter, "boot_id", getattr(adapter, "_boot", None)), getattr(adapter, "query_generation", 0)),
             getattr(adapter, "instance_id", None),
         )
 
@@ -232,7 +234,7 @@ class HomeQueries:
         except (ValueError, TypeError, KeyError):
             raise ValueError("invalid_query_cursor") from None
 
-    async def read(self, request, scope, *, deadline=None, current_scope=None, cancelled=None):
+    async def read(self, request, scope, *, deadline=None, current_scope=None, cancelled=None, question_source=None):
         """Read a bounded projection; host callbacks are synchronous and nonblocking.
 
         deadline is an absolute monotonic time. Registered peer composition must
@@ -266,7 +268,7 @@ class HomeQueries:
                     raise _ReadAbort("query_cancelled")
                 live_scope = current_scope() if current_scope is not None else scope
                 if not isinstance(live_scope, ReadScope) or self._permission(live_scope, request) or (
-                    self._digest(self._scope(live_scope)) != grant
+                    current_scope is not None and self._digest(self._scope(live_scope)) != grant
                 ):
                     raise _ReadAbort("query_context_changed")
             except _ReadAbort:
@@ -280,7 +282,7 @@ class HomeQueries:
                 return self._response(request, scope, code="query_busy")
             async with self.gate:
                 async with asyncio.timeout(max(0, deadline - self.monotonic())):
-                    return await self._read(request, scope, grant, check)
+                    return await self._read(request, scope, grant, check, question_source)
         except TimeoutError:
             return self._response(request, scope, code="query_deadline_exceeded")
         except _ReadAbort as exc:
@@ -288,13 +290,20 @@ class HomeQueries:
             self.revoke_scope(scope)
             return self._response(request, scope, code=exc.code)
 
-    async def _read(self, request, scope, grant, check):
+    async def _read(self, request, scope, grant, check, question_source=None):
         self._prune()
         if request.source == "family_media":
             return await self._read_family(request, scope, grant, check)
         if request.kind in {"history", "evidence"} and request.end > self.now():
             return self._response(request, scope, code="future_history_window")
         fingerprint = self._digest(request.model_dump(mode="json", exclude={"cursor"}))
+        async def snapshot_for_request():
+            if question_source is not None:
+                return await self.core.query_snapshot(request, scope, question_source=question_source)
+            if hasattr(self.core, "query_snapshot"):
+                return await self.core.query_snapshot(request, scope)
+            return await self.core.snapshot()
+
         identifier = None
         if request.cursor:
             try:
@@ -307,7 +316,7 @@ class HomeQueries:
             if page["request"] != fingerprint or page["grant"] != grant or page["source"] != self._source():
                 return self._response(request, scope, code="query_context_changed")
             try:
-                current = await self.core.snapshot()
+                current = await snapshot_for_request()
             except TimeoutError:
                 raise
             except Exception:
@@ -323,14 +332,18 @@ class HomeQueries:
         else:
             source = self._source()
             try:
-                snapshot = await self.core.snapshot()
+                snapshot = await snapshot_for_request()
             except TimeoutError:
                 raise
             except Exception:
                 return self._response(request, scope, code="query_source_unavailable")
             check()
-            if self._source() != source:
-                return self._response(request, scope, code="query_context_changed")
+            after = self._source()
+            if after != source:
+                # 首次成功的原生读取确定家庭身份。换适配器、启动代际或已有家庭仍须中止。
+                if snapshot.mode != "miloco" or source[:2] != after[:2] or source[2] is not None or after[2] is None:
+                    return self._response(request, scope, code="query_context_changed")
+                source = after
             chosen = self._choose(snapshot, request, scope)
             if len(chosen) > 256:
                 return self._response(request, scope, code="query_projection_too_broad")
@@ -524,13 +537,24 @@ class HomeQueries:
 
     def _states(self, snapshot, chosen, request, check=lambda: None):
         rows = []
+        registered_ids = {e.id for e in snapshot.entities} | {e.id for e in snapshot.derived_entities}
         sources = {e.physical_source_id for e in chosen.values()}
+        device_by_entity = {}
+        for device in snapshot.devices:
+            for function in device.function_ids:
+                device_by_entity.setdefault(function, device)
+        observations_by_entity = defaultdict(list)
+        observations_by_source = defaultdict(list)
+        for index, observation in enumerate(snapshot.observations):
+            if observation.entity_id in chosen:
+                observations_by_entity[observation.entity_id, observation.capability].append(index)
+                observations_by_source[observation.physical_source_id, observation.capability].append(index)
         for state in sorted(snapshot.states, key=lambda value: value.id):
             check()
-            entity = next((e for e in sorted(chosen.values(), key=lambda e: -len(e.id))
-                           if state.id.startswith(e.id + ":")), None)
-            if entity is None:
+            prefix = state_entity_id(state.id, registered_ids)
+            if prefix not in chosen:
                 continue
+            entity = chosen[prefix]
             capability = state.id[len(entity.id) + 1 :]
             if request.capabilities and capability not in request.capabilities:
                 continue
@@ -541,7 +565,12 @@ class HomeQueries:
                 and state.as_of <= self.now()
             )
             value = self._scalar(state.value) if healthy else None
-            device = next((device for device in snapshot.devices if entity.id in device.function_ids), None)
+            device = device_by_entity.get(entity.id)
+            # 同一观测可同时匹配实体及物理来源，按原顺序取前八条。
+            by_entity = observations_by_entity.get((entity.id, capability), ())
+            by_source = observations_by_source.get((state.selected_source, capability), ())
+            indices = sorted(set(by_entity[:8]).union(by_source[:8]))[:8]
+            evidence = (snapshot.observations[index] for index in indices)
             quality = state.quality
             reasons = [self._label(reason) for reason in state.reasons[:16]]
             if quality == "healthy" and not healthy:
@@ -599,11 +628,8 @@ class HomeQueries:
                             "cached": o.cached,
                             "clock_uncertainty_seconds": o.clock_uncertainty_seconds,
                         }
-                        for o in snapshot.observations
-                        if o.entity_id in chosen
-                        and (o.entity_id == entity.id or o.physical_source_id == state.selected_source)
-                        and o.capability == capability
-                    ][:8],
+                        for o in evidence
+                    ],
                 }
             )
         return rows
@@ -642,6 +668,7 @@ class HomeQueries:
                 continue
             if (
                 event.simulated != (snapshot.mode == "simulator")
+                or snapshot.mode == "miloco" and not self.core.adapter.owns_event(event)
                 or event.sensitivity != "household"
                 or not request.start <= event.wall_time < request.end
                 or not self._opaque(event.event_id) or not self._opaque(event.source)

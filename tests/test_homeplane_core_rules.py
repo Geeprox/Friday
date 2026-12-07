@@ -20,8 +20,7 @@ from homeplane.automation_actions import AutomationActions, RecordEdit
 from homeplane.automation_catalog import AutomationCatalog, Bundle, Entry, Import
 from homeplane.core_rule_contracts import CatalogSelection, CoreRuleApproval, CoreRuleProposal, CoreRuleRun
 from homeplane.core_rules import CoreRuleRuntime, CoreRules
-from homeplane.ha_control import HADeviceWriter
-from homeplane.ha_stream import HAStream
+from homeplane.miloco_household import Writer
 from homeplane.rule_contracts import RuleIR
 from homeplane.rule_deployment import RuleManager
 from tests.test_homeplane_actions import close
@@ -30,30 +29,8 @@ from tests.test_household_timezone_wiring import OfflineARL
 
 
 async def fixture(tmp_path, *, second_light=False):
-    core, rows, calls, fault, path, grant = rig(tmp_path)
-    now = datetime.now(UTC)
-    if second_light:
-        primary = next(row for row in rows if row["entity_id"] == "light.simulated")
-        rows.append({**primary, "entity_id": "light.simulated_second",
-                     "attributes": {**primary["attributes"], "friendly_name": "SIMULATED second light"}})
-    rows.append(
-        {
-            "entity_id": "binary_sensor.simulated_contact",
-            "state": "off",
-            "attributes": {"friendly_name": "SIMULATED trigger"},
-            "last_updated": now.isoformat(),
-        }
-    )
-    await core.snapshot()
-    stream = HAStream(core.adapter)
-    stream.ready = True
-    stream.connection_id = "SIMULATED-connection"
-    stream.first_attempt.set()
-    stream.rows = {r["entity_id"]: r for r in rows}
-    stream.published_rows = dict(stream.rows)
-    stream.receipts = {r["entity_id"]: now for r in rows}
-    stream.published_receipts = dict(stream.receipts)
-    core.adapter._stream = stream
+    core, rows, calls, fault, path, grant = await rig(tmp_path, second_light=second_light)
+    await grant.start_stream()
     owner = RuleManager(core)
     manager = CoreRules(core, owner)
     runtime = CoreRuleRuntime(manager)
@@ -66,7 +43,7 @@ async def proposal(
 ):
     snapshot = await core.snapshot()
     target = next(e for e in snapshot.entities if e.kind == operation.split(".")[0])
-    trigger = next(e for e in snapshot.entities if e.kind == "binary_sensor")
+    trigger = next(e for e in snapshot.entities if any(c.name == "contact-state" for c in e.capabilities))
     rule = RuleIR(
         id=old.rule.id if old else "SIMULATED-core-policy",
         revision=old.rule.revision + 1 if old else 1,
@@ -74,7 +51,7 @@ async def proposal(
         trigger={
             "type": "state_transition",
             "entity": trigger.id,
-            "capability": "binary_sensor.state",
+            "capability": "contact-state",
             "from_value": "off",
             "to_value": "on",
         },
@@ -111,22 +88,16 @@ async def enable(manager, request):
 
 
 def event(core, to="on", *, age=0, registered=True):
-    now = datetime.now(UTC)
-    trigger = next(e for e in core.adapter._last.entities if e.kind == "binary_sensor")
-    core.adapter._event(
-        "state-transition",
-        {
-            "entity_id": trigger.id,
-            "capability": "binary_sensor.state",
-            "from": "off" if to == "on" else "on",
-            "to": to,
-            "trigger_eligible": True,
-        },
-        now - timedelta(seconds=age),
-        source_seq="SIMULATED-connection:" + str(uuid4()),
-        received_at=now,
-    )
-    value = core.adapter._events[-1]
+    # Miloco 的接口按毫秒报告，分开模式选择和下一份新事件的时刻。
+    time.sleep(.002)
+    house = core.adapter.fixture
+    before = "off" if to == "on" else "on"
+    if house.row("contact")["values"]["prop.7.1"] != before:
+        house.push("contact", "prop.7.1", before)
+    value = house.push("contact", "prop.7.1", to)
+    if age:
+        value = value.model_copy(update={"wall_time": datetime.now(UTC) - timedelta(seconds=age)})
+        core.adapter._events[-1] = value
     if not registered:
         core.adapter._events.pop()
     return value
@@ -158,24 +129,24 @@ async def test_independent_lighting_skips_offline_and_recovers_on_a_new_event(tm
     core, rows, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path, second_light=True)
     try:
         record = (await enable(manager, await independent_lighting(core, manager))).new
-        primary, secondary = [next(row for row in rows if row["entity_id"] == name)
-                              for name in ("light.simulated", "light.simulated_second")]
-        original_attributes = dict(primary["attributes"]), dict(secondary["attributes"])
+        primary, secondary = [next(row for row in rows if row["did"] == name)
+                              for name in ("light", "light-second")]
+        original_attributes = dict(primary["values"]), dict(secondary["values"])
         original_plan = core.actions.plan
         primary_ref = record.rule.actions[0].target
 
         async def disconnect_after_plan(request, **kwargs):
             plan = await original_plan(request, **kwargs)
-            if request.target == primary_ref and not calls and primary["state"] == "off":
-                primary.update(state="unavailable", attributes={})
+            if request.target == primary_ref and not calls and primary["online"]:
+                primary["online"] = False
             return plan
 
         if offline_at == "dispatch":
             monkeypatch.setattr(core.actions, "plan", disconnect_after_plan)
         else:
-            primary.update(state="unavailable", attributes={})
+            primary["online"] = False
             if offline_at == "both":
-                secondary.update(state="unavailable", attributes={})
+                secondary["online"] = False
         await runtime.set_mode("awake")
         incoming = event(core)
         await runtime.ingest(core.adapter, incoming)
@@ -186,22 +157,25 @@ async def test_independent_lighting_skips_offline_and_recovers_on_a_new_event(tm
             assert run["effects"][1]["status"] == "skipped_unavailable"
         else:
             assert run["status"] == "partial" and len(calls) == 1
-            assert json.loads(calls[0].content)["entity_id"] == secondary["entity_id"]
+            assert calls[0].url.path == "/api/miot/devices/light-second/control"
             assert run["effects"][1]["status"] == "reported_match"
         assert manager.read(record.id) == record
         assert not run["physically_confirmed"]
 
         monkeypatch.setattr(core.actions, "plan", original_plan)
         for light, attrs in zip((primary, secondary), original_attributes, strict=True):
-            if light["state"] == "unavailable":
-                light.update(state="off", attributes=attrs)
+            if not light["online"]:
+                light.update(online=True, values=attrs)
+                core.adapter.fixture.push(light["did"], "prop.7.1", attrs["prop.7.1"])
+        for row in (primary, secondary):
+            core.adapter.fixture.push(row["did"], "prop.7.1", row["values"]["prop.7.1"])
         count = len(calls)
         await runtime.tick()
         await runtime.ingest(core.adapter, incoming)
         assert len(calls) == count
         await runtime.ingest(core.adapter, event(core))
-        assert [json.loads(call.content)["entity_id"] for call in calls[count:]] == [
-            primary["entity_id"], secondary["entity_id"]
+        assert [call.url.path.split("/")[-2] for call in calls[count:]] == [
+            primary["did"], secondary["did"]
         ]
         assert runtime.status()["runs"][0]["status"] == "completed"
         assert manager.read(record.id) == record
@@ -231,8 +205,14 @@ async def test_independent_lighting_rejects_aliases_on_one_physical_device(tmp_p
     core, _, _, _, _, _, owner, manager, runtime = await fixture(tmp_path, second_light=True)
     try:
         request = await independent_lighting(core, manager)
-        registry = core.adapter._registry
-        registry["light.simulated_second"]["device_id"] = registry["light.simulated"]["device_id"]
+        house = core.adapter.fixture
+        primary, duplicate = house.row("light"), house.row("light-second")
+        house.rows.remove(duplicate)
+        primary["spec"].update({iid.replace(".7.", ".8."): dict(spec) for iid, spec in duplicate["spec"].items()})
+        primary["values"].update({iid.replace(".7.", ".8."): value for iid, value in duplicate["values"].items()})
+        await house.grants()
+        await house.start_stream()
+        request = await independent_lighting(core, manager)
         with pytest.raises(ValueError, match="partial_lighting_requires_distinct_registered_devices"):
             await manager.plan(request)
     finally:
@@ -328,7 +308,7 @@ async def test_reviewed_core_rule_dispatches_only_fixed_absolute_operation_once(
     assert (await runtime.ingest(core.adapter, incoming))["accepted"]
     run = runtime.get(runtime.status()["runs"][0]["id"])
     assert run.status == "completed" and run.real_write_attempted and not run.physically_confirmed
-    assert len(calls) == 1 and calls[0].url.path == "/api/services/" + domain + "/" + service
+    assert len(calls) == 1 and calls[0].url.path == "/api/miot/devices/" + domain + "/control"
     trace = core.store.light_action(run.effects[0]["action_id"])
     assert isinstance(trace.request, CoreRuleEffect) and trace.request.source_event_id == incoming.event_id
     assert trace.request.run_id == run.id and trace.status == "reported_match"
@@ -481,7 +461,7 @@ async def test_external_rule_review_checks_selected_entry_and_saves_paused(tmp_p
         assert not calls and catalog.read().entries == [entry, other]
         await runtime.set_mode("awake")
         await runtime.ingest(core.adapter, event(core))
-        assert [call.url.path for call in calls] == ["/api/services/light/turn_on"]
+        assert [call.url.path for call in calls] == ["/api/miot/devices/light/control"]
     finally:
         await cleanup(core, owner, runtime)
 
@@ -545,9 +525,9 @@ async def test_waiting_actions_drop_on_context_loss_and_recovery(tmp_path, loss)
     if loss == "authority":
         core.actions.pause()
     if loss == "gap":
-        core.adapter._gap = True
+        core.adapter._receive(dict(kind="gap", scope=core.adapter.scope, reason="sequence_gap"))
     if loss == "binding":
-        core.adapter._registry["light.simulated"]["device_id"] = "SIMULATED-rebound"
+        core.adapter.fixture.row("light")["room_id"] = "rebound-room"
     if loss == "clock":
         runtime.mode_deadline = time.monotonic() - 1
     if loss == "record":
@@ -555,12 +535,11 @@ async def test_waiting_actions_drop_on_context_loss_and_recovery(tmp_path, loss)
     await runtime.tick()
     assert not runtime.pending
     if loss == "authority":
-        path.write_text(grant.model_dump_json())
-        path.chmod(0o600)
+        core.actions.resume(core.actions.policy_report()["revision"])
     if loss == "gap":
-        core.adapter._gap = False
+        await core.adapter.fixture.start_stream()
     if loss == "binding":
-        core.adapter._registry["light.simulated"]["device_id"] = "device-light.simulated"
+        core.adapter.fixture.row("light")["room_id"] = "room"
     runtime.mode_deadline = saved
     await asyncio.sleep(0.06)
     await runtime.tick()
@@ -628,7 +607,7 @@ async def test_review_source_conflict_request_expiry_budget_and_foreign_sources(
 async def test_stale_temperature_never_controls_or_passes_trial(tmp_path):
     core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
     snapshot = await core.snapshot()
-    sensor = next(e for e in snapshot.entities if e.kind == "sensor")
+    sensor = next(e for e in snapshot.entities if any(c.name == "temperature" for c in e.capabilities))
     request = await proposal(
         core,
         manager,
@@ -655,8 +634,9 @@ async def test_cycle_ambiguous_climate_and_broad_service_shapes_do_not_compile(t
     core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
     request = await proposal(core, manager)
     body = request.rule.model_dump(mode="json")
-    body["trigger"]["entity"] = body["actions"][0]["target"]
-    body["trigger"]["capability"] = "light.state"
+    light = core.adapter.household_controls[body["actions"][0]["target"]]
+    body["trigger"].update(entity=light.entity.physical_source_id + ":" + light.fields["power"].iid,
+                           capability="on", from_value=False, to_value=True)
     with pytest.raises(ValueError, match="cycle"):
         await manager.plan(request.model_copy(update={"rule": RuleIR.model_validate(body)}))
     body = request.rule.model_dump(mode="json")
@@ -808,7 +788,7 @@ async def test_http_review_lifecycle_never_accepts_internal_actor_or_raw_ingress
 @pytest.mark.asyncio
 async def test_numeric_quality_is_rechecked_after_gateway_snapshot_io(tmp_path, monkeypatch):
     core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
-    sensor = next(e for e in (await core.snapshot()).entities if e.kind == "sensor")
+    sensor = next(e for e in (await core.snapshot()).entities if any(c.name == "temperature" for c in e.capabilities))
     original_snapshot = core.snapshot
     degraded = False
 
@@ -942,7 +922,7 @@ async def test_old_connection_event_is_never_admitted_after_reconnect(tmp_path):
     await enable(manager, await proposal(core, manager))
     await runtime.set_mode("awake")
     previous = event(core)
-    core.adapter._stream.connection_id = "SIMULATED-new-connection"
+    await core.adapter.fixture.start_stream()
     assert not (await runtime.ingest(core.adapter, previous))["accepted"]
     assert calls == []
     await cleanup(core, owner, runtime)
@@ -968,11 +948,11 @@ async def test_diagnostic_retention_keeps_old_rules_and_active_rollback_receipt(
 
 
 @pytest.mark.asyncio
-async def test_operator_stop_and_configuration_rollback_work_while_ha_is_offline(tmp_path):
+async def test_operator_stop_and_configuration_rollback_work_during_a_miloco_subscription_gap(tmp_path):
     core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
     plan = await enable(manager, await proposal(core, manager))
     await runtime.set_mode("awake")
-    core.adapter._gap = True
+    core.adapter._receive(dict(kind="gap", scope=core.adapter.scope, reason="sequence_gap"))
     assert not manager.available()
     stopped = await runtime.set_mode("unknown")
     assert stopped["modes"] == {}
@@ -1013,18 +993,10 @@ async def test_gap_during_in_flight_effect_keeps_send_evidence_and_stops_remaini
     )
     await runtime.set_mode("awake")
     sending, release = asyncio.Event(), asyncio.Event()
-    original_send = HADeviceWriter.send
-
-    async def pending_send(self, desired):
-        sending.set()
-        await release.wait()
-        return await original_send(self, desired)
-
-    monkeypatch.setattr(HADeviceWriter, "send", pending_send)
+    core.adapter.fixture.fault["barrier"] = (sending, release)
     job = asyncio.create_task(runtime.ingest(core.adapter, event(core)))
     await asyncio.wait_for(sending.wait(), 1)
-    core.adapter._gap = True
-    core.adapter._event("observation-gap", {"reason": "SIMULATED transport gap"}, datetime.now(UTC))
+    core.adapter._receive(dict(kind="gap", scope=core.adapter.scope, reason="sequence_gap"))
     runtime.enqueue(core.adapter, [core.adapter._events[-1]])
     release.set()
     await asyncio.wait_for(job, 1)
@@ -1032,7 +1004,7 @@ async def test_gap_during_in_flight_effect_keeps_send_evidence_and_stops_remaini
     assert len(calls) == 1 and not runtime.pending
     assert run.status == "cancelled" and run.real_write_attempted and len(run.effects) == 1
     assert core.store.light_action(run.effects[0]["action_id"]).status == "reported_match"
-    core.adapter._gap = False
+    await core.adapter.fixture.start_stream()
     await runtime.tick()
     assert len(calls) == 1
     await cleanup(core, owner, runtime)
@@ -1109,7 +1081,7 @@ async def test_bounded_preview_journal_refuses_more_plans_without_actuation(tmp_
 
 
 @pytest.mark.asyncio
-async def test_reactivated_same_ha_identity_invalidates_old_preview(tmp_path):
+async def test_reactivated_same_miloco_identity_invalidates_old_preview(tmp_path):
     core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
     plan = await manager.plan(await proposal(core, manager))
     previous = core.adapter._boot

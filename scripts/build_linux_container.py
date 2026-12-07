@@ -71,12 +71,17 @@ def main():
         context=Path(temporary);stage(args.friday.resolve(),args.arl.resolve(),context,release=args.release)
         if args.camera_sdk is not None:
             wheel=args.camera_sdk
-            name='miloco_miot-2026.9.11-py3-none-manylinux_2_28_x86_64.whl'
-            if wheel.is_symlink() or wheel.name!=name or hashlib.sha256(wheel.read_bytes()).hexdigest()!='146fc1b51f6434a78e467fff46e9e4e8c5548d38f37378124f5013f41188a6eb':
+            lock=json.loads((context/'container/camera-sdk-lock.json').read_text())
+            name=lock['wheel']
+            if wheel.is_symlink() or wheel.name!=name:
                 raise ValueError('camera_sdk_pin_mismatch')
-            shutil.copy2(wheel,context/name)
+            staged=Path(shutil.copy2(wheel,context/name))
+            with staged.open('rb') as stream:
+                digest=hashlib.sha256(stream.read()).hexdigest()
+            if digest!=lock['wheel_sha256']:
+                raise ValueError('camera_sdk_pin_mismatch')
             receipt=json.loads((context/'build-inputs.json').read_text())
-            receipt['camera_sdk']={'file':name,'sha256':hashlib.sha256(wheel.read_bytes()).hexdigest(),'distribution':'local_only'}
+            receipt['camera_sdk']={'file':name,'sha256':digest,'distribution':'local_only'}
             receipt['camera_sdk_bootstrap']['mode']='disabled'
             (context/'build-inputs.json').write_text(json.dumps(receipt,indent=2)+'\n')
             shutil.copy2(ROOT/'docker/camera-constraints.txt',context/'camera-constraints.txt')

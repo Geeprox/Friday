@@ -26,10 +26,12 @@ if APP:
     actual_spec.loader.exec_module(actual)
     base.backend = actual
     assert actual.PRODUCT.resolve() == product.resolve()
-    import homeplane.ha as actual_ha
-    assert Path(actual_ha.__file__).resolve() == (product / "app/homeplane/ha.py").resolve()
+    import homeplane.miloco_home as actual_source
+    assert Path(actual_source.__file__).resolve() == (product / "app/homeplane/miloco_home.py").resolve()
     print("CONSUMER: actual packaged backend and homeplane source", APP)
-from homeplane.ha import HAReadOnlyAdapter
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from homeplane.miloco_home import MilocoHome
 from homeplane.home_flow import Operation
 from homeplane.query_contracts import HomeQuery
 from homeplane.core_rule_contracts import CoreRuleProposal
@@ -73,69 +75,38 @@ class BusinessChecks(base.ConsumerChecks):
             release.set()
             await asyncio.gather(child, cancelled, return_exceptions=True)
 
-    async def test_accepted_ha_instance_and_long_provisional_id_remain_queryable(self):
+    async def test_miloco_identifiers_remain_queryable_and_only_subscribed_changes_trigger(self):
         original = self.inner.state.core.adapter
-        for instance, external in [("家庭网关", "light.living"), ("home", "light." + "sensor_" * 30), ("home", "light.living")]:
-            config = base.SettingsConfig(ha_instance=instance)
-            adapter = HAReadOnlyAdapter("http://synthetic.invalid", "SYNTHETIC-NO-CREDENTIAL", config.ha_instance,
-                client=base.httpx.AsyncClient(transport=base.httpx.MockTransport(lambda _: base.httpx.Response(500))))
-            rows = [{"entity_id":external, "state":"on", "attributes":{"friendly_name":"客厅灯"}}]
-            if instance != "home":
-                adapter._registry = {external:{"id":"a" * 32}}
-            async def projected():
-                return adapter._project(rows, datetime.now(UTC), [], emit_snapshot=False)
-            adapter.snapshot = projected
+        for did, notify in (("家庭网关", True), ("长" * 90, False)):
+            scope = "a" * 64
+            spec = {"prop.2.1": {"type_name": "contact-state", "format": "bool", "readable": True, "notify": notify}}
+            service = SimpleNamespace(settings=SimpleNamespace(miloco_origin="http://127.0.0.1:1810"),
+                catalog=AsyncMock(return_value={"home_id": "sample", "scope": scope, "devices": [{
+                    "did": did, "home_id": "sample", "room": "样例房间", "room_id": "room",
+                    "name": "模拟门磁", "online": True, "spec": spec}]}),
+                read=AsyncMock(return_value=[{"iid": "prop.2.1", "code": 0, "value": False}]),
+                authorized_operations=lambda: set())
+            adapter = MilocoHome(service)
             self.inner.state.core.adapter = adapter
             try:
                 snap = await adapter.snapshot()
-                if instance == "home" and external == "light.living":
-                    self.assertEqual(snap.entities[0].id, "ha:home:provisional:light.living")
-                selected = HomeQuery(kind="state", entities=[snap.entities[0].id])
+                identity = snap.entities[0].id
+                selected = HomeQuery(kind="state", entities=[identity])
                 report = await self.client.post("/api/query", json=selected.model_dump(mode="json"))
                 self.assertEqual(report.status_code, 200, report.text)
-                self.assertEqual(report.json()["code"], "selected_evidence", report.text)
-                self.assertEqual(len(report.json()["items"]), 1)
-                self.assertFalse(report.json()["simulated"])
-                self.assertEqual(snap.entities[0].bindings[0].external_id, external)
-                self.assertEqual((await adapter.snapshot()).entities[0].id, snap.entities[0].id)
+                self.assertEqual((await adapter.snapshot()).entities[0].id, identity)
+                self.assertEqual(any(c.access == "event" for c in snap.entities[0].capabilities), notify)
+                adapter._receive(dict(kind="open", seq=1, stream_id="sample", scope=scope))
+                for n, value in enumerate([False, True], 2):
+                    adapter._receive(dict(kind="property", seq=n, did=did, iid="prop.2.1", value=value,
+                                     source="iot_push", stream_id="sample", scope=scope,
+                                     received_at_ms=int(datetime.now(UTC).timestamp() * 1000)))
+                event = adapter._events[-1]
+                self.assertEqual(event.payload["entity_id"], identity)
+                self.assertEqual(event.payload["trigger_eligible"], notify)
             finally:
                 self.inner.state.core.adapter = original
                 await adapter.close()
-
-    async def test_registry_facts_qualify_events_independently_of_opaque_id(self):
-        from types import SimpleNamespace
-        cases = [("home", "light.living", {}),
-                 ("家庭网关", "light.living", {}),
-                 ("home", "light." + "sensor_" * 30, {}),
-                 ("家庭网关", "light.living", {"id":"a" * 32}),
-                 ("provisional", "light.living", {"id":"a" * 32}),
-                 ("home", "light.living", {"platform":"test", "unique_id":"stable-sensor"})]
-        for instance, external, registration in cases:
-            with self.subTest(instance=instance, length=len(external), registered=bool(registration)):
-                adapter = HAReadOnlyAdapter("http://synthetic.invalid", "SYNTHETIC-NO-CREDENTIAL", instance,
-                    client=base.httpx.AsyncClient(transport=base.httpx.MockTransport(lambda _: base.httpx.Response(500))))
-                old = {"entity_id":external, "state":"off", "attributes":{}}
-                new = {**old, "state":"on"}
-                stream = SimpleNamespace(ready=True, gap=False, rows={external:new}, receipts={})
-                adapter._stream = stream
-                adapter._registry = {external:registration} if registration else {}
-                adapter._registry_ok = True
-                expected = bool(registration)
-                try:
-                    snapshot = adapter._project([old], datetime.now(UTC), [], emit_snapshot=False)
-                    identity = snapshot.entities[0].id
-                    self.assertEqual(any(c.access == "event" for c in snapshot.entities[0].capabilities), expected)
-                    now = datetime.now(UTC)
-                    await adapter._stream_change(stream, {"external":external, "old":old, "new":new,
-                        "eligible":True, "late":False, "cursor":"SYNTHETIC:1", "fired_at":now, "received_at":now})
-                    event = adapter._events[-1]
-                    self.assertEqual(event.kind, "state-transition" if expected else "source-report")
-                    self.assertEqual(event.payload["trigger_eligible"], expected)
-                    self.assertEqual(event.payload["entity_id"], identity)
-                    self.assertEqual(adapter._last.entities[0].id, identity)
-                finally:
-                    adapter._stream = None
-                    await adapter.close()
 
     async def test_domain_valid_multiaction_preview_reaches_consumer(self):
         rule = {"id":"owned:preview", "revision":1, "intent":"玄关开门后的提醒",
@@ -161,8 +132,7 @@ class BusinessChecks(base.ConsumerChecks):
 if __name__ == "__main__":
     suite = unittest.TestSuite(BusinessChecks(n) for n in [
         "test_expired_cancel_waits_for_original_owned_child",
-        "test_accepted_ha_instance_and_long_provisional_id_remain_queryable",
-        "test_domain_valid_multiaction_preview_reaches_consumer",
-        "test_registry_facts_qualify_events_independently_of_opaque_id"])
+        "test_miloco_identifiers_remain_queryable_and_only_subscribed_changes_trigger",
+        "test_domain_valid_multiaction_preview_reaches_consumer"])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(not result.wasSuccessful())

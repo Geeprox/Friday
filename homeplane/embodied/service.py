@@ -611,23 +611,6 @@ class EmbodiedService:
         finally:
             if process.returncode is None:process.kill();await process.wait()
 
-    async def scenes(self,*,scene=None,revision=None,event_id=None):
-        if self.closed or not PYTHON.is_file() or not (PRIVATE/'miot-session.json').is_file():
-            raise ValueError('mijia_scenes_unavailable')
-        payload=dict(action='list' if scene is None else 'run')
-        if scene is not None:payload.update(scene=scene,revision=revision,event_id=event_id)
-        process=await asyncio.create_subprocess_exec(str(PYTHON),'-B','-m','homeplane.embodied.scenes',
-            cwd=str(PROJECT),env=dict(os.environ,PYTHONPATH=str(PROJECT),FRIDAY_EMBODIED_DATA=str(DATA)),
-            stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
-        try:
-            output,_=await asyncio.wait_for(process.communicate(json.dumps(payload).encode()),50)
-            if len(output)>128000:raise ValueError('mijia_scenes_unavailable')
-            result=json.loads(output)
-            if result.get('connected') is False:raise ValueError('mijia_scenes_unavailable')
-            return result
-        finally:
-            if process.returncode is None:process.kill();await process.wait()
-
     async def _identity_request(self, path, body=None):
         if not self.process or self.process.returncode is not None:
             raise ValueError("identity_not_running")
@@ -653,31 +636,6 @@ class EmbodiedService:
     async def identity_enroll(self, camera_id, session, track, person):
         return await self._identity_request("/api/internal/identity/register",
                                            dict(camera=camera_id, session=session, track=track, person=person))
-
-    async def miot_cover(self, action, event_id, expected_revision=None):
-        # Curtain control does not require camera capture or recognition.
-        import time
-
-        from .miot_spec import cover_revision, optional_cover
-        binding=optional_cover()
-        if binding is None:raise ValueError('cover_unavailable')
-        revision=cover_revision(binding)
-        if action!='read' and expected_revision!=revision:raise ValueError('cover_binding_changed')
-        cache=getattr(self,'_cover_cache',None)
-        if action=='read' and cache and cache[0]==revision and time.monotonic()-cache[1]<15:return cache[2]
-        if action!='read':self._cover_cache=None
-        process=await asyncio.create_subprocess_exec(str(PYTHON),'-B','-m','homeplane.embodied.cover_worker',
-            cwd=str(PROJECT),env=dict(os.environ,PYTHONPATH=str(PROJECT),FRIDAY_EMBODIED_DATA=str(DATA)),
-            stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
-        try:
-            output,_=await asyncio.wait_for(process.communicate(json.dumps(dict(action=action,event_id=event_id,expected_revision=expected_revision)).encode()),30)
-            if len(output)>8192:raise ValueError('curtain_output_limit')
-            result=json.loads(output)
-            if action=='read':self._cover_cache=(revision,time.monotonic(),result)
-            return result
-        finally:
-            if process.returncode is None:
-                process.kill();await process.wait()
 
     def viewer(self, app_id, *, tv=False):
         app = get_app(app_id)

@@ -122,21 +122,6 @@ def test_personal_paths_are_checked_but_api_home_routes_are_not(tmp_path):
     assert findings == [{'path': 'app.py', 'line': 2, 'rule': 'personal_home_path'}]
 
 
-def test_dependency_prepare_is_private_and_never_starts_services(tmp_path, monkeypatch):
-    setup = script('setup-dependencies.py')
-    monkeypatch.setattr(setup, 'ROOT', tmp_path)
-    monkeypatch.setattr(setup.Path, 'home', classmethod(lambda cls: tmp_path / 'test-user'))
-    directory = tmp_path / 'data/deployment'
-    assert setup.prepare(directory) == {'prepared': True, 'services_started': False}
-    assert (directory / 'compose.yaml').stat().st_mode & 0o777 == 0o600
-    assert (directory / '.env').stat().st_mode & 0o777 == 0o600
-    value = (directory / 'compose.yaml').read_text()
-    assert 'network_mode: host' in value and 'privileged' not in value
-    with pytest.raises(FileExistsError):
-        setup.prepare(directory)
-    assert not setup.plan()['services_started']
-
-
 def test_dependency_prepare_cannot_follow_a_private_data_symlink(tmp_path, monkeypatch):
     setup = script('setup-dependencies.py')
     monkeypatch.setattr(setup, 'ROOT', tmp_path)

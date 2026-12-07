@@ -10,19 +10,8 @@ import pytest
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable for Console DOM smoke")
 def test_archive_reference_races_and_explicit_unreviewed_setup():
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map();
-class Element{
- constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.attrs={};this._text='';this.value='';this.isConnected=true;this.checked=false;}
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this._text+this.children.map(c=>c.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe household HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')nodes.set(String(v),this);if(k==='value')this.value=String(v);}
- append(...c){this.children.push(...c);if(this.tag==='select'&&!this.value&&this.children.length)this.value=this.children[0].value;}
- replaceChildren(...c){this._text='';this.children=[];this.append(...c);}
- addEventListener(k,v){this.handlers[k]=v;}
- removeAttribute(k){delete this.attrs[k];}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const n=new Element('div');n.setAttribute('id',id);}
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const stamp=new Date().toISOString(),span={start:'2026-09-30T10:00:00Z',end:'2026-09-30T10:02:00Z'};
 const fixture={mode:'simulator',generated_at:stamp,entities:[],devices:[],states:[],events:[],observations:[],rules:[],limitations:[]};
 const cfg={config:{nas_path:'/SIMULATED/archive'},credentials:{},checks:{}};

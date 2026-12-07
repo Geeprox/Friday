@@ -66,3 +66,32 @@ async def test_unrelated_healthy_device_metric_cannot_authorize_light_preview(tm
         assert trace.status == "rejected" and trace.code == "stale_input"
     finally:
         store.close()
+
+
+def test_snapshot_api_timeout_cancels_read_and_can_recover(tmp_path, monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+
+    from homeplane import api
+    from homeplane.simulator import Simulator
+    class SlowSource(Simulator):
+        slow = True
+        cancelled = False
+        async def snapshot(self):
+            if self.slow:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+            return await super().snapshot()
+    source = SlowSource()
+    monkeypatch.setattr(api, "SNAPSHOT_TIMEOUT_SECONDS", .02)
+    app = api.create_app(source, db_path=tmp_path / "events.sqlite", settings_path=tmp_path / "settings.json")
+    with TestClient(app) as client:
+        failed = client.get("/api/snapshot")
+        assert failed.status_code == 503 and failed.json()["code"] == "offline_dependency"
+        assert source.cancelled
+        source.slow = False
+        assert client.get("/api/snapshot").status_code == 200
+        assert not app.state.core.store.connection.execute("SELECT count(*) FROM light_actions").fetchone()[0]

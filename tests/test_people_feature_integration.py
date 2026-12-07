@@ -369,8 +369,8 @@ async def test_absent_clustering_library_is_explicit_and_submits_no_catalog(tmp_
 
 
 def test_shared_quality_ast_and_reviewed_boundary_with_declared_port_alias():
-    # Keep both reviewed hashes; normalization is limited to the localhost redirect.
-    expected = {'record_media_quality': '613ed905c7cd6741c748a456054ed7dd5e79c14ab11497edec88586e9dbd018e', 'local_boundary': '2de1eb50a4defc7b4360eb07cbb694c6bb7d495aa54b92342c6624c4253feb28'}
+    # 通用来源检查已移除旧登录回调的跨站例外，媒体质量回调沿用原指纹。
+    expected = {'record_media_quality': '613ed905c7cd6741c748a456054ed7dd5e79c14ab11497edec88586e9dbd018e', 'local_boundary': '617b580f67be6cb1b1761a157d03be91f31eb9d65074ac097f188fd5086cc817'}
     current = Path('homeplane/api.py').read_text()
     for name, fingerprint in expected.items():
         assert privacy_fingerprint(current, name) == fingerprint

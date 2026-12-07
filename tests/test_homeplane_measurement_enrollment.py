@@ -385,15 +385,13 @@ async def test_upstream_identifier_aliases_and_generic_registry_are_not_independ
 
 
 @pytest.mark.asyncio
-async def test_ha_single_source_requires_review_and_still_cannot_calibrate_cache(tmp_path):
+async def test_miloco_single_source_requires_review_and_still_cannot_calibrate_cache(tmp_path):
     from homeplane.core import HomeCore
     from homeplane.measurement_settings import MeasurementSettings
     from homeplane.store import TraceStore
-    from tests.test_homeplane_ha import adapter
-
-    ha, _, requests, *_ = adapter()
-    store = TraceStore(tmp_path / "SIMULATED-ha.sqlite")
-    core = HomeCore(ha, store)
+    from tests.miloco_household_fixture import Household
+    home = Household(tmp_path, ["sensor"])
+    core, ha, store = home.core, home.adapter, home.core.store
     core.measurements = MeasurementSettings(store)
     try:
         snap = await core.snapshot()
@@ -439,7 +437,7 @@ async def test_ha_single_source_requires_review_and_still_cannot_calibrate_cache
                     source_key=view.sources[0].source_key,
                 ),
             )
-        assert all(r.method == "GET" for r in requests)
+        assert not home.calls
     finally:
         await ha.close()
         store.close()

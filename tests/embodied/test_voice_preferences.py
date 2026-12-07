@@ -158,7 +158,7 @@ async def test_custom_wake_flows_through_worker_bridge_original_api_and_ha_readb
     from tests.test_homeplane_core_rules import fixture
     from tests.test_homeplane_home_flow import application
     core,rows,calls,_,grant_path,_,owner,_,runtime=await fixture(tmp_path)
-    next(row for row in rows if row['entity_id'].startswith('light.'))['attributes']['friendly_name']='客厅主灯'
+    next(row for row in rows if row['did'] == 'light')['name']='客厅主灯'
     adapter=core.adapter
     await runtime.close();owner.close();core.actions.close();core.store.close()
     private=tmp_path/'voice';private.mkdir()
@@ -176,7 +176,7 @@ async def test_custom_wake_flows_through_worker_bridge_original_api_and_ha_readb
             'address':{'admitted':True,'wake_word':True},'laya':{}})
         await h.transcribe(b'SYNTHETIC wake command',None,time.monotonic(),False)
         assert [call.args[0] for call in h.request.call_args_list]==['transcribe']
-        assert len(calls)==1 and calls[0].url.path=='/api/services/light/turn_on'
+        assert len(calls)==1 and calls[0].url.path=='/api/miot/devices/light/control'
         assert h.state['voice_command']['state']=='readback'
         assert h.state['voice_command']['receipt']['reached_target'] is True
         h.command.assert_not_awaited()

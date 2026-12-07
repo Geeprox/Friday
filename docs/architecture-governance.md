@@ -14,7 +14,9 @@ flowchart LR
   Browser["家庭 Web 与 WKWebView"] --> Console
   Console --> Core["HomeCore · 观察、规则、动作"]
   Console --> Features["回看、资料、人物、智能、互动与游戏"]
-  Core --> Adapters["Simulator / HA / 米家 Geek"]
+  Core --> Simulator
+  Core --> MilocoHome
+  Console --> Geek["米家极客版 · 自动化目录"]
   Core --> HouseholdDB["家庭 SQLite / 权限配置"]
   Features --> Camera["采集、识别与语音子进程"]
   Features --> Media["NAS 连接与有范围的资料读取"]
@@ -24,7 +26,8 @@ flowchart LR
   Owner --> NAS["NAS KTV 房间、发布与热缓存"]
   Guest["手机访客 / Android TV"] --> NAS
   NAS --> Owner
-  Legacy["可选 friday 旧入口"] --> LegacyProviders["独立的相机与计划适配器"]
+  Legacy["可选 friday 旧入口"] --> MilocoHome
+  Legacy --> Models
 ```
 
 KTV 的两条运行时请求方向有不同职责。Worker 向 NAS 领取任务并发布成品，
@@ -36,7 +39,7 @@ KTV 的两条运行时请求方向有不同职责。Worker 向 NAS 领取任务�
 | 业务边界 | 权威实现与接入面 | 状态、权限或兼容约束 |
 | --- | --- | --- |
 | 家庭应用装配 | `homeplane.api.create_app` 挂载 HTTP、静态资源与生命周期。 `homeplane.cli` 提供 doctor、模拟、schema、服务入口 | 装配层持有服务实例和接入锁。业务结果由各服务读回。默认运行 Simulator |
-| 设备与读模型 | `HomeCore.snapshot`，`contracts.py`，`devices.py`，`quality.py`；接入者为 `HAReadOnlyAdapter`、`Simulator`、`GeekSession` | 外部注册表、事件与回读由对应来源拥有。 `TraceStore` 保存本地事件与可追溯回执。HA REST 与 WebSocket 接受来源切换和观察中断 |
+| 设备与读模型 | `HomeCore.snapshot`，`contracts.py`，`devices.py`，`quality.py`；家庭源为 `MilocoHome` 或 `Simulator` | `MilocoDevices` 从已授权的米家目录取得设备、规格、属性和事件。`TraceStore` 保存本地观察与回执，米家极客版提供单独的自动化目录 |
 | 动作与自动化 | `ActionController` 与 `action_contracts.py`。 `rule_contracts.py` 描述意图、执行和持久指纹，`core_rule_contracts.py` 持有审核与持久回执格式。 `rule_compiler.py` 编译和试算，`CoreRules` 审核落盘，`CoreRuleRuntime` 接纳实时事件 | 动作权限文件、幂等领取、当前家庭模式租约与持久回执各有独立语义。 `CoreSchedule` 消费日历时点。外部自动化目录仅观察 |
 | 家庭问答、空间与测量 | `home_flow.py` 组织交互会话，`HomeQueries` 提供带来源的只读查询，`home_layout.py` 持有导入几何，`MeasurementSettings` 与 `SensorQualityEngine` 持有校准及派生质量 | 保持源坐标和缺失位置。会话状态在进程内，布局与来源配置在私有存储。测量校准和暂时排除以稳定来源为界 |
 | 感知、交互、声音与异常留档 | `EmbodiedService` 装配 `embodied/worker.py`、副镜头、语音和互动路径。 `SafetyRuntime` 判定，`SafetyRecorder` 写入，`SafetyIO` 控制 SQLite 操作 | 采集会话、云台意图、帧新鲜度、隐私许可和子进程回收各归实际控制者。已确认留档与仍有效的新输入分别判定 |

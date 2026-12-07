@@ -8,24 +8,11 @@ from fastapi.testclient import TestClient
 
 from homeplane.api import create_app
 from homeplane.settings import SettingsService
-from homeplane.simulator import Simulator
+from homeplane.miloco_home import MilocoHome
+from tests.test_miloco_home import Household
 
 ORIGIN = "http://127.0.0.1:8740"
 HEADERS = {"Origin": ORIGIN}
-
-
-class SimulatedReadonlyNamespace:
-    def __init__(self):
-        self.fixture = Simulator()
-
-    async def snapshot(self):
-        return (await self.fixture.snapshot()).model_copy(update={"mode": "ha-read-only"})
-
-    def health(self):
-        return {"transport": "online"}
-
-    async def close(self):
-        pass
 
 
 def test_simulator_api_origin_limits_and_no_effects(tmp_path):
@@ -72,7 +59,7 @@ def test_unconfigured_and_real_namespace_cannot_simulate(tmp_path):
 
     runtime, counts = isolated_runtime(tmp_path / 'synthetic-arl')
     app = create_app(
-        SimulatedReadonlyNamespace(),
+        MilocoHome(Household()),
         db_path=tmp_path / "SIMULATED.sqlite",
         settings_path=tmp_path / "settings.json",
         arl_runtime=runtime,
@@ -118,7 +105,7 @@ def test_slow_archive_scan_does_not_own_console_control_lock(tmp_path):
             return {"status": "readable", "files": [], "folders": [], "scan_complete": True}
 
         app = create_app(
-            SimulatedReadonlyNamespace(),
+            MilocoHome(Household()),
             db_path=tmp_path / "SIMULATED.sqlite",
             settings_service=settings,
             archive_runner=runner,
@@ -138,6 +125,7 @@ def test_slow_archive_scan_does_not_own_console_control_lock(tmp_path):
             finish.set()
             assert (await task).status_code == 200
         await app.state.archive.close()
+        await app.state.core.adapter.close()
         app.state.core.actions.close()
         app.state.rules.close()
         app.state.core.store.close()

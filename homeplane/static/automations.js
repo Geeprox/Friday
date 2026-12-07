@@ -124,11 +124,12 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
   activeDialog.addEventListener('cancel',event=>{event.preventDefault();if(!cancel.disabled)close();});
   document.body.append(activeDialog);activeDialog.showModal();cancel.focus();
  }
- async function refresh(){if(loading)return;loading=true;try{const values=await Promise.allSettled([api('/api/rules/core/records'),api('/api/embodied/scenes')]);if(!alive)return;listing=values[0].status==='fulfilled'?values[0].value:null;scenes=values[1].status==='fulfilled'?values[1].value:null;loading=false;draw();}finally{loading=false;}}
+ async function refresh(){if(loading)return;loading=true;try{const values=await Promise.allSettled([api('/api/rules/core/records'),api(snapshot?.mode==='miloco'?'/api/home/miloco/scenes':'/api/embodied/scenes')]);if(!alive)return;listing=values[0].status==='fulfilled'?values[0].value:null;scenes=values[1].status==='fulfilled'?values[1].value:null;loading=false;draw();}finally{loading=false;}}
  function newest(){const grouped=new Map();for(const record of listing?.records||[]){const old=grouped.get(record.rule.id);if(!old||old.rule.revision<record.rule.revision)grouped.set(record.rule.id,record);}return [...grouped.values()];}
  function draw(){if(!alive)return;modeView?.dispose();modeView=null;taskAttentionView?.dispose();taskAttentionView=null;clockViews.clear();clockReport=null;view.replaceChildren();const head=add(h('div',null,{class:'product-section-head'}),add(h('div'),h('h2','家里的场景与自动安排'),h('p','一键运行常用场景，或设置设备在条件满足时自动响应。',{class:'caption'})),button('新建自动化',()=>openEditor(),{class:'primary'}));view.append(head);
-  const tabs=h('div',null,{class:'category-tabs','aria-label':'自动化分类'});for(const[key,label]of [['scenes','一键场景'],['owned','自动运行'],['sources','其他平台的规则']])tabs.append(button(label,()=>{tab=key;query='';draw();},{'aria-pressed':String(tab===key)}));view.append(tabs);
+  const tabs=h('div',null,{class:'category-tabs','aria-label':'自动化分类'});for(const[key,label]of [['scenes','一键场景'],['owned','自动运行'],['sources','其他平台的规则'],...(snapshot?.mode==='miloco'?[['miloco','Miloco 规则与任务']]:[])])tabs.append(button(label,()=>{tab=key;query='';draw();},{'aria-pressed':String(tab===key)}));view.append(tabs);
   const content=h('section',null,{class:'automation-content'});view.append(content);
+  if(tab==='miloco'){import('./miloco-automations.js').then(({mountNativeAutomations})=>{if(alive&&content.isConnected)mountNativeAutomations(content,{api});}).catch(()=>{if(content.isConnected)content.append(h('p','Miloco 规则与任务暂时无法加载。'));});return;}
   if(tab==='sources'){mountAutomationCatalog(content,{api,isAlive:()=>alive,externalOnly:true,onUseEntry:source=>openEditor(null,source)});return;}
   if(tab==='scenes'){
    if(!scenes){content.append(add(h('div',null,{class:'automation-empty'}),h('h3',loading?'正在读取米家场景…':'米家场景暂时无法读取'),h('p','连接恢复后会自动显示已保存的一键场景。'),button('重新读取',()=>refresh())));return;}
@@ -187,7 +188,54 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
   }
   const advanced=add(h('details',null,{class:'automation-advanced'}),h('summary','运行记录与高级设置'));advanced.addEventListener('toggle',()=>{if(advanced.open&&!advanced.loaded){advanced.loaded=true;legacyRules(advanced);}});content.append(advanced);
  }
- function renderScenes(list){list.replaceChildren();const items=(scenes?.scenes||[]).filter(s=>s.name.toLowerCase().includes(query.toLowerCase()));if(!items.length)list.append(h('p',query?'没有符合条件的场景':'米家中还没有一键场景。',{class:'automation-empty'}));for(const scene of items){const status=h('p',scene.enabled===false?'米家中已停用':scene.device_count?`米家 · ${scene.device_count} 个设备`:'米家场景',{class:'caption',role:'status'}),run=button('运行',()=>confirm('运行“'+scene.name+'”？',['将按照米家中保存的设置执行'+(scene.device_count?'，涉及 '+scene.device_count+' 个设备。':'。')],async()=>{const result=await api('/api/embodied/scenes/run',{scene:scene.id,revision:scene.revision,event_id:crypto.randomUUID()});status.textContent=result.acknowledged?'已发送 · 请查看设备响应':'结果尚未确认，请查看设备状态';toast(result.acknowledged?'场景指令已发送':'场景结果尚未确认',!result.acknowledged);}));run.disabled=scene.enabled===false;list.append(add(h('article',null,{class:'manual-scene'}),add(h('div'),h('h3',scene.name),status),run));}}
+ function renderScenes(list) {
+  list.replaceChildren();
+  const all = scenes?.scenes || [];
+  const names = new Set(), duplicates = new Set();
+  for (const scene of all) { if (names.has(scene.name)) duplicates.add(scene.name); names.add(scene.name); }
+  const items = all.filter(scene=>scene.name.toLowerCase().includes(query.toLowerCase()) || String(scene.scene_id || '').includes(query));
+  if (!items.length) list.append(h('p',query?'没有符合条件的场景':scenes.source==='simulator'?'示例家庭没有一键场景。':'米家中还没有一键场景。',{class:'automation-empty'}));
+  for (const scene of items) {
+   const native = scenes.source === 'miloco';
+   const scope = scenes.scope;
+   const path = '/api/home/miloco/scenes/' + encodeURIComponent(scene.scene_id);
+   const status = h('p',scene.enabled===false?'米家中已停用':scene.device_count?('米家 · '+scene.device_count+' 个设备'):'米家场景',{class:'caption',role:'status'});
+   const identifier = native && duplicates.has(scene.name) ? '场景 ID '+scene.scene_id : '';
+   const lines = [identifier,'将按照米家中保存的设置执行。'].filter(Boolean);
+   const run = button('运行',()=>confirm('运行“'+scene.name+'”？',lines,async()=>{
+    const id = crypto.randomUUID();
+    const result = native
+     ? await api(path+'/trigger',{scope,revision:scene.revision,request_id:id})
+     : await api('/api/embodied/scenes/run',{scene:scene.id,revision:scene.revision,event_id:id});
+    const text = result.acknowledged ? '场景指令已发送' : result.status==='rejected'?'场景指令被拒绝':'场景结果尚未确认';
+    status.textContent=text;toast(text,!result.acknowledged);
+   }));
+   const actions = add(h('div',null,{class:'product-actions'}),run);
+   if (native && scene.addressable === false) {
+    run.disabled = true;
+    status.textContent = '当前米家接口无法按此场景 ID 运行。';
+   } else if (native && scenes.can_grant) {
+    const grant = button('',async()=>{
+     run.disabled=grant.disabled=true;
+     try {
+      const enabled = !scene.authorized;
+      const result = await api(path+'/grant',undefined,{method:'PUT',body:JSON.stringify({scope,revision:scene.revision,enabled})});
+      scene.authorized = result.enabled === true;
+      status.textContent = scene.authorized?'已允许此场景':'此场景授权已撤回';
+     } catch (_) { status.textContent='授权未确认，正在重新读取场景。'; await refresh(); }
+     finally { grant.disabled=false;update(); }
+    });
+    function update() {
+     run.disabled = !scene.authorized;
+     grant.textContent = scene.authorized?'撤回授权':'允许此场景';
+    }
+    update();actions.append(grant);
+   } else {
+    run.disabled = native || scene.enabled === false;
+   }
+   list.append(add(h('article',null,{class:'manual-scene'}),add(h('div'),h('h3',scene.name),identifier&&h('p',identifier,{class:'caption'}),status),actions));
+  }
+ }
  function openEditor(record=null,source=null){
   closeDialog();editor?.remove();
   const trigger=document.activeElement,entry=source?.entry;

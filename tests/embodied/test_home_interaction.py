@@ -1,9 +1,7 @@
-import copy, unittest, asyncio
-from unittest.mock import AsyncMock, patch
+import copy, unittest
 import numpy as np
 import pytest
-from types import SimpleNamespace
-from homeplane.embodied.smart_home import WindowGesture, Attention, Curtain, CURTAIN_DID
+from homeplane.embodied.smart_home import WindowGesture, Attention
 from homeplane.embodied.intent import address, parse_plan, utterance_focus
 from homeplane.embodied.stable_tracks import StableTracks
 from test_motion_games import human
@@ -194,71 +192,75 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(StableTracks().update(self.detections(), 0), [])
 
 
-class FakeAPI:
-    def __init__(self):
-        self.pos = 50
-        self.writes = []
+@pytest.mark.asyncio
+async def test_cover_preflight_matches_current_and_target_and_rejects_reported_fault(tmp_path):
+    from tests.test_miloco_household_controls import House, prop
+    from homeplane.miloco_household import Writer
 
-    async def get_props_async(self, params):
-        return [
-            dict(did=CURTAIN_DID, siid=2, piid=p.piid, value=0 if p.piid == 1 else self.pos, code=0)
-            for p in params
-        ]
+    pct = dict(unit="percentage", scale=[0, 100, 1])
+    house = House(tmp_path, "curtain", [
+        (prop("target-position", "uint8", **pct), 100),
+        (prop("current-position", "uint8", write=False, **pct), 100),
+        (prop("fault", "uint8", write=False, choices={"normal": 0, "overload": 1}), 0)])
+    try:
+        await house.grant_all()
+        trace = await house.plan("cover.position", {"position": 100})
 
-    async def set_prop_async(self, p):
-        self.writes.append((p.did, p.siid, p.piid, p.value))
-        self.pos = 100 if p.value == 2 else 0
-        return {"code": 0}
+        async def preflight():
+            await house.core.snapshot()
+            [target] = house.home_adapter.household_controls.values()
+            epoch, _ = house.devices.grant_state()
+            writer = Writer(house.home_adapter, target, trace.request, action_id=trace.action_id,
+                            epoch=epoch, guard=lambda: True)
+            return await writer.cover_preflight()
+
+        code, report = await preflight()
+        assert code == "already_at_target" and report["matched"] and not report["physical_confirmation"]
+        house.readings[0]["value"] = 33
+        assert await preflight() is None
+        house.readings[0]["value"] = 100
+        house.readings[1]["value"] = 33
+        assert await preflight() is None
+        house.readings[2]["value"] = 1
+        code, report = await preflight()
+        assert code == "cover_fault" and not report["matched"] and not house.controls
+    finally:
+        await house.home_adapter.close()
+        house.close()
 
 
-class DeviceTests(unittest.IsolatedAsyncioTestCase):
-    def curtain(self):
-        c = Curtain()
-        c.api = FakeAPI()
-        c.get_parameter = c.set_parameter = SimpleNamespace
-        c.binding = {'refs': {'current-position': (2, 6), 'target-position': (2, 7),
-                             'fault': (2, 1), 'motor-control': (2, 2)},
-                     'commands': {'open': 2, 'close': 1, 'stop': 0}}
-        return c
+@pytest.mark.asyncio
+async def test_worker_manual_cover_button_uses_current_household_command():
+    import ast
+    import secrets
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    async def test_exact_device_allowlist_readback_and_event_deduplication(self):
-        c = self.curtain()
-        with patch("homeplane.embodied.smart_home.asyncio.sleep", new=AsyncMock()):
-            r = await c.act("open", "test-one")
-            await c.monitor
-        self.assertTrue(r["acknowledged"])
-        self.assertTrue(r["position_changed"])
-        self.assertTrue(r["reached_target"])
-        self.assertEqual(c.api.writes, [(CURTAIN_DID, 2, 2, 2)])
-        self.assertEqual((await c.act("open", "test-one"))["status"], "duplicate")
-        with self.assertRaises(ValueError):
-            await c.act("other_device", "test-two")
+    import httpx
+    from fastapi import FastAPI, HTTPException, Request
+    from tests.embodied.test_review_motion import source_function
 
-    async def test_next_opposite_command_does_not_wait_for_position_readback(self):
-        c = self.curtain()
-        a = await c.act("open", "fast-open")
-        b = await c.act("close", "fast-close")
-        self.assertTrue(a["acknowledged"])
-        self.assertTrue(b["acknowledged"])
-        self.assertEqual([x[-1] for x in c.api.writes], [2, 1])
-        c.monitor.cancel()
-        await asyncio.gather(c.monitor, return_exceptions=True)
-
-    async def test_already_open_does_not_write_again(self):
-        c = self.curtain()
-        c.api.pos = 100
-        r = await c.act("open", "test")
-        self.assertEqual(r["status"], "already_at_target")
-        self.assertFalse(c.api.writes)
+    path = "homeplane/embodied/worker.py"
+    routes = [n.args[0].value for n in ast.walk(ast.parse(Path(path).read_text()))
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "post"
+              and n.args and isinstance(n.args[0], ast.Constant)]
+    assert "/api/home/curtain" in routes and "/api/internal/cover" not in routes
+    pending = []
+    home = SimpleNamespace(enabled=True, armed=True, command=AsyncMock(), spawn=pending.append)
+    endpoint = source_function(path, "curtain_control", dict(Request=Request, HTTPException=HTTPException,
+        secrets=secrets, home=home, interaction_enabled=True))
+    app = FastAPI()
+    app.post("/api/home/curtain")(endpoint)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+        assert (await client.post("/api/home/curtain", json={"action": "close"})).is_success
+        await pending.pop()
+        action, event, source = home.command.await_args.args
+        assert (action, source) == ("close", "explicit_button") and event.startswith("manual:")
+        home.armed = False
+        assert (await client.post("/api/home/curtain", json={"action": "open"})).status_code == 409
+        assert not pending
 
 
 if __name__ == "__main__":
     unittest.main()
-
-@pytest.mark.asyncio
-async def test_unreliable_angle_feedback_never_suppresses_command_or_claims_target():
-    c=DeviceTests().curtain();c.api.pos=100;c.binding['feedback_quality']='unreliable'
-    result=await c.act('open','explicit-angle-command')
-    assert c.api.writes and result['acknowledged']
-    assert not result['reached_target'] and result['status']=='angle_unconfirmed'
-    assert c.monitor is None

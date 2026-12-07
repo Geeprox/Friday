@@ -8,6 +8,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 import httpx
 import pytest
+from tests.miloco_household_fixture import written
 
 from homeplane.werewolf import SPEAKER_SECONDS, WerewolfGame
 from homeplane.werewolf_api import create_router
@@ -68,8 +69,8 @@ async def check_rematch(service, host, tv, phones, lights, lamp, spoken, writes)
     assert changed.status_code == 409 and changed.json()['detail'] == 'scene_light_binding_changed'
     assert (await tv.get('/api/public')).json()['game'] == previous and len(writes) == original_writes
 
-    lamp.update(state='on')
-    lamp['attributes']['brightness'] = 123
+    lamp["values"]["prop.7.1"] = True
+    lamp["values"]["prop.7.2"] = 49
     request = command('rematch', 'SYNTHETIC-second-match')
     joined = await host.post(path, json=request)
     assert joined.status_code == 200, joined.text
@@ -106,10 +107,10 @@ async def check_rematch(service, host, tv, phones, lights, lamp, spoken, writes)
         assert (await phone.post('/api/identity',json=dict(revision=deal['revision']))).status_code==200
     await host.post(path,json=command('advance','SYNTHETIC-second-night'))
     await service.effect_task
-    assert service.game.phase=='wolves' and lamp['attributes']['brightness']==46
+    assert service.game.phase=='wolves' and lamp["values"]["prop.7.2"]==19
     await host.post(path,json=command('end','SYNTHETIC-second-end'))
     await service.effect_task
-    assert lamp['state']=='on' and lamp['attributes']['brightness']==123 and not lights.records
+    assert lamp["values"]["prop.7.1"]== True and lamp["values"]["prop.7.2"]==49 and not lights.records
 
 
 async def check_ordered_turns(service, host, tv, phones, spoken, writes, first):
@@ -160,7 +161,7 @@ async def check_ordered_turns(service, host, tv, phones, spoken, writes, first):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('count,mode',[(6,'free'),(9,'free'),(12,'free'),(6,'turns'),(12,'turns')])
 async def test_complete_private_phone_match_public_host_and_scoped_lights(tmp_path,count,mode):
-    core, rows, writes, *_=rig(tmp_path)
+    core, rows, writes, *_=await rig(tmp_path)
     lights=SceneLights(core,asyncio.Lock(),tmp_path/'scene.json')
     spoken=[]
     async def speak(text, *, current):
@@ -274,7 +275,7 @@ async def test_complete_private_phone_match_public_host_and_scoped_lights(tmp_pa
                     published.append((public['round'], public['vote_result']))
                     assert all(p['public'] == public and not p['actions'] for p in private.values())
                     assert spoken[-1] == public['host_script']['text']
-                    assert next(row for row in rows if row['entity_id']=='light.simulated')['attributes']['brightness'] == 179
+                    assert next(row for row in rows if row["did"] == "light")["values"]["prop.7.2"] == 70
                 wolves=[s for s,p in private.items()if p['alive']and p['role']=='wolf']
                 villagers=[s for s,p in private.items()if p['alive']and p['role']!='wolf']
                 for seat,p in private.items():
@@ -312,11 +313,11 @@ async def test_complete_private_phone_match_public_host_and_scoped_lights(tmp_pa
             assert spoken[-1]==public['host_script']['text']
             assert spoken[-2].endswith('号被放逐。') and spoken[-1] == '好人阵营获胜。'
             assert not lights.status()['recovery_pending'] and not lights.records
-            assert next(row for row in rows if row['entity_id']=='light.simulated')['state']=='off'
-            assert writes and all(json.loads(w.content)['entity_id']=='light.simulated'for w in writes)
-            assert {json.loads(w.content).get('brightness')for w in writes}>={46,179}
+            assert next(row for row in rows if row["did"] == "light")["values"]["prop.7.1"]== False
+            assert writes and all(w.url.path == "/api/miot/devices/light/control"for w in writes)
+            assert {written(w, "prop.7.2")for w in writes}>={19,70}
             if count == 6:
-                lamp = next(row for row in rows if row['entity_id']=='light.simulated')
+                lamp = next(row for row in rows if row["did"] == "light")
                 await check_rematch(service,host,tv,phones,lights,lamp,spoken,writes)
             assert (await host.post('/api/games/werewolf/control',json=dict(action='close',session=service.session,revision=service.game.revision,event_id=f'SYNTHETIC-close-{count}'))).json()['active'] is False
             assert (await tv.get('/api/public')).status_code==403

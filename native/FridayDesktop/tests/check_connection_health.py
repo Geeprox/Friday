@@ -1,13 +1,10 @@
-"""Finite actual ASGI/HA-read checks. All input is explicitly synthetic.
-
-Sockets, DNS and subprocesses are forbidden. No saved credential or user data.
-"""
+"""用合成米家设备核对桌面连接、状态与退出行为。"""
 import asyncio
 import importlib.util
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("connection_fixture", HERE / "check_local_consumers.py")
@@ -19,91 +16,25 @@ cleanup_spec = importlib.util.spec_from_file_location('real_cleanup_checks', HER
 real_cleanup = importlib.util.module_from_spec(cleanup_spec)
 sys.modules[cleanup_spec.name] = real_cleanup
 cleanup_spec.loader.exec_module(real_cleanup)
-from homeplane.ha import HAReadOnlyAdapter
 
 
 class HealthChecks(fixture.LocalConsumerChecks):
-    # The runner below selects only these finite additions and two integration controls.
-    async def test_actual_http_auth_failure_and_recovery_reach_status(self):
-        await self.connect()
-        previous = self.wrapper.adapter
-        response_code = 200
-        reads = []
-        def reply(request):
-            reads.append(request.url.path)
-            return httpx.Response(response_code, json=[])
-        adapter = HAReadOnlyAdapter("http://synthetic.invalid", "SYNTHETIC-NOT-A-GRANT", "SYNTHETIC",
-                                    transport=httpx.MockTransport(reply))
-        adapter._inventory = AsyncMock(return_value=None)  # No WebSocket/provider fixture.
-        try:
-            self.wrapper.adapter = adapter
-            await adapter.snapshot()
-            self.assertEqual((await self.client.get("/desktop/status")).json()["connection"], "connected")
-            for code in (401, 403):
-                response_code = code
-                await adapter.snapshot()
-                self.assertFalse(adapter.health()["authentication_available"])
-                before = len(reads)
-                result = (await self.client.get("/desktop/status")).json()
-                self.assertEqual(result["connection"], "failed")
-                self.assertEqual(result["failure"], "ha_authorization_rejected")
-                self.assertEqual(len(reads), before)  # Passive status does not contact HA.
-                self.assertFalse(result["simulated"])
-                self.assertEqual(result["deviceWrites"], "disabled")
-            response_code = 200
-            await adapter.snapshot()
-            self.assertTrue(adapter.health()["authentication_available"])
-            self.assertEqual((await self.client.get("/desktop/status")).json()["connection"], "connected")
-        finally:
-            self.wrapper.adapter = previous
-            await adapter.close()
-
-    async def test_actual_transport_failure_stale_evidence_and_safe_transition_logs(self):
-        await self.connect()
-        previous = self.wrapper.adapter
-        failing = False
-        def reply(request):
-            if failing:
-                raise httpx.ConnectError("SYNTHETIC-PRIVATE-URL-AND-SECRET", request=request)
-            return httpx.Response(200, json=[])
-        adapter = HAReadOnlyAdapter("http://synthetic.invalid", "SYNTHETIC-NOT-A-GRANT", "SYNTHETIC",
-                                    transport=httpx.MockTransport(reply))
-        adapter._inventory = AsyncMock(return_value=None)
-        try:
-            self.wrapper.adapter = adapter
-            await adapter.snapshot()
-            await self.client.get("/desktop/status")
-            failing = True
-            await adapter.snapshot()
-            self.assertEqual(adapter.health()["transport"], "offline")
-            for _ in range(3):
-                result = (await self.client.get("/desktop/status")).json()
-                self.assertEqual(result["failure"], "ha_unreachable")
-                self.assertEqual(result["connection"], "failed")
-            export = (await self.client.get("/api/diagnostics/runtime")).json()
-            text = fixture.json.dumps(export)
-            self.assertNotIn("SYNTHETIC-PRIVATE", text)
-            rows = [row for row in export["events"] if row["stage"] == "desktop.health" and row["code"] == "ha_unreachable"]
-            self.assertEqual(len(rows), 1)
-        finally:
-            self.wrapper.adapter = previous
-            await adapter.close()
-
-    async def test_health_gap_and_invalid_contract_are_not_connected(self):
+    async def test_source_health_and_invalid_response_are_visible_without_network(self):
         await self.connect()
         good = self.wrapper.adapter.health()
-        for value, expected in [
-            ({**good, "observation_gap": True}, "subscription_disconnected"),
-            ({**good, "authentication_available": "true"}, "ha_configuration_or_protocol_error"),
-            ({"mode": "ha-read-only"}, "ha_configuration_or_protocol_error"),
-            (None, "ha_configuration_or_protocol_error"),
+        for value, code in [
+            ({**good, "transport": "offline", "failure": "miloco_authorization_required"}, "miloco_authorization_required"),
+            ({"mode": "miloco", "transport": "offline"}, "miloco_unavailable"),
+            ({"mode": "missing"}, "miloco_configuration_or_protocol_error"),
+            (None, "miloco_configuration_or_protocol_error"),
         ]:
             with patch.object(self.wrapper.adapter, "health", return_value=value):
                 result = (await self.client.get("/desktop/status")).json()
                 self.assertEqual(result["connection"], "failed")
-                self.assertEqual(result["failure"], expected)
-        with patch.object(self.wrapper.adapter, "health", side_effect=RuntimeError("SYNTHETIC-PRIVATE")):
-            self.assertEqual(self.wrapper.connection_failure(), "ha_configuration_or_protocol_error")
+                self.assertEqual(result["failure"], code)
+                self.assertFalse(result["homeReadable"])
+        with patch.object(self.wrapper.adapter, "health", side_effect=ValueError("SYNTHETIC-PRIVATE")):
+            self.assertEqual(self.wrapper.connection_failure(), "miloco_configuration_or_protocol_error")
 
     async def test_healthy_reconnect_is_idempotent(self):
         inner = await self.connect()
@@ -116,14 +47,14 @@ class HealthChecks(fixture.LocalConsumerChecks):
         old = await self.connect()
         adapter = self.wrapper.adapter
         original_provider = backend.real_adapter
-        async def checked_provider(renewal):
+        async def checked_provider():
             self.assertTrue(adapter.closed)
             self.assertFalse(old.state.home_flow.tasks)
             self.assertFalse(old.state.home_flow.bootstrap_tasks)
             with self.assertRaises(fixture.sqlite3.ProgrammingError):
                 old.state.people.connection.execute("SELECT 1")
-            return await original_provider(renewal)
-        with patch.object(adapter, "health", return_value={**adapter.health(), "observation_gap": True}), \
+            return await original_provider()
+        with patch.object(adapter, "health", return_value={**adapter.health(), "transport": "offline"}), \
              patch.object(backend, "real_adapter", checked_provider):
             new = await self.connect()
         self.assertIsNot(new, old)

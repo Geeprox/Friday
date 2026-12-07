@@ -9,21 +9,13 @@ import pytest
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable")
 def test_redacted_download_failed_policy_retry_and_late_navigation():
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map();
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
 const downloads=[],urls=new Set(),timers=[],posts=[];
-class Element{
- constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.attrs={};this._text='';this.isConnected=true;}
- set textContent(value){this._text=String(value);this.children=[];}
- get textContent(){return this._text+this.children.map(child=>child.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe HTML');}
- setAttribute(key,value){this.attrs[key]=String(value);if(key==='id')nodes.set(String(value),this);}
- append(...items){for(const item of items){item.parent=this;this.children.push(item);}}
- replaceChildren(...items){this._text='';this.children=[];this.append(...items);}
- addEventListener(key,value){this.handlers[key]=value;}
- remove(){this.isConnected=false;if(this.parent)this.parent.children=this.parent.children.filter(child=>child!==this);}
- click(){if(this.tag==='a')downloads.push(this.attrs);else return this.handlers.click?.();}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const node=new Element('div');node.setAttribute('id',id);}
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
+Element.prototype.click = function () {
+  if (this.tag === 'a') downloads.push(this.attrs);
+  else return this.handlers.click?.();
+};
 const fixture={mode:'simulator',version:'SIMULATED',generated_at:new Date().toISOString(),entities:[],devices:[],states:[],rules:[],observations:[],events:[],limitations:[]};
 let policyValid=true,reply='success',pending=null;
 const policy=()=>({redacted:true,server_retention_seconds:0,max_bytes:65536,automatic_upload:!policyValid});

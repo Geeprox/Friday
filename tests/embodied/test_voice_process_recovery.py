@@ -72,7 +72,6 @@ def make_home(tmp_path, monkeypatch):
     monkeypatch.setattr(home_service, 'VOICE_INPUT_PAUSED', tmp_path / 'paused')
     home = home_service.HomeService(voice_preferences=lambda: SimpleNamespace(wake_word='Friday', revision=0))
     home.poll_curtain = AsyncMock()
-    home.curtain.close = AsyncMock()
     home.speaker.say = AsyncMock()
     return home
 
@@ -198,7 +197,6 @@ async def test_no_new_child_until_failed_generation_actually_exits_then_control_
 async def test_shared_camera_queue_cancel_keeps_the_admitted_request_alive(tmp_path, monkeypatch):
     home = make_home(tmp_path, monkeypatch)
     other = home_service.HomeService(camera_id='cam_2222222222', voice_provider=home)
-    other.curtain.close = AsyncMock()
     process = SilentProcess()
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
@@ -471,7 +469,6 @@ async def test_actual_voice_owner_projection_reaches_console_and_home_status(tmp
 async def test_secondary_voice_does_not_rearm_an_inactive_primary_camera(tmp_path, monkeypatch):
     home = make_home(tmp_path, monkeypatch)
     other = home_service.HomeService(camera_id='cam_2222222222', voice_provider=home)
-    other.curtain.close = AsyncMock()
     process = SilentProcess()
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
     try:
@@ -491,7 +488,6 @@ async def test_secondary_voice_does_not_rearm_an_inactive_primary_camera(tmp_pat
 async def test_secondary_frames_recover_shared_voice_without_primary_frames(tmp_path, monkeypatch):
     home = make_home(tmp_path, monkeypatch)
     other = home_service.HomeService(camera_id='cam_2222222222', voice_provider=home)
-    other.curtain.close = AsyncMock()
     first, second = SilentProcess(), SilentProcess()
     spawn = AsyncMock(side_effect=[first, second])
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
@@ -515,7 +511,6 @@ async def test_secondary_frames_recover_shared_voice_without_primary_frames(tmp_
 async def test_global_voice_pause_is_observed_by_secondary_frames_without_primary_frames(tmp_path, monkeypatch):
     home = make_home(tmp_path, monkeypatch)
     other = home_service.HomeService(camera_id='cam_2222222222', voice_provider=home)
-    other.curtain.close = AsyncMock()
     first, second = SilentProcess(), SilentProcess()
     spawn = AsyncMock(side_effect=[first, second])
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)

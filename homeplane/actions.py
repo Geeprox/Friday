@@ -6,35 +6,23 @@ background outbox sender. Every live action requires an unexpired explicit plan.
 
 import asyncio
 import fcntl
-import hashlib
 import os
-import tempfile
 import time
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import httpx
-from pydantic import TypeAdapter
 
-from .action_contracts import CoreRuleEffect, HomeDeviceAuthority, LightAuthority, LightExecutionTrace
-from .contracts import Capability, Event
-from .ha import HAReadOnlyAdapter
-from .ha_control import (
-    OPERATIONS,
-    HADeviceWriter,
-    admitted_capabilities,
-    bindings,
-    parameter_error,
-    reported_matches,
-)
-
+from .action_contracts import CoreRuleEffect, LightExecutionTrace
+from .contracts import Event
+from .miloco_home import MilocoHome
+from .miloco_protocol import MilocoError, miloco_digest
+from .miloco_household import Writer as MilocoWriter
 from .runtime_log import observe
 from .event_provenance import entity_source_context
-
-AUTHORITY = TypeAdapter(LightAuthority | HomeDeviceAuthority)
-
 
 class ActionController:
     def __init__(self, core, authority_path):
@@ -66,213 +54,124 @@ class ActionController:
         self._owner_owned = False
 
     def pause(self):
-        authority, revision = self.authority(include_inactive=True)
-        if authority is None:
-            return {"status": "paused", "action_targets": []}
-        self._set_enabled(authority, revision, False)
-        return {"status": "paused", "action_targets": [], "external_rules_changed": False}
-
-    def _set_enabled(self, authority, revision, enabled):
-        if hashlib.sha256(self.authority_path.read_bytes()).hexdigest() != revision:
-            raise ValueError("source_conflict")
-        fd, name = tempfile.mkstemp(prefix=".authority-", dir=self.authority_path.parent)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w") as stream:
-                stream.write(authority.model_copy(update={"enabled": enabled}).model_dump_json())
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(name, self.authority_path)
-        finally:
-            if os.path.exists(name):
-                os.unlink(name)
+        adapter = self.core.adapter
+        if isinstance(adapter,MilocoHome):
+            if not self._owner_owned or not adapter.scope:
+                raise ValueError("source_conflict")
+            adapter.service.set_paused(adapter.scope,True)
+            self._deadlines.clear()
+            return {"status":"paused","action_targets":[],"external_rules_changed":False}
+        return {"status": "paused", "action_targets": []}
 
     def resume(self, expected_revision):
-        authority, revision = self.authority(include_inactive=True)
         adapter = self.core.adapter
-        if (
-            not authority
-            or revision != expected_revision
-            or not isinstance(adapter, HAReadOnlyAdapter)
-            or authority.ha_url.rstrip("/") != adapter.url
-            or authority.ha_instance != adapter.instance_id
-        ):
-            raise ValueError("source_conflict")
-        self._set_enabled(authority, revision, True)
-        # Restoring the existing grant never renews an old action plan.
-        self._deadlines.clear()
+        if isinstance(adapter,MilocoHome):
+            if not self._owner_owned or not adapter.scope:
+                raise ValueError("source_conflict")
+            policy = adapter.service.household_policy()
+            if not policy or not policy["paused"] or expected_revision != policy["revision"]:
+                raise ValueError("source_conflict")
+            adapter.service.set_paused(adapter.scope,False,expected_epoch=policy["epoch"])
+            self._deadlines.clear()
+            return
+        raise ValueError("source_conflict")
+
+    @staticmethod
+    def _native_revision(scope, epoch, grants):
+        return miloco_digest([scope,epoch,sorted((did,iid,rev) for (did,iid),rev in grants.items())]) if grants else None
+
+    def authority_revision(self):
+        adapter = self.core.adapter
+        if not isinstance(adapter, MilocoHome):
+            return None
+        if not self._owner_owned or not adapter.scope or adapter.url != adapter.service.settings.miloco_origin:
+            return None
+        if not adapter.household_controls and not adapter.grants():
+            return None
+        epoch, grants = adapter.service.grant_state()
+        return self._native_revision(adapter.scope,epoch,grants)
 
     def policy_report(self):
-        authority, revision = self.authority(include_inactive=True)
-        return {
-            "configured": authority is not None,
-            "enabled": bool(authority and authority.enabled),
-            "revision": revision,
-            "scope": authority.scope
-            if isinstance(authority, HomeDeviceAuthority)
-            else "single_light"
-            if authority
-            else None,
-            "operations": authority.operations
-            if isinstance(authority, HomeDeviceAuthority)
-            else ["light.set"]
-            if authority
-            else [],
-            "expires_at": authority.expires_at if authority else None,
-            "device_write_attempted": False,
-        }
-
-    def authority(self, *, include_inactive=False):
-        if not self._owner_owned:
-            return None, None
-        path = self.authority_path
-        try:
-            if path.is_symlink() or any(p.is_symlink() for p in path.parents):
-                return None, None
-            metadata = path.stat()
-            if metadata.st_size > 16384 or metadata.st_mode & 0o077 or not path.is_file():
-                return None, None
-            body = path.read_bytes()
-            authority = AUTHORITY.validate_json(body)
-            if (not include_inactive and not authority.enabled) or (
-                authority.expires_at is not None and authority.expires_at <= datetime.now(UTC)
-            ):
-                return None, None
-            return authority, hashlib.sha256(body).hexdigest()
-        except (OSError, ValueError):
-            return None, None
+        if isinstance(self.core.adapter, MilocoHome):
+            adapter = self.core.adapter
+            granted = adapter.grants() if self._owner_owned else set()
+            policy = adapter.service.household_policy() if self._owner_owned and adapter.scope and hasattr(adapter.service,"household_policy") else None
+            counts = policy["counts"] if policy else {}
+            configured = any(counts.values())
+            paused = bool(policy and policy["paused"])
+            return {"configured":configured or paused,"enabled":configured and not paused,
+                    "can_pause":bool(policy) and not paused,"can_resume":paused,"grant_counts":counts,
+                    "revision":policy["revision"] if policy else None,
+                    "scope":"miloco_iid","operations":sorted({c.name for t in adapter.household_controls.values()
+                    for c in t.capabilities(granted)}),"expires_at":None,"device_write_attempted":False}
+        return {"configured": False, "enabled": False, "revision": None, "scope": None,
+                "operations": [], "expires_at": None, "device_write_attempted": False}
 
     def targets(self, snapshot):
-        authority, _ = self.authority()
-        adapter = self.core.adapter
-        if snapshot.mode != "ha-read-only" or not isinstance(adapter, HAReadOnlyAdapter) or authority is None:
-            return []
-        if authority.ha_url.rstrip("/") != adapter.url or authority.ha_instance != adapter.instance_id:
-            return []
-        if isinstance(authority, HomeDeviceAuthority):
-            if not adapter.health().get("registry_available"):
-                return []
-            return [
-                e.id
-                for e in snapshot.entities
-                if bindings(e)
-                and (authority.external_entity_ids is None
-                     or bindings(e)[0] in authority.external_entity_ids)
-                and any(
-                    d.category == "device"
-                    and not d.simulated
-                    and e.id in d.function_ids
-                    and any(
-                        b.source == "ha-device-registry" and b.external_id == bindings(e)[1]
-                        for b in d.bindings
-                    )
-                    for d in snapshot.devices
-                )
-                and admitted_capabilities(adapter, e, authority)
-            ]
-        entity = next((e for e in snapshot.entities if e.id == authority.target), None)
-        entity_bindings = {(b.source, b.external_id) for b in entity.bindings} if entity else set()
-        if (
-            not entity
-            or entity.kind != "light"
-            or ":provisional:" in entity.id
-            or ("ha", authority.external_entity_id) not in entity_bindings
-            or ("ha-device-registry", authority.registry_device_id) not in entity_bindings
-        ):
-            return []
-        return [entity.id]
+        if isinstance(self.core.adapter, MilocoHome):
+            grants = self.core.adapter.grants() if self._owner_owned and snapshot.mode == "miloco" else set()
+            return [t.id for t in self.core.adapter.household_controls.values() if t.capabilities(grants)]
+        return []
 
-    def decorate(self, snapshot):
-        targets = self.targets(snapshot)
+    def decorate(self, snapshot, *, controls=None, grants=None):
+        adapter = self.core.adapter
+        native = isinstance(adapter, MilocoHome) and snapshot.mode == "miloco"
+        if not native or not self._owner_owned:
+            grants = set()
+        elif grants is None:
+            grants = adapter.grants()
+        if controls is None:
+            controls = adapter.household_controls if native else {}
+        targets = []
         entities = []
-        authority, _ = self.authority()
         for entity in snapshot.entities:
-            if entity.id in targets:
-                caps = [c for c in entity.capabilities if c.name not in OPERATIONS]
-                # 1 is the API's numeric bound, NOT a verified hardware minimum.
-                if isinstance(authority, HomeDeviceAuthority):
-                    caps += admitted_capabilities(self.core.adapter, entity, authority)
-                else:
-                    caps.append(
-                        Capability(
-                            name="light.set",
-                            access="write",
-                            support="supported",
-                            unit="ha_brightness",
-                            minimum=1 if authority.allow_brightness else None,
-                            maximum=255 if authority.allow_brightness else None,
-                        )
-                    )
-                entity = entity.model_copy(update={"capabilities": caps})
+            if native and entity.id in controls:
+                writable = controls[entity.id].capabilities(grants)
+                if writable:
+                    targets.append(entity.id)
+                    entity = entity.model_copy(update={"capabilities":[*entity.capabilities,*writable]})
             entities.append(entity)
-        devices = []
+        # 同一功能可登记在多台设备上，能力的显示顺序沿用实体顺序。
+        devices_by_function = defaultdict(list)
+        device_capabilities = []
         for device in snapshot.devices:
-            caps = {
-                (c.name, c.access): c for e in entities if e.id in device.function_ids for c in e.capabilities
-            }
-            devices.append(device.model_copy(update={"capabilities": list(caps.values())}))
+            caps = {}
+            device_capabilities.append(caps)
+            for function_id in set(device.function_ids):
+                devices_by_function[function_id].append(caps)
+        for entity in entities:
+            for caps in devices_by_function.get(entity.id, ()):
+                for capability in entity.capabilities:
+                    caps[(capability.name, capability.access)] = capability
+        devices = [
+            device.model_copy(update={"capabilities": list(caps.values())})
+            for device, caps in zip(snapshot.devices, device_capabilities)
+        ]
         return snapshot.model_copy(
             update={"entities": entities, "devices": devices, "action_targets": targets}
         )
 
-    def _policy(self, request, snapshot, authority):
+    def _policy(self, request, snapshot, revision):
         now = datetime.now(UTC)
         if request.expires_at <= now:
             return "expired_request"
         if (request.expires_at - now).total_seconds() > 60:
             return "unsupported_ttl"
-        if request.target not in self.targets(snapshot) or not authority:
-            return "unauthorized"
-        if not self.core.adapter.health().get("registry_available"):
-            return "identity_unavailable"
-        if self.core.adapter.health().get("transport") != "online":
-            return "offline_dependency"
-        entity = next(e for e in snapshot.entities if e.id == request.target)
-        if entity.state_version != request.expected_state_version:
-            return "source_conflict"
-        if not any(
-            s.id.startswith(entity.id + ":")
-            and s.quality == "healthy"
-            and s.valid_until
-            and now < s.valid_until
-            for s in snapshot.states
-        ):
-            return "stale_input"
-        operation = getattr(request, "operation", "light.set")
-        if isinstance(authority, HomeDeviceAuthority):
-            cap = next(
-                (
-                    c
-                    for c in admitted_capabilities(self.core.adapter, entity, authority)
-                    if c.name == operation
-                ),
-                None,
-            )
-            return parameter_error(cap, operation, request.desired) if cap else "unsupported"
-        if operation != "light.set":
-            return "unauthorized"
-        services = self.core.adapter._services
-        required = "turn_off" if request.desired["power"] == "off" else "turn_on"
-        if not isinstance(services, list) or not any(
-            isinstance(s, dict)
-            and s.get("domain") == "light"
-            and isinstance(s.get("services"), dict)
-            and required in s["services"]
-            for s in services
-        ):
-            return "unsupported"
-        if "brightness" in request.desired:
-            if not authority.allow_brightness:
+        adapter = self.core.adapter
+        if isinstance(adapter, MilocoHome):
+            target = adapter.household_controls.get(request.target)
+            if not target or not revision or snapshot.mode != "miloco":
                 return "unauthorized"
-            raw = getattr(self.core.adapter, "_light_attributes", {}).get(authority.external_entity_id, {})
-            modes = raw.get("supported_color_modes", [])
-            if not isinstance(modes, list) or not any(
-                isinstance(m, str)
-                and m in {"brightness", "color_temp", "hs", "xy", "rgb", "rgbw", "rgbww", "white"}
-                for m in modes
-            ):
-                return "unsupported"
-        return None
+            if not target.online or adapter.health()["transport"] != "online":
+                return "offline_dependency"
+            if target.entity.state_version != request.expected_state_version:
+                return "source_conflict"
+            try:
+                target.command(getattr(request, "operation", "light.set"), request.desired, adapter.grants())
+            except MilocoError as exc:
+                return "unsupported_parameters" if str(exc) == "miloco_invalid_value" else str(exc)
+            return None
+        return "unauthorized"
 
     @observe('action.transition', upstream='local')
     def _stage(self, trace, status, code, *, reported=None):
@@ -319,8 +218,8 @@ class ActionController:
                     raise ValueError("source_conflict")
                 return existing
             snapshot = await self.core.snapshot()
-            authority, revision = self.authority()
-            code = self._policy(request, snapshot, authority)
+            revision = self.authority_revision()
+            code = self._policy(request, snapshot, revision)
             if isinstance(request, CoreRuleEffect):
                 code = managed_guard(snapshot) or code
             trace = LightExecutionTrace(
@@ -334,16 +233,18 @@ class ActionController:
                 code=code or "awaiting_explicit_execution",
                 reasons=[
                     "Only the local operator's current device and operation authority applies.",
-                    "HA readback is reported state, not independent physical confirmation.",
+                    "Device readback records the reported state; physical confirmation is separate.",
                     "Device mechanics/brightness minimum/no-flash and offline paths require separate qualification.",
                     "External rules remain outside this action authority.",
                 ],
             )
             entity = next((e for e in snapshot.entities if e.id == request.target), None)
-            if entity is not None and isinstance(self.core.adapter, HAReadOnlyAdapter):
-                trace.target_binding_fingerprint = self.binding_fingerprint(entity)
-            if getattr(request, "operation", "light.set") != "light.set":
-                trace.route = "ha-scoped-device"
+            if isinstance(self.core.adapter, MilocoHome):
+                trace.route = "miloco-scoped-device"
+                if entity is not None:
+                    trace.target_binding_fingerprint = self.binding_fingerprint(entity)
+            else:
+                trace.route = "unavailable"
             event = Event(
                 source="action-gateway",
                 source_context=entity_source_context(self.core.adapter, entity) if entity is not None else None,
@@ -368,7 +269,7 @@ class ActionController:
                 )
             return trace
 
-    @observe('action.approve', upstream='ha', key='action_id')
+    @observe('action.approve', upstream='miloco', key='action_id')
     async def execute(self, action_id, *, managed_guard=None, dispatch_guard=None):
         # 同一动作的重复调用等待各自的最终回读，不占用新手势需要的发送锁。
         execution_lock = self._execution_locks.setdefault(action_id, asyncio.Lock())
@@ -388,19 +289,11 @@ class ActionController:
                 return self._stage(trace, "expired", "restart_requires_new_plan")
             if time.monotonic() >= self._deadlines[action_id]:
                 return self._stage(trace, "expired", "expired_request")
-            # HA 事件流正常不代表 HTTP 访问凭据仍有效。先刷新现有授权，
-            # 再做最终权限、手势和有效期检查；结果未知时不重试设备写请求。
-            if isinstance(self.core.adapter, HAReadOnlyAdapter):
-                try:
-                    async with asyncio.timeout(max(0, self._deadlines[action_id]-time.monotonic())):
-                        await self.core.adapter._refresh_auth()
-                except TimeoutError:
-                    return self._stage(trace, "expired", "expired_request")
-                except (httpx.HTTPError, ValueError, OSError):
-                    return self._stage(trace, "rejected", "authentication_unavailable")
+            if trace.route != "miloco-scoped-device" or not isinstance(self.core.adapter, MilocoHome):
+                return self._stage(trace, "rejected", "source_unavailable")
             snapshot = await self.core.snapshot()
-            authority, revision = self.authority()
-            code = self._policy(trace.request, snapshot, authority)
+            revision = self.authority_revision()
+            code = self._policy(trace.request, snapshot, revision)
             if revision != trace.authority_revision:
                 code = "authority_changed"
             if time.monotonic() >= self._deadlines[action_id]:
@@ -413,34 +306,59 @@ class ActionController:
                 raise ValueError("dispatch_guard_rejected")
             # 访问网络前先持久化发送占用记录，写库或状态比较失败则不发送。
             # 其他 Core 也不能重复领取同一计划。
-            trace = self._stage(trace, "sent", "send_claim_recorded")
+            def mark_sent():
+                nonlocal trace
+                trace = self._stage(trace, "sent", "send_claim_recorded")
+
             try:
                 entity = next(e for e in snapshot.entities if e.id == trace.request.target)
-                writer = HADeviceWriter(
-                    self.core.adapter, entity, getattr(trace.request, "operation", "light.set")
-                )
+                adapter = self.core.adapter
+                epoch, _ = adapter.service.grant_state()
+                def still_current():
+                    return (time.monotonic() < self._deadlines.get(action_id, 0) and self.core.adapter is adapter
+                            and self.authority_revision() == trace.authority_revision
+                            and (dispatch_guard is None or dispatch_guard() is True)
+                            and (managed_guard is None or not managed_guard(snapshot)))
+                writer = MilocoWriter(adapter,adapter.household_controls[entity.id],trace.request,
+                                      action_id=action_id,epoch=epoch,guard=still_current,on_dispatch=mark_sent)
                 async with asyncio.timeout(max(0, self._deadlines[action_id] - time.monotonic())):
+                    if writer.target.kind == "cover":
+                        preflight = await writer.cover_preflight()
+                        if not still_current():
+                            return self._stage(trace, "rejected", "source_conflict")
+                        if preflight is not None:
+                            code, reported = preflight
+                            if code == "already_at_target":
+                                return self._stage(trace, "reported_match", code, reported=reported)
+                            return self._stage(trace, "rejected", code, reported=reported)
                     outcome = await writer.send(trace.request.desired)
                 if outcome != "accepted":
                     return self._stage(
-                        trace, "failed" if outcome == "rejected_by_ha" else "unknown_outcome", outcome
+                        trace, "failed" if outcome == "rejected_by_miloco" else "unknown_outcome", outcome
                     )
-                trace = self._stage(trace, "accepted", "ha_service_accepted")
+                trace = self._stage(trace,"accepted","miloco_accepted")
+                if not writer.read_iids():
+                    return trace
             except asyncio.CancelledError:
-                self._stage(trace, "unknown_outcome", "request_cancelled_after_send")
+                if trace.status == "planned":
+                    self._stage(trace,"rejected","cancelled_before_dispatch")
+                else:
+                    self._stage(trace, "unknown_outcome", "request_cancelled_after_send")
                 raise
-            except (httpx.HTTPError, ValueError, TimeoutError, OSError):
+            except (httpx.HTTPError, ValueError, TimeoutError, OSError) as exc:
+                if trace.status == "planned":
+                    return self._stage(trace,"rejected",str(exc) if isinstance(exc,MilocoError) else "source_unavailable")
                 return self._stage(trace, "unknown_outcome", "readback_or_transport_unavailable")
 
         # 慢设备的只读到位检查不应占住发送队列，让下一次手势在等待时过期。
         # 上方仍按顺序校验发送占用、权限和时效，再发送请求；回读不会重发。
         try:
             reported = await self._settle(writer, trace.request.desired)
-            matches = reported_matches(trace.request.desired, reported)
+            matches = writer.matches(trace.request.desired, reported)
             return self._stage(
                 trace,
                 "reported_match" if matches else "unknown_outcome",
-                "ha_reported_match" if matches else "reported_state_mismatch",
+                "miloco_reported_match" if matches else "reported_state_mismatch",
                 reported=reported,
             )
         except asyncio.CancelledError:
@@ -450,7 +368,7 @@ class ActionController:
             return self._stage(trace, "unknown_outcome", "readback_or_transport_unavailable")
 
     async def _settle(self, writer, desired):
-        """在有界时间内等待 HA 异步回报，设备请求只发送一次。
+        """在有界时间内等待设备异步回报，设备请求只发送一次。
 
         延迟重试仅用于读取；发送失败或结果不明时直接标记 unknown_outcome，
         不进入此流程，也不重发设备请求。
@@ -462,7 +380,7 @@ class ActionController:
             try:
                 async with asyncio.timeout(2):
                     reported = await writer.readback()
-                if reported_matches(desired, reported):
+                if writer.matches(desired, reported):
                     return reported
             except (httpx.HTTPError, ValueError, TimeoutError, OSError):
                 continue
@@ -470,108 +388,48 @@ class ActionController:
             raise ValueError("unavailable_readback")
         return reported
 
-    @observe('action.reconcile', upstream='ha', key='action_id')
+    @observe('action.reconcile', upstream='miloco', key='action_id')
     async def reconcile(self, action_id):
         """Explicit read-only reconciliation. Never sends or re-enqueues an action."""
         async with self._lock:
             trace = self.core.store.light_action(action_id)
             if trace is None:
                 raise ValueError("not_found")
-            if trace.status != "unknown_outcome" or not self._owner_owned:
+            if (trace.status != "unknown_outcome" or not self._owner_owned
+                    or trace.route != "miloco-scoped-device" or not isinstance(self.core.adapter, MilocoHome)):
                 return trace
             snapshot = await self.core.snapshot()
             adapter = self.core.adapter
             entity = next((e for e in snapshot.entities if e.id == trace.request.target), None)
-            if not isinstance(adapter, HAReadOnlyAdapter) or not entity:
-                return trace
-            binding = next((b.external_id for b in entity.bindings if b.source == "ha"), None)
-            if not binding or trace.target_binding_fingerprint != self.binding_fingerprint(entity):
-                return trace
-            try:
-                reported = await HADeviceWriter(
-                    adapter, entity, getattr(trace.request, "operation", "light.set")
-                ).readback()
-            except (httpx.HTTPError, ValueError, TimeoutError, OSError):
-                return trace
-            matches = reported_matches(trace.request.desired, reported)
-            reported["causality"] = "unknown; readback cannot prove the original request caused this state"
-            recent = datetime.now(UTC) < trace.request.expires_at + timedelta(seconds=60)
-            return self._stage(
-                trace,
-                "reported_match" if matches and recent else "unknown_outcome",
-                "readback_match_causality_unconfirmed"
-                if matches and recent
-                else "late_or_mismatched_readback",
-                reported=reported,
-            )
+            if entity:
+                if trace.target_binding_fingerprint != self.binding_fingerprint(entity) or trace.authority_revision != self.authority_revision():
+                    return trace
+                try:
+                    writer = MilocoWriter(adapter,adapter.household_controls[entity.id],trace.request,action_id=action_id,epoch=None,guard=None)
+                    if not writer.read_iids():
+                        return trace
+                    reported = await writer.readback()
+                except (MilocoError,httpx.HTTPError,TimeoutError,OSError,KeyError):
+                    return trace
+                recent = datetime.now(UTC) < trace.request.expires_at + timedelta(seconds=60)
+                reported["causality"] = "unknown"
+                return self._stage(trace, "reported_match" if reported["matched"] and recent else "unknown_outcome",
+                                   "readback_match_causality_unconfirmed" if reported["matched"] and recent else "late_or_mismatched_readback",
+                                   reported=reported)
+            return trace
+
+    async def read_light(self, entity):
+        adapter = self.core.adapter
+        if isinstance(adapter, MilocoHome):
+            target = adapter.household_controls.get(entity.id)
+            if target is None:
+                raise ValueError("brightness_state_unavailable")
+            report = await target.light_readback(adapter)
+            return {**report, "received_at": datetime.now(UTC).isoformat()}
+        raise ValueError("brightness_state_unavailable")
 
     def binding_fingerprint(self, entity):
-        import json
-
-        return hashlib.sha256(
-            json.dumps(
-                [
-                    self.core.adapter.url,
-                    self.core.adapter.instance_id,
-                    entity.id,
-                    sorted((b.source, b.external_id) for b in entity.bindings),
-                ],
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
-
-
-class HAScopedLightWriter:
-    """Private implementation; no client-controlled HA URL/domain/service/target."""
-
-    def __init__(self, adapter, authority):
-        if not isinstance(adapter, HAReadOnlyAdapter) or not authority.enabled:
-            raise ValueError("unauthorized")
-        self.adapter, self.authority = adapter, authority
-
-    async def send(self, desired):
-        service = "turn_off" if desired["power"] == "off" else "turn_on"
-        body = {"entity_id": self.authority.external_entity_id}
-        if "brightness" in desired:
-            body["brightness"] = desired["brightness"]
-        # Absolute, single combined request. This does not certify no physical flash.
-        async with self.adapter._client.stream(
-            "POST",
-            self.adapter.url + "/api/services/light/" + service,
-            json=body,
-            headers={"Authorization": "Bearer " + self.adapter._token},
-            follow_redirects=False,
-            timeout=4,
-        ) as response:
-            if response.status_code in {400, 401, 403, 404, 405, 422}:
-                return "rejected_by_ha"
-            if response.status_code != 200:
-                return "service_outcome_unknown"
-            # Success denotes HA acceptance
-            # Ignore unrelated changed-state list.
-            return "accepted"
-
-    async def readback(self):
-        return await read_light_state(self.adapter, self.authority.external_entity_id)
-
-
-async def read_light_state(adapter, external):
-    import re
-
-    if not re.fullmatch(r"light\.[a-z0-9_]+", external):
-        raise ValueError("invalid_readback_binding")
-    row = await adapter._get("/api/states/" + external)
-    if not isinstance(row, dict) or row.get("entity_id") != external:
-        raise ValueError("invalid_readback")
-    power, attributes = row.get("state"), row.get("attributes", {})
-    if not isinstance(power, str) or power not in {"on", "off"} or not isinstance(attributes, dict):
-        raise ValueError("unavailable_readback")
-    brightness = attributes.get("brightness")
-    if brightness is not None and (type(brightness) is not int or not 0 <= brightness <= 255):
-        raise ValueError("invalid_readback")
-    return {
-        "power": power,
-        "brightness": brightness,
-        "received_at": datetime.now(UTC).isoformat(),
-        "evidence": "HA reported latch; not independently physically confirmed",
-    }
+        adapter = self.core.adapter
+        if not isinstance(adapter, MilocoHome):
+            return None
+        return miloco_digest([adapter.scope, entity.id, sorted((b.source, b.external_id) for b in entity.bindings)])

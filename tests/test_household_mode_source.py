@@ -1,4 +1,4 @@
-"""Durable explicit intent over synthetic HA ingress and MockTransport effects."""
+"""在合成米家事件和 HTTP 传输上验证住户模式及其持久化。"""
 import asyncio
 from datetime import UTC, datetime, timedelta
 import time
@@ -95,15 +95,15 @@ async def test_manual_priority_survives_restart_and_never_changes_the_selected_m
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['grant','disconnect','clear','expiry','restart_window'])
 async def test_unknown_or_unqualified_intent_never_promotes_itself_to_awake(tmp_path,change):
-    core,_,calls,_,path,grant,owner,manager,runtime=await fixture(tmp_path)
+    core,_,calls,_,_,home,owner,manager,runtime=await fixture(tmp_path)
     renewed=None
     try:
         source=HouseholdMode(core,runtime)
         await source.select('sleep',ttl_seconds=30 if change in {'expiry','restart_window'} else None)
         if change=='grant':
-            path.write_text(grant.model_copy(update={'expires_at':datetime.now(UTC)+timedelta(days=2)}).model_dump_json())
+            await home.grants(False, did='light')
         elif change=='disconnect':
-            core.adapter._stream.ready=False
+            core.adapter._receive(dict(kind="gap", scope=core.adapter.scope, reason="sequence_gap"))
         elif change=='clear':
             await source.select('unknown')
         elif change=='expiry':

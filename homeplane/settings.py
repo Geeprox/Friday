@@ -24,8 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 class SettingsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    ha_url: str | None = Field(default=None, max_length=512)
-    ha_instance: str | None = Field(default=None, max_length=96)
+    miloco_url: str | None = Field(default=None, max_length=512)
     nas_url: str | None = Field(default=None, max_length=1024)
     nas_path: str | None = Field(default=None, max_length=1024)
     camera_service_url: str | None = Field(default=None, max_length=512)
@@ -42,7 +41,7 @@ class SettingsConfig(BaseModel):
             raise ValueError("recognition_activation_unavailable")
         return value
 
-    @field_validator("ha_url", "camera_service_url", "geek_url", "nas_url")
+    @field_validator("miloco_url", "camera_service_url", "geek_url", "nas_url")
     @classmethod
     def safe_url(cls, value, info):
         if value is None or value == "":
@@ -60,14 +59,14 @@ class SettingsConfig(BaseModel):
             raise ValueError("path_traversal")
         if info.field_name == "nas_url" and (parsed.port or len(parsed.path.strip("/")) == 0):
             raise ValueError("smb_share_required")
-        if info.field_name == "camera_service_url":
+        if info.field_name in {"camera_service_url", "miloco_url"}:
             # Credential-bearing status requests must never target a LAN/remote host.
             try:
                 loopback = ipaddress.ip_address(parsed.hostname).is_loopback
             except ValueError:
                 loopback = parsed.hostname == "localhost"
             if not loopback or parsed.path not in {"", "/"}:
-                raise ValueError("camera_service_must_be_loopback_origin")
+                raise ValueError("miloco_service_must_be_loopback_origin" if info.field_name == "miloco_url" else "camera_service_must_be_loopback_origin")
         return value.rstrip("/")
 
     @field_validator("nas_path", "arl_home")
@@ -82,7 +81,7 @@ class SettingsConfig(BaseModel):
             raise ValueError("canonical_path_required")
         return value
 
-    @field_validator("camera_id", "ha_instance")
+    @field_validator("camera_id")
     @classmethod
     def safe_identifier(cls, value):
         if value is not None and any(ord(c) < 32 for c in value):
@@ -217,16 +216,36 @@ class SettingsService:
         self.token_path = Path(token_path)
         self.transport = transport
         self.config = SettingsConfig()
+        self._legacy_source = {}
         self.checks = {}
         self.revision = 0
         if self.path.exists():
             if self.path.is_symlink() or self.path.stat().st_size > 16384:
                 raise ValueError("invalid_settings_file")
             stored = json.loads(self.path.read_text())
-            self.config = SettingsConfig.model_validate(stored.get("config", {}))
+            config = stored.get("config", {})
+            if isinstance(config, dict):
+                # 旧来源仅随原私有文件保存，避免升级时覆盖用户已有的配置。
+                self._legacy_source = {key: config.pop(key) for key in ("ha_url", "ha_instance") if key in config}
+            self.config = SettingsConfig.model_validate(config)
             # Old health probes are stale after process startup. Do not present cached green.
             self.checks = {}
             os.chmod(self.path, 0o600)
+
+    @property
+    def miloco_origin(self) -> str:
+        return self.config.miloco_url or self.config.camera_service_url or "http://127.0.0.1:1810"
+
+    @property
+    def miloco_config_path(self) -> Path:
+        directory = os.environ.get("MILOCO_HOME")
+        if directory:
+            return Path(directory).expanduser() / "config.json"
+        if self.token_path.exists() or self.token_path.is_symlink():
+            return self.token_path
+        if hermes := os.environ.get("HERMES_HOME"):
+            return Path(hermes).expanduser() / "miloco/config.json"
+        return Path.home() / ".openclaw/miloco/config.json"
 
     def get_public(self) -> dict:
         config = self.config.model_dump()
@@ -243,7 +262,7 @@ class SettingsService:
             checks[name] = report.copy() if recent else {"status": "check_expired", "checked_at": report.get("checked_at"),
                                                         "readable": False, "stream_verified": False}
         return PublicSettings(config=config, checks=checks, credentials={
-            "ha": "managed_separately", "geek": "managed_separately",
+            "miloco": "local_service_token_reference", "geek": "managed_separately",
             "camera": "local_service_token_reference", "secret_values_returned": False,
             "nas": "opaque_reference_only" if self._nas_credential_resolver is not None
                    else "local_endpoint_bound_private_store",
@@ -257,7 +276,7 @@ class SettingsService:
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w") as stream:
-                json.dump({"schema_version": 1, "config": self.config.model_dump()}, stream, indent=2)
+                json.dump({"schema_version": 1, "config": self.config.model_dump() | self._legacy_source}, stream, indent=2)
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())

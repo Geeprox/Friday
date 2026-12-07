@@ -2,7 +2,7 @@ import {mountCameraConnection} from './camera-connection.js';
 import {mountConnectionSetup,mountCameraSetup} from './connection-setup.js';
 import {mainDeviceControls} from './device-controls.js';
 import {mountHouse} from './house-model.js';
-import {directPower,powerOperation,placedDevice} from './house-appearance.js';
+import {directPower,powerOperation,placedDevice,inLayoutRoom} from './house-appearance.js';
 import {deviceThumbnails} from './device-models.js';
 import {mountAutomations} from './automations.js';
 import {mountAutomationCatalog} from './automations-catalog.js';
@@ -36,7 +36,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
  let alive=true,data=null,room='全部',category='全部',query='',selected=null,model=null,timer=null,busy=false,recordings=null,recordingFolder='',recordingDate='',interactions=null;
  let loadVersion=0,loadAbort=null,hasDrawn=false;
  const view=add(h('div',null,{class:'experience','data-page':page}));root.append(view);
- let listSlot=null,inspectorSlot=null,statsSlot=null,modelSlot=null,spatialScene=null,spacePanel=null,spatialRoom=null,spatialDevice=null,placementNotice=null,placementSaving=false;
+ let listSlot=null,inspectorSlot=null,statsSlot=null,modelSlot=null,spatialScene=null,spacePanel=null,spatialRoom=null,spatialRoomId=null,spatialDevice=null,placementNotice=null,placementSaving=false;
  let spatialTrigger=null,inspectorTrigger=null;
  let visibleDevicesKey=null;
  let previewStop=null,layoutDialog=null;
@@ -88,11 +88,13 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
     page==='Home'?api('/api/home/layout',undefined,options).catch(()=>null):null,
    ]);
    if(!alive||version!==loadVersion)return;
+   const layoutChanged=hasDrawn&&(data?.layout_scope!==next.layout_scope||data?.layout?.revision!==layout?.revision);
+   if(layoutChanged){spatialDevice=null;spatialRoom=null;spatialRoomId=null;selected=null;requestedPositions.clear();}
    next.layout=layout;
    data=next;
    for(const d of data.devices)for(const c of d.controls)if(requestedPositions.has(c.id))c.attributes.requested_position=requestedPositions.get(c.id);
    document.dispatchEvent(new CustomEvent('Friday.homeStatus',{detail:{generated_at:next.generated_at,connected:next.connected,simulated:next.simulated,control_count:next.control_count}}));
-   if(initial||!hasDrawn){draw();hasDrawn=true;if(page==='Devices'){try{const id=sessionStorage.getItem('Friday.deviceFocus');sessionStorage.removeItem('Friday.deviceFocus');const target=data.devices.find(d=>d.id===id);if(target)inspect(target);}catch(_){}}}else update();
+   if(initial||!hasDrawn||layoutChanged){draw();hasDrawn=true;if(page==='Devices'){try{const id=sessionStorage.getItem('Friday.deviceFocus');sessionStorage.removeItem('Friday.deviceFocus');const target=data.devices.find(d=>d.id===id);if(target)inspect(target);}catch(_){}}}else update();
   }catch(e){
    if(!alive||version!==loadVersion)return;
    if(initial||!hasDrawn)view.replaceChildren(add(h('div',null,{class:'product-empty'}),ico('home'),h('h2','家庭连接暂不可用'),h('p','请到连接设置完成授权，或恢复已有连接。'),btn('连接家庭',()=>go('Settings'),{class:'primary'}),btn('重试',()=>load(true))));
@@ -631,10 +633,10 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
  function openSpatialDevice(device,direct=false){
   const d=data.devices.find(d=>d.id===device.id);if(!d)return;
   const power=directPower(d);if(direct&&power)return toggleSpatial(power.id);
-  spatialTrigger=document.activeElement;focusRoom(d.room);spatialRoom=d.room;spatialDevice=d.id;drawSpatialPanel();spacePanel?.focus?.({preventScroll:true});
+  spatialTrigger=document.activeElement;focusRoom(d.room,d.room_id);spatialRoom=d.room;spatialRoomId=d.room_id;spatialDevice=d.id;drawSpatialPanel();spacePanel?.focus?.({preventScroll:true});
  }
- function openRoomDevices(name){spatialTrigger=document.activeElement;focusRoom(name);spatialRoom=name;spatialDevice=null;drawSpatialPanel();spacePanel?.focus?.({preventScroll:true});}
- function closeSpatialPanel(){stopPreview();spatialRoom=null;spatialDevice=null;if(spacePanel)spacePanel.hidden=true;spatialScene?.classList.remove('with-spatial-panel');if(spatialTrigger?.isConnected)spatialTrigger.focus?.({preventScroll:true});}
+ function openRoomDevices(name,id=null){spatialTrigger=document.activeElement;focusRoom(name,id);spatialRoom=name;spatialRoomId=id;spatialDevice=null;drawSpatialPanel();spacePanel?.focus?.({preventScroll:true});}
+ function closeSpatialPanel(){stopPreview();spatialRoom=null;spatialRoomId=null;spatialDevice=null;if(spacePanel)spacePanel.hidden=true;spatialScene?.classList.remove('with-spatial-panel');if(spatialTrigger?.isConnected)spatialTrigger.focus?.({preventScroll:true});}
  function drawSpatialPanel(){
   if(!spacePanel||!spatialRoom)return;
   const d=spatialDevice&&data.devices.find(d=>d.id===spatialDevice);
@@ -653,7 +655,8 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
    deviceReadings(d,content);
    content.append(btn('在空间中定位',()=>beginPlacement(d),{class:'spatial-position','aria-label':'定位'+d.name}));
   }else{
-   const list=data.devices.filter(d=>d.room===spatialRoom);
+   const rooms=data.layout?.rooms.filter(r=>spatialRoomId?r.id===spatialRoomId:r.name===spatialRoom)||[];
+   const list=data.devices.filter(d=>inLayoutRoom(d,data.layout?(rooms.length===1?rooms[0]:null):spatialRoom));
    for(const d of list){
     const row=h('div',null,{class:'spatial-device-row'}),open=btn(null,()=>openSpatialDevice(d),{class:'spatial-device-open','aria-label':'空间控制'+d.name});
     add(open,deviceImage(d),add(h('span'),h('strong',d.name),h('small',deviceSummary(d))));row.append(open);
@@ -666,7 +669,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
   }
  }
  function beginPlacement(d){
-  if(!model)return;focusRoom(d.room);closeSpatialPanel();model.place(d);spatialScene.classList.add('placing-device');placementNotice.hidden=false;placementNotice.replaceChildren(h('span','点击 '+d.name+' 的实际位置；也可用方向键移动、回车保存，Esc 取消。'),btn('取消',cancelPlacement));
+  if(!model)return;focusRoom(d.room,d.room_id);closeSpatialPanel();model.place(d);spatialScene.classList.add('placing-device');placementNotice.hidden=false;placementNotice.replaceChildren(h('span','点击 '+d.name+' 的实际位置；也可用方向键移动、回车保存，Esc 取消。'),btn('取消',cancelPlacement));
  }
  function cancelPlacement(){model?.place(null);spatialScene?.classList.remove('placing-device');if(placementNotice)placementNotice.hidden=true;}
  function tiles(devices){const grid=h('div',null,{class:'product-device-grid'});devices.forEach(d=>{
@@ -693,13 +696,13 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
    (controls.find(n=>n.dataset.controlKey===active.dataset?.controlKey)||card?.querySelector('.device-open'))?.focus?.({preventScroll:true});
   }
  }
- function focusRoom(name){
+ function focusRoom(name,id=null){
   room=name;
   for(const b of view.querySelectorAll('.room-pills button'))b.setAttribute('aria-pressed',String((b.dataset.room||b.textContent)===room));
-  model?.focus(room==='全部'?null:room);
+  model?.focus(room==='全部'?null:room,true,id);
   const title=view.querySelector('[data-room-heading]');if(title)title.textContent=room==='全部'?'设备':room+'的设备';
   updateTiles();
-  if(spatialRoom&&name!==spatialRoom){if(name==='全部')closeSpatialPanel();else{spatialRoom=name;spatialDevice=null;drawSpatialPanel();}}
+  if(spatialRoom&&name!==spatialRoom){if(name==='全部')closeSpatialPanel();else{spatialRoom=name;spatialRoomId=null;spatialDevice=null;drawSpatialPanel();}}
  }
  function filters(parent){
   const row=h('div',null,{class:'room-pills',role:'group','aria-label':'房间'});
@@ -762,13 +765,13 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
   const main=h('section',null,{class:'device-browser-main','aria-label':'设备列表'});browser.append(main);
   const toolbar=add(h('div',null,{class:'product-section-head device-list-heading'}),h('span',data.devices.length+' 个设备',{'data-device-count':'',class:'device-list-count'}));
   const search=h('input',null,{type:'search',placeholder:'搜索设备','aria-label':'搜索设备'});search.value=query;
-  search.addEventListener('input',()=>{query=search.value;updateTiles();});toolbar.append(search);main.append(toolbar);
+  search.addEventListener('input',()=>{query=search.value;updateTiles();});toolbar.append(search,btn('米家设备',()=>go('Mijia'),{class:'text-button'}));main.append(toolbar);
   const kinds=choices([['全部','所有类型'],...Object.entries(names).filter(([k])=>data.devices.some(d=>d.kind===k))],'设备类型');kinds.value=category;kinds.addEventListener('change',()=>{category=kinds.value;updateTiles();});toolbar.insertBefore(kinds,search);
   const layout=h('div',null,{class:'product-device-layout'});listSlot=h('div');inspectorSlot=h('aside',null,{class:'product-inspector',id:'device-detail-panel',hidden:''});add(layout,listSlot,inspectorSlot);main.append(layout);
   updateTiles();if(selected){const d=data.devices.find(x=>x.id===selected);if(d)inspect(d);}
  }
  function drawStats(){}
- async function savePlacement(device,placedRoom,position){if(placementSaving)return;placementSaving=true;model?.place(null);try{data.layout=await api('/api/home/layout/device-position',{expected_revision:data.layout.revision,device_id:device.bindings?.find(b=>b.source==='xiaomi-identity')?.external_id||device.id,room_id:placedRoom.id,position});cancelPlacement();toast(device.name+'的位置已保存');drawHome();}catch(_){toast('位置未保存，请刷新户型后重试',true);cancelPlacement();}finally{placementSaving=false;}}
+ async function savePlacement(device,placedRoom,position){if(placementSaving)return;placementSaving=true;model?.place(null);try{data.layout=await api('/api/home/layout/device-position',{expected_revision:data.layout.revision,expected_scope:data.layout_scope,device_id:device.id,room_id:placedRoom.id,position});cancelPlacement();toast(device.name+'的位置已保存');await load(true);}catch(_){toast('位置未保存，请刷新户型后重试',true);cancelPlacement();}finally{placementSaving=false;}}
  function editHouse(){
   if(layoutDialog?.open)return;
   const dialog=h('dialog',null,{class:'product-dialog','aria-labelledby':'house-import-title'});
@@ -805,11 +808,11 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
      saving=true;file.disabled=apply.disabled=true;
      feedback.textContent='正在导入…';
      try{
-      const layout=await api('/api/home/layout/import',{layout:incoming,expected_revision:report.base_revision,accept_device_changes:conflicts.length>0});
+      const layout=await api('/api/home/layout/import',{layout:incoming,expected_revision:report.base_revision,expected_scope:report.expected_scope,accept_device_changes:conflicts.length>0});
       if(!alive)return;
       data.layout=layout;
       if(dialog.open)dialog.close();
-      drawHome();toast('户型已导入');
+      await load(true);toast('户型已导入');
       view.querySelector('.home-space-tools button')?.focus({preventScroll:true});
      }catch(error){
       if(!active(stamp))return;
@@ -844,7 +847,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
    const place=btn('在户型中定位',()=>{const d=data.devices.find(d=>d.id===target.value);if(d){dialog.close();beginPlacement(d);}});
    place.disabled=true;target.onchange=()=>{place.disabled=!target.value;};
    dialog.append(field('设备位置',target),place);
-   const placed=new Set(data.layout.devices.map(d=>d.id)),unplaced=data.devices.filter(d=>!placed.has(d.id)&&!d.bindings?.some(b=>placed.has(b.external_id)));
+   const placed=new Set(data.layout.devices.map(p=>placedDevice(data.devices,p.id)?.id)),unplaced=data.devices.filter(d=>!placed.has(d.id));
    if(unplaced.length)dialog.append(h('p',`${unplaced.length} 个设备尚未定位，可在设备列表中控制。`));
   }
   presentationEditor(dialog);
@@ -870,7 +873,8 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
  }
  async function drawConnections(){const generation=++connectionDraw;connectionSetup?.dispose();cameraConnection?.dispose();cameraPrivacy?.dispose();view.replaceChildren();connectionSetup=mountConnectionSetup(view,{includeCamera:false,onCameraSetup:slot=>mountCameraSetup(slot)});const statusSlot=h('div');view.append(statusSlot);statusSlot.append(h('p','正在检查可选服务…'));let connections,desktop,worker;try{[connections,desktop,worker]=await Promise.all([api('/api/home/connections'),api('/desktop/status').catch(async()=>({arl:await api('/api/settings/arl/status').then(v=>({...v,metadataFreshness:v.metadata_freshness,refreshPending:v.metadata_refresh_pending})).catch(()=>null)})),api('/api/embodied/status')]);}catch(_){if(alive&&generation===connectionDraw)statusSlot.replaceChildren(h('p','可选服务状态暂不可用，家庭连接仍可在上方设置。'),btn('重试',drawConnections));return;}if(!alive||generation!==connectionDraw)return;statusSlot.remove();
   const arl=desktop?.arl?.metadata_freshness!==undefined?arlRuntimePresentation(desktop.arl):arlPresentation(desktop?.arl);const arlLabel=({connected:'已连接',registering:'正在连接',handshake_required:'尚未连接',upgrade_required:'需要更新'}[arl.state]||arl.label);
-  const rows=[['家庭设备',connections.home.simulated?'Simulator · 示例家庭':'Home Assistant',connections.home.transport==='online',connections.home.simulated?'合成示例 · 未连接真实家庭':'房间、状态与设备控制'],['录像存储','系统共享目录',connections.nas.connected,connections.nas.connected?'已连接 · 可准备隐私预览':'连接后可查看录像'],['智能服务','ARL',arl.connected,arl.description,arlLabel,arl.recovery]];
+  const homeSource=connections.home.simulated?'Simulator · 示例家庭':({miloco:'Miloco','ha-read-only':'Home Assistant'}[connections.home.mode??connections.home.source]??'来源待核对');
+  const rows=[['家庭设备',homeSource,connections.home.transport==='online',connections.home.simulated?'合成示例 · 未连接真实家庭':'房间、状态与设备控制'],['录像存储','系统共享目录',connections.nas.connected,connections.nas.connected?'已连接 · 可准备隐私预览':'连接后可查看录像'],['智能服务','ARL',arl.connected,arl.description,arlLabel,arl.recovery]];
   const direct=connections.file_source;if(direct){const online=direct.state==='online'&&direct.reachable===true&&direct.authenticated===true&&direct.readable===true;rows.splice(2,0,['家庭资料','NAS 直连',online,online?'资料目录可读取':'连接后可查看家庭资料目录']);}
   const list=h('section',null,{class:'connection-list'});rows.forEach(([title,source,on,description,label,recovery])=>{const info=add(h('div'),h('h2',title));if(recovery)info.append(add(h('details',null,{class:'connection-state-details'}),h('summary','连接详情'),h('p',description),h('p',recovery)));else info.append(h('p',description));const row=add(h('article',null,{class:'connection-row'}),add(h('span',null,{class:'connection-dot'+(on?' online':'')})),info,h('span',source,{class:'caption'}),h('strong',label||(on?'已连接':'需要连接')));if(title==='录像存储')info.append(btn('录像对应',()=>void openArchiveMapping(),{class:'text-button'}));list.append(row);});view.append(list);cameraConnection?.dispose();cameraConnection=mountCameraConnection(list,{api,go,legacyConnections,worker,isAlive:()=>alive});
   const intelligenceSlot=h('section',null,{'aria-label':'智能服务设置'});view.append(intelligenceSlot);

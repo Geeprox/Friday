@@ -52,8 +52,7 @@ async def test_scope_change_before_approval_leaves_the_original_rule_intact(tmp_
         shown=await preview(client,session)
         core=app.state.core_rules.core
         path=core.actions.authority_path
-        grant,_=core.actions.authority()
-        path.write_text(grant.model_copy(update={'expires_at':datetime.now(UTC)+timedelta(days=2)}).model_dump_json())
+        await core.adapter.fixture.grants(False, did='light')
         result=await turn(client,approval(session,shown))
         assert result['phase'] in {'refused','unavailable','cancelled'},result
         assert app.state.core_rules.read(seed.new.id).enabled
@@ -91,7 +90,7 @@ async def test_live_text_edit_preserves_actions_reaches_original_runtime_and_rol
         assert not calls
         await app.state.home_experience.household_mode.select('awake')
         await app.state.core_rule_runtime.ingest(manager.core.adapter,event(manager.core))
-        assert len(calls)==1 and calls[0].url.path=='/api/services/switch/turn_on'
+        assert len(calls)==1 and calls[0].url.path=='/api/miot/devices/switch/control'
         rolled=await turn(client,request(session,operation='rules:live',kind='rollback',
             plan_id=shown['plan_id'],expected_context=done['context_token']))
         assert domain(rolled)['status']=='rolled_back',rolled

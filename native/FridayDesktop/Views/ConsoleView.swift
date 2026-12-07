@@ -10,16 +10,23 @@ struct ConsoleView: NSViewRepresentable {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.uiDelegate = context.coordinator
+        context.coordinator.requestedURL = url
         view.load(URLRequest(url: url))
         return view
     }
-    func updateNSView(_ view: WKWebView, context: Context) {}
+    func updateNSView(_ view: WKWebView, context: Context) {
+        // 仅在家庭连接状态切换时换页，周期性状态刷新保留当前草稿和导航。
+        guard context.coordinator.requestedURL != url else { return }
+        context.coordinator.requestedURL = url
+        view.load(URLRequest(url: url))
+    }
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         view.stopLoading()
         coordinator.windows.forEach { $0.close() }
     }
 
     final class Coordinator: NSObject, WKUIDelegate, NSWindowDelegate {
+        var requestedURL: URL?
         var windows: [NSWindow] = []
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {

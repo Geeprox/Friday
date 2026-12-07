@@ -1,8 +1,4 @@
-"""Manage inactive native Miloco profiles. No inference transport or activation.
-
-The family Agent still uses ARL. This bridge only speaks the installed Miloco
-2026.9.11 admin contract; cloud credentials remain in Miloco's private config.
-"""
+"""通过当前米家服务管理 Miloco 备用模型档案。家庭助手继续使用 ARL。"""
 from __future__ import annotations
 
 import asyncio
@@ -12,6 +8,7 @@ import uuid
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from .miloco_protocol import service_token
 from .settings import SettingsService
 
 CATALOG = {
@@ -57,18 +54,16 @@ class MilocoModels:
         self.settings = settings
         self.gate = asyncio.Lock()
 
-    async def _request(self, method: str, route: str, body=None) -> dict:
-        # SettingsConfig guarantees a credential-free loopback-only origin.
-        url = self.settings.config.camera_service_url
-        path = self.settings.token_path
-        if not url:
-            raise ValueError("miloco_not_configured")
-        if (path.is_symlink() or any(p.is_symlink() for p in path.parents)
-                or path.stat().st_size > 65536 or path.stat().st_mode & 0o077):
+    def _connection(self):
+        token = service_token(self.settings.miloco_config_path)
+        if len(token) > 8192:
             raise ValueError("miloco_invalid_credentials")
-        token = json.loads(path.read_text()).get("server", {}).get("token")
-        if not isinstance(token, str) or not token or len(token) > 8192:
-            raise ValueError("miloco_invalid_credentials")
+        return self.settings.miloco_origin, token
+
+    async def _request(self, connection, method: str, route: str, body=None) -> dict:
+        url, token = connection
+        if method != "GET" and self._connection() != connection:
+            raise ValueError("source_conflict")
         async with asyncio.timeout(12):
             async with httpx.AsyncClient(transport=self.settings.transport, timeout=10,
                                          trust_env=False, follow_redirects=False) as client:
@@ -82,6 +77,15 @@ class MilocoModels:
                         data.extend(chunk)
                         if len(data) > 65536:
                             raise ValueError("miloco_response_budget")
+        try:
+            current = self._connection()
+        except ValueError:
+            current = None
+        if current != connection:
+            # 修改请求可能已经生效，保留原服务的未知结果，禁止改投新实例。
+            if method == "PUT":
+                raise httpx.RequestError("miloco_model_save_unverified")
+            raise ValueError("source_conflict")
         payload = json.loads(data)
         if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
             raise ValueError("miloco_bad_response")
@@ -120,7 +124,7 @@ class MilocoModels:
 
     async def status(self) -> dict:
         try:
-            return self._public(await self._request("GET", ""))
+            return self._public(await self._request(self._connection(), "GET", ""))
         except (ValueError, OSError, TimeoutError, httpx.HTTPError):
             return self._public({}, "service_unavailable")
 
@@ -131,7 +135,8 @@ class MilocoModels:
             return {"status": "busy"}
         async with self.gate:
             spec = CATALOG[selection.preset]
-            before = await self._request("GET", "")
+            connection = self._connection()
+            before = await self._request(connection, "GET", "")
             existing = self._profile(selection.preset, before)
             if existing and selection.api_key is None:
                 return self._public(before, "already_saved")
@@ -144,7 +149,7 @@ class MilocoModels:
             key = selection.api_key.get_secret_value() if selection.api_key is not None else ""
             if any(ord(c) < 33 or ord(c) > 126 for c in key):
                 raise ValueError("invalid_model_key")
-            result = await self._request("PUT", "", {"label": label, "model": spec["model"],
+            result = await self._request(connection, "PUT", "", {"label": label, "model": spec["model"],
                                                      "base_url": spec["base_url"], "api_key": key,
                                                      "activate": False})
             active_before, active_after = before.get("active", {}), result.get("active", {})
@@ -162,7 +167,8 @@ class MilocoModels:
         if self.gate.locked():
             return {"status": "busy"}
         async with self.gate:
-            data = await self._request("GET", "")
+            connection = self._connection()
+            data = await self._request(connection, "GET", "")
             item = self._profile(preset, data)
             if not item or not item.get("has_key"):
                 return {"status": "key_required", "verification": "NOT_RUN"}
@@ -172,7 +178,7 @@ class MilocoModels:
             # compatible with Miloco's default MiMo adapter. Don't fake that.
             if CATALOG[preset]["media_fit"] != "native_miloco_adapter":
                 return {"status": "media_adapter_required", "verification": "NOT_RUN"}
-            result = await self._request("POST", "/test", {"label": item["label"],
+            result = await self._request(connection, "POST", "/test", {"label": item["label"],
                                          "base_url": CATALOG[preset]["base_url"], "model": CATALOG[preset]["model"]})
             ok = result.get("ok") is True and result.get("code") == "ok"
             allowed = {"bad_key", "not_found", "rate_limited", "unreachable", "rejected_authed", "bad_response", "no_key"}

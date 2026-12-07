@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 
 from .action_contracts import DevicePlanRequest
-from .ha_control import HADeviceWriter
+from .miloco_home import MilocoHome
 
 
 def lighting_scene(phase, paused):
@@ -118,7 +118,7 @@ class SceneLights:
         if fingerprint is not None and binding != fingerprint:
             raise ValueError("scene_light_binding_changed")
         async with asyncio.timeout(4):
-            value = await HADeviceWriter(self.core.adapter, entity, "light.set").readback()
+            value = await self.core.actions.read_light(entity)
         if value.get("power") not in {"on", "off"}:
             raise ValueError("scene_light_readback_unavailable")
         if value["power"] == "on" and (type(value.get("brightness")) is not int or not 1 <= value["brightness"] <= 255):
@@ -156,7 +156,15 @@ class SceneLights:
                 raise ValueError("scene_light_manually_changed")
             if current() is not True:
                 raise ValueError("scene_expired")
-            if reported == desired:
+            expected = dict(desired)
+            if isinstance(self.core.adapter, MilocoHome) and "brightness" in desired:
+                channel = self.core.adapter.household_controls.get(target)
+                field = channel.fields.get("brightness") if channel else None
+                if not field:
+                    raise ValueError("scene_light_brightness_unavailable")
+                # 恢复时与设备能回报的亮度档位比较，保留精度转换后的原状态。
+                expected["brightness"] = field.view(field.wire(desired["brightness"]))
+            if reported == expected:
                 return dict(target=target, status='reported_match', physical_effect_verified=False)
             attempt = record.get('attempt', 0) + 1
             request = DevicePlanRequest(target=target, operation="light.set", desired=desired,
@@ -169,7 +177,7 @@ class SceneLights:
             # Persist before the send claim. An interrupted send must leave a
             # recoverable record, rather than silently losing the original state.
             previous = dict(record['expected'])
-            record.update(expected=desired, previous=previous, status="sending", attempt=attempt,
+            record.update(expected=expected, previous=previous, status="sending", attempt=attempt,
                           action_id=trace.action_id)
             cancelled = None
             try:
@@ -193,15 +201,15 @@ class SceneLights:
             except BaseException:
                 outcome = self.core.store.light_action(trace.action_id)
                 unsent = outcome is not None and (outcome.status in {'planned','rejected','expired'}
-                    or outcome.status=='failed' and outcome.code=='rejected_by_ha')
-                record.update(expected=previous if unsent else desired,
+                    or outcome.status=='failed' and outcome.code in {'rejected_by_ha', 'rejected_by_miloco'})
+                record.update(expected=previous if unsent else expected,
                               status='selected' if unsent else 'unknown_outcome')
                 if not unsent:self.recovery=True
                 try:self._save()
                 except OSError:self.recovery=True
                 raise
             record["status"] = trace.status
-            if trace.status in {'rejected', 'expired'} or trace.status=='failed' and trace.code=='rejected_by_ha':
+            if trace.status in {'rejected', 'expired'} or trace.status=='failed' and trace.code in {'rejected_by_ha', 'rejected_by_miloco'}:
                 record['expected'] = previous
             self._save()
             if cancelled is not None:

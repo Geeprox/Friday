@@ -7,10 +7,11 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from tests.miloco_household_fixture import written
 from fastapi import FastAPI
 import httpx
 
-from homeplane.ha_control import HADeviceWriter
+from homeplane.miloco_household import Writer
 from homeplane.werewolf_api import create_router
 from homeplane.werewolf_effects import HostEffects, SceneLights
 from homeplane.werewolf_service import Join, WerewolfService
@@ -21,7 +22,7 @@ from tests.test_werewolf_service import begin_play
 
 @asynccontextmanager
 async def party(tmp_path, *, clock=time.monotonic):
-    core, rows, writes, *_ = rig(tmp_path)
+    core, rows, writes, *_ = await rig(tmp_path)
     lights = SceneLights(core, asyncio.Lock(), tmp_path / 'scene.json')
     spoken = []
 
@@ -212,7 +213,7 @@ async def test_slow_light_io_does_not_hold_the_current_public_narration(tmp_path
                 release.set()
                 await table.service.effect_task
         assert table.writes
-        assert all(json.loads(write.content)['entity_id'] == 'light.simulated' for write in table.writes)
+        assert all(write.url.path == "/api/miot/devices/light/control" for write in table.writes)
 
 
 @pytest.mark.asyncio
@@ -253,7 +254,7 @@ async def test_next_phase_narrates_before_previous_light_cleanup_finishes(tmp_pa
 
                 release.set()
                 await asyncio.wait_for(table.service.effect_task, .5)
-                assert [json.loads(write.content)['brightness'] for write in table.writes] == [179]
+                assert [written(write, "prop.7.2") for write in table.writes] == [70]
             finally:
                 release.set()
                 await asyncio.gather(*table.service.effect_tasks, return_exceptions=True)
@@ -264,7 +265,7 @@ async def test_next_phase_narrates_before_previous_light_cleanup_finishes(tmp_pa
 async def test_phase_change_keeps_claimed_light_write_until_readback(tmp_path, monkeypatch, advance_to):
     async with party(tmp_path) as table:
         sent, release = asyncio.Event(), asyncio.Event()
-        send = HADeviceWriter.send
+        send = Writer.send
         scene = table.lights.scene
         scenes = []
 
@@ -279,7 +280,7 @@ async def test_phase_change_keeps_claimed_light_write_until_readback(tmp_path, m
                 await release.wait()
             return outcome
 
-        monkeypatch.setattr(HADeviceWriter, 'send', delay_night_receipt)
+        monkeypatch.setattr(Writer, 'send', delay_night_receipt)
         monkeypatch.setattr(table.lights, 'scene', observed_scene)
         try:
             await begin_play(table.service)
@@ -298,14 +299,14 @@ async def test_phase_change_keeps_claimed_light_write_until_readback(tmp_path, m
                 await asyncio.wait_for(table.service.effect_task, 1)
             assert table.service.game.phase == 'dawn'
             assert scenes == [True, False]
-            writes = [json.loads(call.content)['brightness'] for call in table.writes]
-            assert writes == [46, 179], table.lights.status()
+            writes = [written(call, "prop.7.2") for call in table.writes]
+            assert writes == [19, 70], table.lights.status()
             assert not table.lights.status()['recovery_pending']
             await table.service.control('end')
             await asyncio.wait_for(table.service.effect_task, 1)
             assert not table.lights.journal.exists()
-            row = next(row for row in table.rows if row['entity_id'] == 'light.simulated')
-            assert row['state'] == 'off'
+            row = next(row for row in table.rows if row["did"] == "light")
+            assert row["values"]["prop.7.1"] == False
         finally:
             release.set()
 
@@ -330,7 +331,7 @@ async def test_ending_or_closing_restores_lights_before_previous_speech_cleanup(
             return receipt
 
         closing = None
-        row = next(row for row in table.rows if row['entity_id'] == 'light.simulated')
+        row = next(row for row in table.rows if row["did"] == "light")
         with monkeypatch.context() as patch:
             patch.setattr(table.effects, 'speak', speak_with_slow_cleanup)
             try:
@@ -339,7 +340,7 @@ async def test_ending_or_closing_restores_lights_before_previous_speech_cleanup(
                 first = table.service.game.public()['host_script']['text']
                 await asyncio.wait_for(speaking.wait(), .5)
                 await until(lambda: table.effects.last_scene is True)
-                assert row['attributes']['brightness'] == 46
+                assert row["values"]["prop.7.2"] == 19
 
                 if action == 'end':
                     await table.service.control('advance')
@@ -350,7 +351,7 @@ async def test_ending_or_closing_restores_lights_before_previous_speech_cleanup(
                     closing = asyncio.create_task(table.service.close_game())
                 await asyncio.wait_for(cleaning.wait(), .5)
                 await until(lambda: not table.lights.records)
-                assert row['state'] == 'off' and not table.lights.journal.exists()
+                assert row["values"]["prop.7.1"] == False and not table.lights.journal.exists()
                 assert table.spoken == [first] and not previous.done()
 
                 release.set()
@@ -404,7 +405,7 @@ async def test_concurrent_restore_requests_share_the_original_recovery_responsib
                 release.set()
                 await asyncio.gather(*tasks, return_exceptions=True)
         assert not table.lights.records and not table.lights.journal.exists()
-        assert next(row for row in table.rows if row['entity_id'] == 'light.simulated')['state'] == 'off'
+        assert next(row for row in table.rows if row["did"] == "light")["values"]["prop.7.1"] == False
 
 
 @pytest.mark.asyncio
@@ -415,8 +416,8 @@ async def test_interrupted_scene_is_reconciled_even_when_the_next_phase_returns_
         while table.service.game.phase != 'discussion':
             await table.service.control('advance')
             await table.service.effect_task
-        row = next(row for row in table.rows if row['entity_id'] == 'light.simulated')
-        assert row['attributes']['brightness'] == 179
+        row = next(row for row in table.rows if row["did"] == "light")
+        assert row["values"]["prop.7.2"] == 70
         scene = table.lights.scene
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -433,15 +434,15 @@ async def test_interrupted_scene_is_reconciled_even_when_the_next_phase_returns_
                 await table.service.effect_task
                 await table.service.control('advance')
                 await table.service.effect_task
-                assert table.service.game.phase == 'vote_reveal' and row['attributes']['brightness'] == 179
+                assert table.service.game.phase == 'vote_reveal' and row["values"]["prop.7.2"] == 70
                 await table.service.control('advance')
                 await asyncio.wait_for(entered.wait(), .5)
-                assert row['attributes']['brightness'] == 46
+                assert row["values"]["prop.7.2"] == 19
                 while table.service.game.phase in {'wolves', 'seer', 'witch'}:
                     await table.service.control('advance')
                 await asyncio.wait_for(table.service.effect_task, .5)
                 assert table.service.game.phase == 'dawn'
-                assert row['attributes']['brightness'] == 179
+                assert row["values"]["prop.7.2"] == 70
             finally:
                 release.set()
                 await asyncio.gather(*table.service.effect_tasks, return_exceptions=True)

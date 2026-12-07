@@ -11,163 +11,59 @@ from pydantic import ValidationError
 
 from homeplane.contracts import Binding, Event
 from homeplane.event_provenance import entity_source_context
-from homeplane.ha import HAReadOnlyAdapter
+from homeplane.miloco_home import MilocoHome
 from homeplane.simulator import FIXTURE, Simulator
 from homeplane.store import TraceStore
-from tests.test_homeplane_ha_stream import Server, until
+from tests.test_miloco_home import Household
 
 
-def ingress(server, *, url='http://simulated.invalid', instance='SYNTHETIC-instance'):
-    return HAReadOnlyAdapter(url, 'SYNTHETIC-provenance-secret', instance,
-                             ws_connect=server.connect, transport=httpx.MockTransport(server.http))
-
-
-def observed(ha, entity):
-    ha._event('state-transition', {'entity_id': entity.id, 'upstream_event': 'state_changed',
-                                 'from': 'off', 'to': 'on', 'trigger_eligible': False}, datetime.now(UTC))
-    return ha._events[-1]
+def room_household():
+    service = Household()
+    for row in service.devices:
+        row.update(room="Simulated Room", room_id="sample-room")
+    return service
 
 
 @pytest.mark.asyncio
-async def test_live_ha_producer_source_context_survives_store_and_new_boot(tmp_path):
-    server, store = Server(), TraceStore(tmp_path / 'journal.sqlite')
-    first = ingress(server)
+@pytest.mark.parametrize("change", ["same", "name", "room_id", "spec", "account", "did"])
+async def test_miloco_source_identity_survives_restart_only_for_matching_bindings(tmp_path, change):
+    service = room_household()
+    first = MilocoHome(service)
+    original = next(e for e in (await first.snapshot()).entities if e.id.endswith('prop.2.1')
+                    and any(b.source == 'miloco-device' and b.external_id == 'one' for b in e.bindings))
+    first._receive(dict(kind="open", stream_id="sample", seq=1, scope=first.scope))
+    for seq, value in ((2, 0), (3, 10)):
+        first._receive(dict(kind="property", stream_id="sample", seq=seq, scope=first.scope, did="one",
+                            iid="prop.2.1", source="iot_push", value=value,
+                            received_at_ms=int(datetime.now(UTC).timestamp()*1000)))
+    event = first._events[-1]
+    with_context = entity_source_context(first, original)
+    assert event.kind == "state-transition" and event.source_context == with_context
+    store = TraceStore(tmp_path/"events.sqlite")
     try:
-        assert (await first.subscribe(event_sink=store.append_events))['status'] == 'connected'
-        server.change()
-        await until(lambda: any(event.kind == 'state-transition' for event in store.recent_events(simulated=False)))
-        event = next(event for event in store.recent_events(simulated=False) if event.kind == 'state-transition')
-        assert re.fullmatch(r'[a-f0-9]{64}', event.source_context)
-        assert event.time_basis == 'upstream_event'
-        assert first.url not in event.model_dump_json()
-        assert 'SYNTHETIC-provenance-secret' not in event.model_dump_json()
-        assert 'SIMULATED-private-user' not in event.model_dump_json()
+        store.append_events([event])
+        assert store.recent_events(simulated=False)[-1] == event
     finally:
-        first._event_sink = None
+        store.close()
         await first.close()
-        store.close()
-
-    store, second = TraceStore(tmp_path / 'journal.sqlite'), ingress(server)
+    if change == "name":
+        service.devices[0]["name"] = "重命名设备"
+    elif change == "room_id":
+        service.devices[0]["room_id"] = "another-room"
+    elif change == "spec":
+        service.spec["prop.2.1"]["unit"] = "percentage"
+    elif change == "account":
+        service.scope = "b"*64
+    elif change == "did":
+        service.devices[0]["did"] = "another"
+    current = MilocoHome(service)
     try:
-        snapshot = await second.snapshot()
-        entity = next(item for item in snapshot.entities if item.id == event.payload['entity_id'])
-        persisted = next(item for item in store.recent_events(simulated=False) if item.event_id == event.event_id)
-        assert first._boot != second._boot
-        assert persisted.source_context == entity_source_context(second, entity)
-        assert all(request.method == 'GET' for request in server.requests)
+        entities = (await current.snapshot()).entities
+        selected = next(e for e in entities if e.id.endswith("prop.2.1")
+                        and any(b.source == "miloco-device" and b.external_id == service.devices[0]["did"] for b in e.bindings))
+        assert (entity_source_context(current, selected) == with_context) == (change in {"same", "name"})
     finally:
-        store.close()
-        await second.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['instance', 'endpoint', 'endpoint_port_zero', 'registry', 'device', 'unique', 'platform', 'entity_area', 'device_area'])
-async def test_reused_entity_id_does_not_match_another_source_or_binding(change):
-    server = Server()
-    first = ingress(server)
-    initial = await first.snapshot()
-    entity = next(item for item in initial.entities if item.kind == 'light')
-    event = observed(first, entity)
-    assert event.source_context == entity_source_context(first, entity)
-    await first.close()
-    options = {}
-    registration = server.registry['config/entity_registry/list'][0]
-    if change == 'instance':
-        options['instance'] = 'SYNTHETIC-other-instance'
-    elif change == 'endpoint':
-        options['url'] = 'https://another-simulated.invalid'
-    elif change == 'endpoint_port_zero':
-        options['url'] = 'http://simulated.invalid:0'
-    elif change == 'registry':
-        registration['id'] = 'SYNTHETIC-reused-registry'
-    elif change == 'device':
-        registration['device_id'] = 'SYNTHETIC-replacement-device'
-        server.registry['config/device_registry/list'].append({'id': registration['device_id'], 'area_id': 'SIMULATED-area'})
-    elif change == 'unique':
-        registration['unique_id'] = 'SYNTHETIC-replacement-unique'
-    elif change == 'platform':
-        registration['platform'] = 'SYNTHETIC-replacement-platform'
-    elif change == 'entity_area':
-        registration['area_id'] = 'SYNTHETIC-other-area'
-    elif change == 'device_area':
-        server.registry['config/device_registry/list'][0]['area_id'] = 'SYNTHETIC-other-area'
-    server.registry['config/area_registry/list'].append({'area_id': 'SYNTHETIC-other-area', 'name': 'SYNTHETIC other room'})
-    second = ingress(server, **options)
-    try:
-        current = await second.snapshot()
-        target = next(item for item in current.entities if item.kind == 'light')
-        context = entity_source_context(second, target)
-        assert context and context != event.source_context
-        assert all(request.method == 'GET' for request in server.requests)
-    finally:
-        await second.close()
-
-
-@pytest.mark.asyncio
-async def test_same_endpoint_normalizes_and_display_state_changes_do_not_change_source():
-    server = Server()
-    first = ingress(server)
-    entity = next(item for item in (await first.snapshot()).entities if item.kind == 'light')
-    digest = observed(first, entity).source_context
-    await first.close()
-    server.rows['light.simulated']['state'] = 'on'
-    server.rows['light.simulated']['attributes']['friendly_name'] = 'SYNTHETIC renamed light'
-    server.registry['config/area_registry/list'][0]['name'] = 'SYNTHETIC renamed room'
-    second = ingress(server, url='http://SIMULATED.invalid:80/')
-    try:
-        renamed = next(item for item in (await second.snapshot()).entities if item.kind == 'light')
-        assert first._boot != second._boot
-        assert entity_source_context(second, renamed) == digest
-    finally:
-        await second.close()
-
-
-@pytest.mark.asyncio
-async def test_missing_registry_ambiguous_binding_or_stale_projection_has_no_digest():
-    server = Server()
-    ha = ingress(server)
-    try:
-        entity = next(item for item in (await ha.snapshot()).entities if item.kind == 'light')
-        assert entity_source_context(ha, entity)
-        assert entity_source_context(ha, entity.model_copy(update={'physical_source_id': 'SYNTHETIC-replaced'})) is None
-        assert entity_source_context(ha, entity.model_copy(update={'physical_source_id': '\ud800'})) is None
-        assert entity_source_context(ha, entity.model_copy(update={'bindings': [*entity.bindings, Binding(source='ha', external_id='light.other')]})) is None
-        assert entity_source_context(ha, entity.model_copy(update={'room': 'SYNTHETIC wrong room'})) is None
-        assert entity_source_context(SimpleNamespace(url=ha.url, instance_id=ha.instance_id), entity) is None
-        ha._registry_ok = False
-        assert observed(ha, entity).source_context is None
-        server.reject_auth = True
-        unavailable = await ha.snapshot()
-        assert ha._registry_ok is False
-        assert all(entity_source_context(ha, item) is None for item in unavailable.entities)
-    finally:
-        await ha.close()
-
-
-@pytest.mark.asyncio
-async def test_registry_unique_id_fallback_is_stable_but_provisional_identity_is_not():
-    server = Server()
-    for registry in server.registry['config/entity_registry/list']:
-        registry.pop('id')
-        registry['unique_id'] = 'SYNTHETIC-unique-' + registry['entity_id']
-        registry['platform'] = 'SYNTHETIC-platform'
-    first = ingress(server)
-    entity = next(item for item in (await first.snapshot()).entities if item.kind == 'light')
-    digest = observed(first, entity).source_context
-    assert digest
-    await first.close()
-    second = ingress(server)
-    try:
-        entity = next(item for item in (await second.snapshot()).entities if item.kind == 'light')
-        assert entity_source_context(second, entity) == digest
-        for registry in server.registry['config/entity_registry/list']:
-            registry.pop('unique_id')
-        provisional = await second.snapshot()
-        entity = next(item for item in provisional.entities if item.kind == 'light')
-        assert ':provisional:' in entity.id
-        assert observed(second, entity).source_context is None
-    finally:
-        await second.close()
+        await current.close()
 
 
 def test_legacy_event_has_no_provenance_and_malformed_context_is_rejected():
@@ -213,15 +109,15 @@ async def test_simulator_producer_provenance_is_explicit_stable_and_fixture_boun
 async def test_action_producer_records_initial_binding_and_stage_never_relabels_history(tmp_path):
     from tests.test_homeplane_actions import close, plan, rig
 
-    core, _, _, posts, _, _, _ = rig(tmp_path)
+    core, _, _, posts, _, _, _ = await rig(tmp_path)
     try:
         trace = await plan(core)
         initial = trace.events[0].source_context
         assert initial and not posts
-        entity = (await core.snapshot()).entities[0]
+        entity = next(e for e in (await core.snapshot()).entities if e.id == trace.request.target)
         assert initial == entity_source_context(core.adapter, entity)
-        core.adapter._devices['physical-1']['area_id'] = 'SYNTHETIC-other-area'
-        core.adapter._areas['SYNTHETIC-other-area'] = {'area_id': 'SYNTHETIC-other-area', 'name': 'SYNTHETIC other room'}
+        core.adapter.fixture.row("light").update(room="SYNTHETIC other room", room_id="moved")
+        await core.snapshot()
         relocated = entity.model_copy(update={'room': 'SYNTHETIC other room'})
         assert initial != entity_source_context(core.adapter, relocated)
         updated = core.actions._stage(trace, 'failed', 'unavailable_readback')

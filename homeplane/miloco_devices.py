@@ -1,0 +1,528 @@
+"""通过 Miloco 的正式设备接口读取当前家庭及 MIoT 能力。"""
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from fractions import Fraction
+from hashlib import sha256
+from urllib.parse import quote
+
+import httpx
+
+from .miloco_protocol import MilocoError, index_rows, miloco_digest, service_token, valid_miot_value
+from .miloco_scope import active_home
+from .settings import SettingsService
+
+IID = re.compile(r"(prop|action)\.([1-9]\d*)\.([1-9]\d*)", re.ASCII)
+FIELDS = ("description", "format", "readable", "writeable", "notify", "type_name", "service_type_name",
+          "service_description", "prop_description", "unit", "value_list", "value_range", "in_params")
+
+
+def _path_addressable(value):
+    return (isinstance(value, str) and bool(value) and value not in {".", ".."}
+            and not any(ord(c) < 32 or ord(c) == 127 or c in "/\\?#%" for c in value))
+
+
+def _iid(value):
+    match = IID.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise MilocoError("miloco_invalid_iid")
+    return match[1]
+
+
+def _check_value(spec, value):
+    if not valid_miot_value(spec.get("format"), value):
+        raise MilocoError("miloco_invalid_value")
+    if "value_list" in spec:
+        allowed = spec["value_list"]
+        if not isinstance(allowed, list) or not any(
+            isinstance(choice, dict) and type(choice.get("value")) is type(value) and choice["value"] == value
+            for choice in allowed
+        ):
+            raise MilocoError("miloco_invalid_value")
+    if "value_range" in spec:
+        limits = spec["value_range"]
+        if (not isinstance(limits, list) or len(limits) != 3 or type(value) not in (int, float)
+                or any(type(n) not in (int, float) for n in limits)):
+            raise MilocoError("miloco_invalid_value")
+        if any(type(n) is float and not math.isfinite(n) for n in limits):
+            raise MilocoError("miloco_invalid_value")
+        actual, low, high, step = (Fraction(str(n)) for n in (value, *limits))
+        if not low <= actual <= high or step <= 0 or (actual - low) % step:
+            raise MilocoError("miloco_invalid_value")
+
+
+def _capabilities(raw, identity):
+    if not isinstance(raw, dict):
+        raise MilocoError("miloco_invalid_response")
+    result = {}
+    for iid, entry in raw.items():
+        _iid(iid)
+        if not isinstance(entry, dict):
+            raise MilocoError("miloco_invalid_response")
+        spec = {key: entry[key] for key in FIELDS if key in entry}
+        signature = {key: spec[key] for key in ("type_name", "service_type_name", "format", "readable",
+                     "writeable", "notify", "unit", "value_range", "value_list", "in_params") if key in spec}
+        spec["revision"] = miloco_digest([identity, iid, signature])
+        result[iid] = spec
+    return result
+
+
+class MilocoDevices:
+    """同一服务实例管理一次家庭目录及其属性读回，构造时不连接设备。"""
+
+    def __init__(self, settings: SettingsService):
+        self.settings = settings
+        self._devices = {}
+        self._origin = self._scope = None
+        self._catalog_key = self._catalog_view = self._catalog_grants = None
+        self._catalog_credential = self._catalog_revision = None
+        self._catalog_lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _client(self, *, expected_origin=None):
+        origin = self.settings.miloco_origin
+        if not origin:
+            raise MilocoError("miloco_not_configured")
+        if expected_origin is not None and expected_origin != origin:
+            raise MilocoError("miloco_scope_changed")
+        token = service_token(self.settings.miloco_config_path)
+        async with httpx.AsyncClient(base_url=origin, transport=self.settings.transport, timeout=15,
+                                     follow_redirects=False, trust_env=False,
+                                     headers={"Authorization": "Bearer " + token}) as client:
+            yield client
+
+    @staticmethod
+    async def _request(client, method, path, *, fingerprints=None, **options):
+        batch_read = path == "friday/device/status-batch"
+        unknown = "miloco_write_outcome_unknown" if method == "POST" and not batch_read else "miloco_unavailable"
+        try:
+            response = await client.request(method, "/api/miot/" + path, **options)
+            if response.status_code in (401, 403):
+                raise MilocoError("miloco_authorization_required")
+            if batch_read and response.status_code in (404, 405, 501):
+                raise MilocoError("miloco_batch_unavailable")
+            if batch_read and response.status_code == 409:
+                raise MilocoError("miloco_scope_changed")
+            if response.status_code in (404,501) and path == "friday/device/routes":
+                raise MilocoError("miloco_route_bridge_required")
+            if response.status_code == 404 and path == "friday/device/events":
+                raise MilocoError("miloco_event_bridge_required")
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or type(payload.get("code")) is not int or payload["code"] != 0:
+                raise MilocoError(unknown)
+            if fingerprints is not None:
+                fingerprints[path] = sha256(response.content).digest()
+            return payload["data"]
+        except MilocoError:
+            raise
+        except (httpx.HTTPError, TypeError, KeyError, ValueError, TimeoutError):
+            raise MilocoError(unknown) from None
+
+    def _clear_catalog(self):
+        self._origin = self._scope = None
+        self._devices = {}
+        self._catalog_key = self._catalog_view = self._catalog_grants = None
+        self._catalog_revision = self._catalog_credential = None
+
+    async def catalog(self):
+        # 外部调用者可以自由排序、修改目录。授权检查只访问服务内部的独立规格。
+        return deepcopy(await self.snapshot_catalog())
+
+    async def snapshot_catalog(self):
+        """重新读取上游家庭、账号和设备目录，字节相同的响应复用已验证的规格。"""
+        async with self._catalog_lock:
+            origin = self.settings.miloco_origin
+            try:
+                fingerprints = {}
+                async with self._client() as client:
+                    credential = sha256(client.headers["Authorization"].encode()).digest()
+                    home, roster, user = await asyncio.gather(*(
+                        self._request(client, "GET", route, fingerprints=fingerprints)
+                        for route in ("home", "device_list", "user_info")
+                    ))
+                    empty_home = None
+                    if roster == []:
+                        empty_home = active_home(await self._request(client, "GET", "scope/homes"), allow_empty=True)
+                if self.settings.miloco_origin != origin:
+                    raise MilocoError("miloco_scope_changed")
+                key = (origin, credential, fingerprints, empty_home)
+                if key == self._catalog_key and self._catalog_view is not None:
+                    return self._view_with_grants(self._catalog_view)
+                devices = index_rows(home["devices"], "did")
+                registered = index_rows(roster, "did")
+                if devices.keys() != registered.keys():
+                    raise MilocoError("miloco_scope_changed")
+                ids = {row.get("home_id") for row in registered.values()}
+                if len(ids) > 1 or any(not isinstance(i, str) or not i for i in ids):
+                    raise MilocoError("miloco_scope_changed")
+                home_id = next(iter(ids), empty_home)
+                uid = user["uid"]
+                if not isinstance(uid, str) or not uid:
+                    raise MilocoError("miloco_authorization_required")
+                scope = miloco_digest([origin, uid, home_id]) if home_id else None
+                query_addressable = False
+                needs_bridge = any(not _path_addressable(did) for did in devices)
+                if needs_bridge:
+                    async with self._client(expected_origin=origin) as client:
+                        try:
+                            features = await self._request(client, "GET", "friday/device/features",
+                                                           params={"scope": scope, "home_id": home_id})
+                        except MilocoError:
+                            features = {}
+                    query_addressable = (isinstance(features, dict) and features.get("scope") == scope
+                                         and features.get("query_ids") is True)
+                result = {}
+                for did, row in devices.items():
+                    detail = registered[did]
+                    if detail.get("model") != row.get("model") or detail.get("home_name") != row.get("home"):
+                        raise MilocoError("miloco_scope_changed")
+                    if not isinstance(row.get("name"), str):
+                        raise MilocoError("miloco_invalid_response")
+                    addressing = "path" if _path_addressable(did) else "query" if query_addressable else None
+                    result[did] = {
+                        "addressable": addressing is not None, "addressing": addressing,
+                        "did": did, "name": row["name"], "model": row.get("model"), "room": row.get("room"),
+                        "home_id": home_id, "room_id": detail.get("room_id"), "category": row.get("category"),
+                        "online": row.get("online") if type(row.get("online")) is bool else None,
+                        "sub_devices": row.get("sub_devices"),
+                        "spec": _capabilities(row["spec"], [scope, did, row.get("model")]),
+                    }
+                scenes = [{"scene_id": key, "scene_name": row.get("scene_name")}
+                          for key, row in index_rows(home.get("scenes", []), "scene_id").items()]
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                self._clear_catalog()
+                if isinstance(exc, MilocoError):
+                    raise
+                raise MilocoError("miloco_invalid_response") from None
+            self._devices, self._scope, self._origin = result, scope, origin
+            self._catalog_credential = credential
+            self._catalog_revision = (key, query_addressable)
+            # 受管组件可以独立安装或卸载。特殊 DID 的路由能力每次重新核对。
+            self._catalog_key = None if needs_bridge else key
+            self._catalog_grants = None
+            self._catalog_view = {"home_id": home_id, "home_name": home.get("home_name"), "scope": scope,
+                                  "devices": [], "scenes": scenes}
+            return self._view_with_grants(self._catalog_view)
+
+    def _view_with_grants(self, view):
+        granted = self.authorized_operations()
+        if granted != self._catalog_grants:
+            devices = deepcopy(list(self._devices.values()))
+            for device in devices:
+                for iid, spec in device["spec"].items():
+                    spec["authorized"] = (device["did"], iid) in granted
+            self._catalog_view = {**view, "devices": devices}
+            self._catalog_grants = granted
+        return self._catalog_view
+
+    def authorized_operations(self) -> set[tuple[str, str]]:
+        """仅返回最后一次核对的家庭、设备及规格版本仍然吻合的住户授权。"""
+        return set(self.grant_state()[1])
+
+    def grant_state(self, *, include_paused=False):
+        from .miloco_device_access import MilocoAccess
+
+        if not self._scope or self._origin != self.settings.miloco_origin:
+            return 0, {}
+        epoch, grants = MilocoAccess(self.settings.path.parent).state(self._scope,include_paused=include_paused)
+        return epoch, {(did, iid): revision for (did, iid), revision in grants.items()
+                       if (spec := self._devices.get(did, {}).get("spec", {}).get(iid, {})).get("writeable") is True
+                       and spec["revision"] == revision}
+
+    def household_policy(self):
+        from .miloco_device_access import MilocoAccess
+
+        if not self._scope or self._origin != self.settings.miloco_origin:
+            return None
+        epoch, _, paused, grants = MilocoAccess(self.settings.path.parent).permissions(
+            self._scope, include_paused=True, include_domains=True)
+        counts = {"devices": 0, "scenes": 0, "native_requests": 0}
+        for (storage, did, iid), revision in grants.items():
+            if storage == self._scope:
+                spec = self._devices.get(did, {}).get("spec", {}).get(iid, {})
+                if spec.get("writeable") and spec.get("revision") == revision:
+                    counts["devices"] += 1
+            elif storage.startswith("scene:"):
+                counts["scenes"] += 1
+            else:
+                counts["native_requests"] += 1
+        return {"epoch": epoch, "paused": paused, "counts": counts,
+                "revision": miloco_digest(["household-control", self._scope, epoch])}
+
+    def set_paused(self, scope, paused, *, expected_epoch=None):
+        from .miloco_device_access import MilocoAccess
+
+        if not scope or scope != self._scope or self._origin != self.settings.miloco_origin:
+            raise MilocoError("miloco_scope_changed")
+        MilocoAccess(self.settings.path.parent).set_paused(scope,paused,expected_epoch=expected_epoch)
+
+    async def _device(self, did, home_id):
+        if self._origin is None or self._origin != self.settings.miloco_origin:
+            await self.catalog()
+        item = self._devices.get(did)
+        if not item or home_id is not None and item["home_id"] != home_id:
+            raise MilocoError("miloco_scope_changed")
+        return item
+
+    def changes(self):
+        """订阅已选家庭的 Miloco 状态变更；关闭迭代器即关闭连接。"""
+        from .miloco_device_changes import changes
+
+        return changes(self)
+
+    async def read(self, did, iids, *, home_id=None):
+        device = await self._device(did, home_id)
+        async with self._client(expected_origin=self._origin) as client:
+            return await self._read(client, device, iids)
+
+    @asynccontextmanager
+    async def snapshot_reader(self, scope, *, plan=None):
+        """同一轮家庭状态读取复用一个连接池，在返回前再次核验当前凭据。"""
+        origin, devices, credential = self._origin, self._devices, self._catalog_credential
+        revision, grants = self._catalog_revision, self._catalog_grants
+        async with self._client(expected_origin=origin) as client:
+            if scope != self._scope or sha256(client.headers["Authorization"].encode()).digest() != credential:
+                raise MilocoError("miloco_scope_changed")
+
+            restricted = plan is not None
+            if plan is None:
+                plan = {did: iids for did, device in devices.items() if device["online"] and device["addressable"]
+                        and (iids := [iid for iid, spec in device["spec"].items() if spec.get("readable") is True])}
+            for did, iids in plan.items():
+                device = devices.get(did)
+                if not device or device["online"] is not True or not device["addressable"]:
+                    raise MilocoError("miloco_scope_changed")
+                self._check_read(device, iids)
+            batch = None
+            if len(plan) > 1:
+                home_id = devices[next(iter(plan))]["home_id"]
+                try:
+                    reply = await self._request(client, "POST", "friday/device/status-batch", json=plan,
+                                                params={"home_id": home_id, "scope": scope})
+                except MilocoError as exc:
+                    # 老版本没有批读接口；传输失败也可独立重读这种幂等的状态查询。
+                    if str(exc) not in {"miloco_batch_unavailable", "miloco_unavailable"}:
+                        raise
+                else:
+                    if (not isinstance(reply, dict) or reply.get("scope") != scope or
+                            not isinstance(reply.get("devices"), dict) or reply["devices"].keys() != plan.keys()):
+                        raise MilocoError("miloco_invalid_response")
+                    batch = reply["devices"]
+
+            async def read(did, iids, *, home_id):
+                device = devices.get(did)
+                if not device or device["home_id"] != home_id or restricted and plan.get(did) != iids:
+                    raise MilocoError("miloco_scope_changed")
+                if batch is not None and plan.get(did) == iids:
+                    return self._read_rows(batch[did], iids)
+                return await self._read(client, device, iids)
+
+            yield read
+            if restricted and plan:
+                # 设备读取期间可能改变家庭成员、房间或规格。交付之前核对原目录版本。
+                await self.snapshot_catalog()
+            token = service_token(self.settings.miloco_config_path)
+            if (self.settings.miloco_origin != origin or self._scope != scope or self._catalog_revision != revision
+                    or self.authorized_operations() != grants
+                    or client.headers["Authorization"] != "Bearer " + token):
+                raise MilocoError("miloco_scope_changed")
+
+    @staticmethod
+    def _check_read(device, iids):
+        if (not isinstance(iids, (tuple, list)) or not iids or any(not isinstance(i, str) for i in iids)
+                or len(set(iids)) != len(iids)):
+            raise MilocoError("miloco_invalid_iid")
+        if any(_iid(iid) != "prop" or device["spec"].get(iid, {}).get("readable") is not True for iid in iids):
+            raise MilocoError("miloco_not_readable")
+
+    async def _read(self, client, device, iids):
+        self._check_read(device, iids)
+        scope = self._scope
+        reply = await self._device_request(client, device, "status", params={"iid": ",".join(iids)})
+        if scope != self._scope or self._origin != self.settings.miloco_origin:
+            raise MilocoError("miloco_scope_changed")
+        return self._read_rows(reply, iids)
+
+    @staticmethod
+    def _read_rows(reply, iids):
+        if not isinstance(reply, dict):
+            raise MilocoError("miloco_invalid_response")
+        rows = index_rows(reply.get("properties"), "iid")
+        if rows.keys() - set(iids):
+            raise MilocoError("miloco_invalid_response")
+        # 缺报保留未知。设备响应中的 0、False、空字符串均为有效读数。
+        out = []
+        for iid in iids:
+            row = rows.get(iid, {})
+            code = row.get("code")
+            code = code if type(code) is int else None
+            out.append({"iid": iid, "value": row.get("value") if code == 0 else None, "code": code})
+        return out
+
+    async def _device_request(self, client, device, operation, *, params=None, **options):
+        params = dict(params or {})
+        method = "GET" if operation == "status" else "POST"
+        if device["addressing"] == "path":
+            path = "devices/" + quote(device["did"], safe="") + "/" + operation
+        elif device["addressing"] == "query":
+            path = "friday/device/" + operation
+            params.update(did=device["did"], home_id=device["home_id"], scope=self._scope)
+        else:
+            raise MilocoError("miloco_device_path_unsupported")
+        return await self._request(client, method, path, params=params, **options)
+
+    async def routes(self, did, *, home_id, scope):
+        """仅在打开设备的通道详情时询问已运行的中枢。"""
+        await self.catalog()
+        await self._device(did, home_id)
+        if self._scope != scope or not scope:
+            raise MilocoError("miloco_scope_changed")
+        fields = ("hub_enabled", "local_control", "local_push", "local_cooldown", "cloud_push_connected")
+        unknown = {
+            "scope": scope,
+            "did": did,
+            **dict.fromkeys(fields),
+            "subscription_state": "unknown",
+            "subscription_source": None,
+            "status": "bridge_unavailable",
+        }
+        bridge_missing = False
+        try:
+            async with self._client(expected_origin=self._origin) as client:
+                reply = await self._request(
+                    client,
+                    "GET",
+                    "friday/device/routes",
+                    params={"scope": scope, "home_id": home_id, "did": did},
+                )
+        except MilocoError as exc:
+            if str(exc) != "miloco_route_bridge_required":
+                raise
+            bridge_missing = True
+            reply = None
+        if self._scope != scope or self.settings.miloco_origin != self._origin:
+            raise MilocoError("miloco_scope_changed")
+        if bridge_missing:
+            return unknown
+        if not isinstance(reply, dict) or reply.get("scope") != scope or reply.get("did") != did:
+            raise MilocoError("miloco_scope_changed")
+        state, source = reply.get("subscription_state"), reply.get("subscription_source")
+        if (
+            any(k not in reply or reply[k] is not None and type(reply[k]) is not bool for k in fields)
+            or state not in ("unknown", "none", "registered")
+            or (state == "registered" and source not in ("local_central", "cloud"))
+            or (state != "registered" and source is not None)
+            or (source != "cloud" and reply["cloud_push_connected"] is not None)
+        ):
+            raise MilocoError("miloco_invalid_response")
+        return {
+            "scope": scope,
+            "did": did,
+            "status": "available",
+            **{k: reply[k] for k in fields},
+            "subscription_state": state,
+            "subscription_source": source,
+        }
+
+    async def event_specs(self, did, *, home_id):
+        await self.catalog()
+        device = await self._device(did, home_id)
+        scope, origin = self._scope, self._origin
+        async with self._client(expected_origin=origin) as client:
+            reply = await self._request(client, "GET", "friday/device/events",
+                                        params={"scope": scope, "home_id": home_id, "did": device["did"]})
+        if (self._scope != scope or self.settings.miloco_origin != origin or not isinstance(reply, dict)
+                or reply.get("scope") != scope
+                or reply.get("did") != did or not isinstance(reply.get("events"), list)):
+            raise MilocoError("miloco_scope_changed")
+        return reply
+
+    async def authorize(self, did, iid, *, scope, revision, enabled):
+        from .miloco_device_access import MilocoAccess
+
+        if enabled:
+            await self.catalog()
+            spec = self._writable(did, iid, scope)
+            if revision != spec["revision"]:
+                raise MilocoError("miloco_capability_changed")
+        MilocoAccess(self.settings.path.parent).grant(scope, did, iid, revision, enabled)
+        return {"iid": iid, "enabled": enabled, "revision": revision}
+
+    def _writable(self, did, iid, scope):
+        if not self._scope or scope != self._scope:
+            raise MilocoError("miloco_scope_changed")
+        _iid(iid)
+        device = self._devices.get(did, {})
+        if device and not device["addressable"]:
+            raise MilocoError("miloco_device_path_unsupported")
+        spec = device.get("spec", {}).get(iid)
+        if not spec or spec.get("writeable") is not True:
+            raise MilocoError("miloco_not_writable")
+        return spec
+
+    async def control(self, did, *, scope, request_id, values=None, action=None, params=None,
+                      expected_revisions=None, expected_epoch=None, expected_device_spec=None, dispatch_guard=None, on_dispatch=None,
+                      before_dispatch=None):
+        from .miloco_device_access import MilocoAccess, control_result
+
+        if (values is None) == (action is None):
+            raise MilocoError("miloco_invalid_command")
+        await self.catalog()
+        revisions = {}
+        if action is not None:
+            spec = self._writable(did, action, scope)
+            arguments = [] if params is None else params
+            declared = spec.get("in_params", [])
+            if (_iid(action) != "action" or not isinstance(arguments, list) or not isinstance(declared, list)
+                    or len(arguments) != len(declared)):
+                raise MilocoError("miloco_invalid_value")
+            for argument, field in zip(arguments, declared):
+                if not isinstance(field, dict):
+                    raise MilocoError("miloco_invalid_response")
+                _check_value(field, argument)
+            body = {"type": "call_action", "iid": action, "params": arguments}
+            revisions[action] = spec["revision"]
+        else:
+            if not isinstance(values, dict) or not values or params is not None:
+                raise MilocoError("miloco_invalid_command")
+            for iid, value in values.items():
+                spec = self._writable(did, iid, scope)
+                if _iid(iid) != "prop":
+                    raise MilocoError("miloco_invalid_iid")
+                _check_value(spec, value)
+                revisions[iid] = spec["revision"]
+            body = {"type": "set_properties", "properties": [{"iid": k, "value": v} for k, v in values.items()]}
+        store = MilocoAccess(self.settings.path.parent)
+        fingerprint = miloco_digest([scope, did, values, action, params or [], revisions])
+        async with self._client(expected_origin=self._origin) as client:
+            if before_dispatch is not None:
+                await before_dispatch()
+            if self._scope != scope or self._origin != self.settings.miloco_origin:
+                raise MilocoError("miloco_scope_changed")
+            if any(self._writable(did, iid, scope)["revision"] != revision for iid, revision in revisions.items()):
+                raise MilocoError("miloco_capability_changed")
+            if expected_device_spec is not None:
+                spec = self._devices[did]["spec"]
+                if miloco_digest(sorted((iid,p["revision"]) for iid,p in spec.items())) != expected_device_spec:
+                    raise MilocoError("miloco_capability_changed")
+            if expected_revisions is not None and revisions != expected_revisions:
+                raise MilocoError("miloco_capability_changed")
+            if dispatch_guard is not None and dispatch_guard() is not True:
+                raise MilocoError("miloco_dispatch_cancelled")
+            retry = store.claim(str(request_id), fingerprint, scope, did, revisions, expected_epoch=expected_epoch)
+            if retry is not None:
+                return retry
+            if on_dispatch is not None:
+                on_dispatch()
+            try:
+                reply = await self._device_request(client, self._devices[did], "control", json=body)
+                result = control_result(reply, did=did, action=action, iids=list(revisions))
+            except MilocoError as exc:
+                result = {"status": "rejected" if str(exc) == "miloco_authorization_required" else "unknown"}
+            store.finish(str(request_id), result)
+        return result

@@ -10,7 +10,6 @@ dependencies = [
     "httpx>=0.28,<1",
     "python-multipart>=0.0.20,<1",
     "websockets>=15,<16",
-    "zeroconf>=0.147,<1",
     "pydantic>=2.13,<3",
     "qrcode==8.2",
     "pillow==13.0.0",

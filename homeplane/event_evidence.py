@@ -21,7 +21,7 @@ from .action_contracts import CoreRuleEffect, LightExecutionTrace
 from .archive_contracts import ArchiveResolveRequest
 from .contracts import Contract
 from .core_rule_contracts import CoreRuleRun
-from .ha import HAReadOnlyAdapter
+from .miloco_home import MilocoHome
 from .query_contracts import HomeQuery, Identifier, ReadScope
 from .simulator import Simulator
 
@@ -99,14 +99,7 @@ class EventEvidence:
     def _binding(self, snapshot):
         adapter = self.core.adapter
         actions = getattr(self.core, "actions", None)
-        registry = None
-        if isinstance(adapter, HAReadOnlyAdapter):
-            registry = [adapter._registry_ok,
-                        [(key, *[value.get(field) for field in ("id", "unique_id", "platform", "device_id", "area_id")])
-                         for key, value in sorted(adapter._registry.items())],
-                        [(key, value.get("area_id")) for key, value in sorted(adapter._devices.items())]]
-        elif isinstance(adapter, Simulator):
-            registry = adapter.source_fixture_identity
+        registry = adapter.source_fixture_identity if isinstance(adapter, Simulator) else None
         return _digest([
             id(adapter), getattr(adapter, "boot_id", getattr(adapter, "_boot", None)),
             getattr(adapter, "instance_id", None), getattr(adapter, "url", None), self.core.boot_id, snapshot.mode,
@@ -251,8 +244,8 @@ class EventEvidence:
         current-device or recording association.
         """
         adapter, result = self.core.adapter, []
-        if isinstance(adapter, HAReadOnlyAdapter):
-            source, boot, simulated = "ha", adapter._boot, False
+        if isinstance(adapter, MilocoHome):
+            source, boot, simulated = "miloco", adapter._boot, False
         elif isinstance(adapter, Simulator):
             source, boot, simulated = "simulator", adapter.boot_id, True
         else:
@@ -268,6 +261,7 @@ class EventEvidence:
             except ValueError:
                 continue
             if (event.kind != "observation-gap" or event.source != source or event.boot_id != boot
+                    or source == "miloco" and (not adapter.scope or event.source_context != adapter.scope)
                     or event.simulated != simulated or event.sensitivity != "household"
                     or event.payload.get("entity_id") is not None or not start <= event.wall_time < end):
                 continue
@@ -292,7 +286,7 @@ class EventEvidence:
     def _provenance(self, event, trace=None):
         adapter = self.core.adapter
         if event is not None and getattr(event, "source_context", None) and (
-            isinstance(adapter, HAReadOnlyAdapter) and event.source == "ha" and not event.simulated
+            isinstance(adapter, MilocoHome) and event.source == "miloco" and not event.simulated and adapter.owns_event(event)
             or isinstance(adapter, Simulator) and event.source in {
                 "simulator", "simulator-quality", "simulator:explicit-contact"
             } and event.simulated
@@ -303,6 +297,12 @@ class EventEvidence:
             entity = next((item for key, item in sorted(self.registry.items(), key=lambda value: -len(value[0]))
                            if isinstance(reference, str) and (reference == key or reference.startswith(key + ":"))), None)
             if entity is not None and entity_source_context(adapter, entity) == event.source_context:
+                if isinstance(adapter, MilocoHome):
+                    from .event_provenance import registered_room_context
+                    if (not any(b.source == "miloco-room" for b in entity.bindings)
+                            or not registered_room_context(adapter, entity.room)):
+                        return {"state": "persistent_source_context", "verified": True, "recording_verified": False,
+                                "caption": "来源与当前米家设备一致，录像关联仍需核对房间。"}
                 return {"state": "persistent_source_context", "verified": True, "recording_verified": True,
                         "caption": "来源与当前家庭、设备及房间一致。"}
         if trace is not None and getattr(event, "source_context", None) is None:

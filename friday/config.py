@@ -38,15 +38,13 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["demo", "live"] = "demo"
     wake_mode: Literal["optional", "required"] = "optional"
-    backend: Literal["home_assistant", "miloco"] = "miloco"
+    backend: Literal["miloco"] = "miloco"
     camera_id: str = "living-room"
     room: str = "客厅"
     camera_did: str | None = None
     camera_fixed_view: bool = False
     miloco_url: str = "http://127.0.0.1:1810"
     miloco_token_env: str = "FRIDAY_MILOCO_TOKEN"
-    ha_url: str = "http://homeassistant.local:8123"
-    ha_token_env: str = "FRIDAY_HA_TOKEN"
     asr_backend: Literal["http", "mlx"] = "http"
     asr_url: str = "http://127.0.0.1:8080/v1"
     asr_model: str = "whisper-1"
@@ -73,6 +71,18 @@ class Settings(BaseModel):
     whole_home: bool = True
     devices: list[Device] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_home_connection(cls, value):
+        if not isinstance(value, dict):
+            return value
+        value = dict(value)
+        if value.get("backend") == "home_assistant":
+            value["backend"] = "miloco"
+        value.pop("ha_url", None)
+        value.pop("ha_token_env", None)
+        return value
+
     @model_validator(mode="after")
     def validate_settings(self):
         from urllib.parse import urlparse
@@ -83,7 +93,6 @@ class Settings(BaseModel):
             self.vlm_url,
             self.asr_url,
             self.miloco_url,
-            self.ha_url,
             self.planner_url,
             self.decision_url,
         ):

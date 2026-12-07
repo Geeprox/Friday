@@ -41,14 +41,17 @@ VERSION = re.compile(r"^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?(?:(?:a|b|rc)\d{1,4})?$")
 def readiness(adapter=None, actions=None):
     """报告当前接入状态和可用能力，不启动额外的硬件检查。"""
     targets = actions.targets(adapter._last) if actions and getattr(adapter, "_last", None) else []
+    health = adapter.health() if adapter is not None and not isinstance(adapter, Simulator) else {"mode": "simulator"}
+    if health["mode"] == "miloco":
+        targets = {did for did, _ in adapter.grants()}
     return {
-        "schema_version": 1, "mode": "simulator" if adapter is None or isinstance(adapter, Simulator) else "ha-read-only",
+        "schema_version": 1, "mode": health["mode"],
         "real_writes": "scoped_explicit_execution_only" if targets else "disabled",
         "authorized_target_count": len(targets), "python": platform.python_version(), "platform": platform.system(),
         "dependencies": {n: importlib.metadata.version(n) for n in ("fastapi", "pydantic", "httpx", "websockets")},
         "retention": {"traces_days": DEFAULT_RETENTION_DAYS, "max_rows": DEFAULT_MAX_ROWS, "sensitivity": "household", "media_capture": "disabled"},
         "capabilities": {
-            "simulator": "available", "ha": "settings_oauth_readonly_activation",
+            "simulator": "available", "miloco": "authorized_device_properties_and_actions",
             "geek": "requires_local_pairing_passcode", "camera": "account_stream_and_license_probe_required",
             "nas": "bounded_readonly_index_interval_and_original_mp4_player_simulated_real_timing_and_codec_pending", "room_output": "audibility_and_offline_test_pending",
             "laya": "arl_task_contract_pending", "codex": "arl_provider_required", "arl": "shared_sdk",
@@ -58,7 +61,8 @@ def readiness(adapter=None, actions=None):
         },
         "offline_hardware": "unknown", "physical_verification": "NOT_RUN",
         "limitations": ["No hardware test follows from readiness.", "External rules are not fully visible or intercepted."],
-        "ha_ingress": adapter.health() if adapter is not None and not isinstance(adapter, Simulator) else None,
+        "ha_ingress": health if health["mode"] == "ha-read-only" else None,
+        "miloco_ingress": health if health["mode"] == "miloco" else None,
     }
 
 
@@ -102,7 +106,7 @@ class QualityCounts(Contract):
 
 
 class SnapshotSummary(Contract):
-    mode: Literal["simulator", "ha-read-only", "unavailable"]
+    mode: Literal["simulator", "ha-read-only", "miloco", "unavailable"]
     simulated: bool | None
     cached_snapshot_at: datetime | None = None
     snapshot_available: bool = False
@@ -113,12 +117,19 @@ class SnapshotSummary(Contract):
     quality: QualityCounts = Field(default_factory=QualityCounts)
 
 
-class HAConnectionSummary(Contract):
+class ConnectionSummary(Contract):
     transport: Literal["online", "offline", "unknown", "unavailable"] = "unavailable"
-    version: str | None = Field(default=None, pattern=VERSION.pattern, max_length=32)
     continuous_subscription: bool | None = None
     observation_gap: bool | None = None
     journal_available: bool | None = None
+
+
+class MilocoConnectionSummary(ConnectionSummary):
+    registry_available: bool | None = None
+
+
+class HAConnectionSummary(ConnectionSummary):
+    version: str | None = Field(default=None, pattern=VERSION.pattern, max_length=32)
 
     @field_validator("version")
     @classmethod
@@ -188,6 +199,7 @@ class DiagnosticsReport(Contract):
     versions: dict[Literal["python", "macos", "fastapi", "pydantic", "httpx", "websockets"], str | None]
     source: SnapshotSummary
     ha: HAConnectionSummary
+    miloco: MilocoConnectionSummary | None = None
     geek: GeekConnectionSummary
     journal: JournalSummary
     hardware_offline_qualification: Literal["not_established_by_diagnostics"] = (
@@ -215,9 +227,9 @@ def choice(value, allowed, default=None):
     return value if isinstance(value, str) and value in allowed else default
 
 
-def project(source, mode, ha, geek, journal):
-    """Construct every field; extra upstream text never enters the export."""
-    mode = choice(mode, {"simulator", "ha-read-only"}, "unavailable")
+def project(source, mode, health, geek, journal):
+    """只导出当前来源已缓存的白名单字段。"""
+    mode = choice(mode, {"simulator", "ha-read-only", "miloco"}, "unavailable")
     snapshot = SnapshotSummary(mode=mode, simulated=mode == "simulator" if mode != "unavailable" else None)
     if source is not None and source.mode == mode:
         collections = [source.entities, source.devices, source.states]
@@ -236,16 +248,20 @@ def project(source, mode, ha, geek, journal):
             truncated=any(len(items) > SNAPSHOT_LIMIT for items in collections),
             quality=QualityCounts(**qualities),
         )
-    ha = ha if isinstance(ha, dict) else {}
+    health = health if isinstance(health, dict) else {}
     geek = geek if isinstance(geek, dict) else {}
-    transport = ha.get("transport")
-    ha_summary = HAConnectionSummary(
-        transport=choice(transport, {"online", "offline", "unknown"}, "unavailable"),
-        version=version(ha.get("ha_version")),
-        continuous_subscription=boolean(ha.get("continuous_subscription")),
-        observation_gap=boolean(ha.get("observation_gap")),
-        journal_available=boolean(ha.get("diagnostic_journal_available")),
+    connection = dict(
+        transport=choice(health.get("transport"), {"online", "offline", "unknown"}, "unavailable"),
+        continuous_subscription=boolean(health.get("continuous_subscription")),
+        observation_gap=boolean(health.get("observation_gap")),
+        journal_available=boolean(health.get("diagnostic_journal_available")),
     )
+    ha_summary = HAConnectionSummary()
+    miloco_summary = None
+    if mode == "miloco":
+        miloco_summary = MilocoConnectionSummary(**connection, registry_available=boolean(health.get("registry_available")))
+    elif mode == "ha-read-only":
+        ha_summary = HAConnectionSummary(**connection, version=version(health.get("ha_version")))
     fields = GeekConnectionSummary.model_fields
     allowed = {
         key: geek[key]
@@ -270,6 +286,7 @@ def project(source, mode, ha, geek, journal):
         versions=versions,
         source=snapshot,
         ha=ha_summary,
+        miloco=miloco_summary,
         geek=GeekConnectionSummary(**allowed),
         journal=journal,
     )
@@ -341,13 +358,13 @@ class Diagnostics:
         self.task = None
         self.next_export = 0
 
-    async def export(self, source, mode, ha, geek):
+    async def export(self, source, mode, health, geek):
         if (self.task and not self.task.done()) or time.monotonic() < self.next_export:
             raise ValueError("diagnostics_busy")
         self.next_export = time.monotonic() + 1
 
         def collect():
-            return bundle(project(source, mode, ha, geek, journal_summary(self.path)))
+            return bundle(project(source, mode, health, geek, journal_summary(self.path)))
 
         self.task = asyncio.create_task(asyncio.to_thread(collect))
         # Keep an overdue owned task referenced: timeout never admits a new queued collector.

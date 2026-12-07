@@ -18,14 +18,14 @@ def installer(tmp_path, monkeypatch):
     wheel_bytes=io.BytesIO()
     with zipfile.ZipFile(wheel_bytes,'w') as wheel:
         wheel.writestr('miot/camera.py','VALUE = 1\n')
-        wheel.writestr('miloco_miot-2026.9.11.dist-info/METADATA','Name: miloco-miot\nVersion: 2026.9.11\n')
+        wheel.writestr('miloco_miot-2026.10.16.dist-info/METADATA','Name: miloco-miot\nVersion: 2026.10.16\n')
     wheel_data=wheel_bytes.getvalue();archive_bytes=io.BytesIO()
-    wheel_name='miloco_miot-2026.9.11-py3-none-manylinux_2_28_x86_64.whl'
+    wheel_name='miloco_miot-2026.10.16-py3-none-manylinux_2_28_x86_64.whl'
     with tarfile.open(fileobj=archive_bytes,mode='w:gz') as archive:
         info=tarfile.TarInfo('./'+wheel_name);info.size=len(wheel_data)
         archive.addfile(info,io.BytesIO(wheel_data))
     archive_data=archive_bytes.getvalue()
-    lock=dict(version='2026.9.11',wheel=wheel_name,wheel_sha256=hashlib.sha256(wheel_data).hexdigest(),
+    lock=dict(version='2026.10.16',wheel=wheel_name,wheel_sha256=hashlib.sha256(wheel_data).hexdigest(),
               archive_sha256=hashlib.sha256(archive_data).hexdigest(),license_sha256=hashlib.sha256(license_data).hexdigest())
     (folder/'camera-sdk-lock.json').write_text(json.dumps(lock))
     state['HERE']=folder

@@ -187,7 +187,7 @@ async def _stream(device, audio, *, guard=None):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def play(ha, text, *, guard=None):
+async def play(text, *, guard=None):
     """Stream only Friday's WAV; preserve other Mac audio and receiver volume."""
     if (PRIVATE / 'voice-paused').exists():
         return dict(status='paused')

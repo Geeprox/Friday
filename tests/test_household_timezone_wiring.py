@@ -4,29 +4,8 @@ from zoneinfo import ZoneInfoNotFoundError
 import httpx
 import pytest
 
-from homeplane.ha import HAReadOnlyAdapter
 from homeplane.api import create_app
 from homeplane.simulator import Simulator
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('config,expected', [
-    ({'time_zone': 'America/New_York'}, 'America/New_York'),
-    ({'time_zone': 'Asia/Shanghai'}, 'Asia/Shanghai'),
-    ({'time_zone': 'Not/A_Zone'}, None), ({'time_zone': 8}, None), ({}, None),
-])
-async def test_timezone_is_validated_from_explicit_ha_source(config, expected):
-    requests = []
-    def handle(request):
-        requests.append(request)
-        return httpx.Response(200, json=config)
-    adapter = HAReadOnlyAdapter('http://ha.test', 'SYNTHETIC', 'fixture-home', transport=httpx.MockTransport(handle))
-    try:
-        assert await adapter.household_timezone() == expected
-        assert [r.url.path for r in requests] == ['/api/config']
-        assert requests[0].headers['authorization'] == 'Bearer SYNTHETIC'
-    finally:
-        await adapter.close()
 
 
 class OfflineARL:

@@ -47,4 +47,51 @@ function install(Element, document, root) {
   }
   return {MutationObserver,queueMicrotask};
 }
-module.exports={install};
+
+// 控制台入口固定这八个节点，每个用例各自注册元素和事件。
+function createConsoleElements() {
+  const nodes = new Map();
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this.handlers = {};
+      this._text = '';
+      this.value = '';
+      this.checked = false;
+      this.isConnected = true;
+    }
+    set textContent(value) {
+      this._text = String(value);
+      this.children = [];
+    }
+    get textContent() {
+      return this._text + this.children.map(child => child.textContent ?? '').join('');
+    }
+    set innerHTML(_) { throw Error('控制台应通过文本节点展示家庭数据'); }
+    setAttribute(key, value) {
+      this.attrs[key] = String(value);
+      if (key === 'id') nodes.set(String(value), this);
+      if (key === 'value') this.value = String(value);
+    }
+    append(...children) {
+      this.children.push(...children);
+      if (this.tag === 'select' && !this.value) this.value = this.children[0]?.value ?? '';
+    }
+    prepend(...children) { this.children.unshift(...children); }
+    replaceChildren(...children) {
+      this._text = '';
+      this.children = [];
+      this.append(...children);
+    }
+    addEventListener(event, listener) { this.handlers[event] = listener; }
+    scrollIntoView() {}
+  }
+  for (const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']) {
+    new Element('div').setAttribute('id', id);
+  }
+  return {Element, nodes};
+}
+
+module.exports={install, createConsoleElements};

@@ -11,9 +11,6 @@ final class ServiceManager: ObservableObject {
     @Published var status: DesktopStatus?
     @Published var statusReadAvailable = false
     @Published var message: String?
-    @Published var connecting = false
-    @Published var awaitingAuthorization = false
-    private var authorizationRevisionBeforeOpening: String?
     private var lifecycleRevision: UInt64 = 0
     private var statusRevision: UInt64 = 0
     private var refreshTask: Task<Void, Never>?
@@ -21,17 +18,11 @@ final class ServiceManager: ObservableObject {
     private let logger = Logger(subsystem: "com.friday.home.desktop", category: "lifecycle")
     private(set) var servicePID: Int32?
 
-    var requestContext: ServiceRequestContext {
-        ServiceRequestContext(lifecycle: lifecycleRevision, request: statusRevision)
-    }
-
     private func invalidateRequests() {
         refreshTask?.cancel()
         refreshTask = nil
         lifecycleRevision &+= 1
         statusRevision &+= 1
-        connecting = false
-        awaitingAuthorization = false
     }
 
     private func owned(_ report: DesktopStatus) -> Bool {
@@ -67,7 +58,9 @@ final class ServiceManager: ObservableObject {
             UserDefaults.standard.set(false, forKey: "householdServicePaused")
             for _ in 0..<80 {
                 guard lifecycleRevision == lifecycle else { return }
-                if let report = try? await client.request("desktop/status"), owned(report) {
+                let received = try? await client.request("desktop/status")
+                guard lifecycleRevision == lifecycle else { return }
+                if let report = received, owned(report) {
                     servicePID = report.pid
                     status = report
                     statusReadAvailable = true
@@ -95,7 +88,7 @@ final class ServiceManager: ObservableObject {
     }
 
     func refresh() async {
-        guard phase == .running, !connecting else { return }
+        guard phase == .running else { return }
         let lifecycle = lifecycleRevision
         statusRevision &+= 1
         let request = statusRevision
@@ -106,51 +99,9 @@ final class ServiceManager: ObservableObject {
             status = report
             statusReadAvailable = true
             message = nil
-            if awaitingAuthorization, let revision = report.authorizationRevision,
-               revision != authorizationRevisionBeforeOpening {
-                awaitingAuthorization = false
-                await connectHome()
-            }
         } else {
             statusReadAvailable = false
             message = "家庭服务正在恢复连接。"
-        }
-    }
-
-    func openHomeAuthorization() {
-        guard phase == .running, !connecting else { return }
-        authorizationRevisionBeforeOpening = status?.authorizationRevision
-        awaitingAuthorization = NSWorkspace.shared.open(FridayPaths.authorization)
-        if !awaitingAuthorization { message = "授权页面暂时无法打开。" }
-    }
-
-    func connectHome(ifCurrent context: ServiceRequestContext? = nil) async {
-        if let context, context != requestContext { return }
-        await changeConnection("connect")
-    }
-
-    func disconnectHome() async { await changeConnection("disconnect") }
-
-    private func changeConnection(_ operation: String) async {
-        guard phase == .running, !connecting else { return }
-        let lifecycle = lifecycleRevision
-        statusRevision &+= 1
-        let request = statusRevision
-        connecting = true
-        message = nil
-        defer { if lifecycleRevision == lifecycle { connecting = false } }
-        do {
-            let report = try await client.request("desktop/" + operation, method: "POST")
-            guard lifecycleRevision == lifecycle, statusRevision == request else { return }
-            guard owned(report) else { throw CocoaError(.executableRuntimeMismatch) }
-            status = report
-            statusReadAvailable = true
-            logger.notice("stage=connection result=ok")
-        } catch {
-            guard lifecycleRevision == lifecycle, statusRevision == request else { return }
-            statusReadAvailable = false
-            message = "连接操作未完成，请重新查看状态。"
-            logger.notice("stage=connection result=error")
         }
     }
 

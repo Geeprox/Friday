@@ -404,6 +404,19 @@
           "title": "Source",
           "type": "string"
         },
+        "source_context": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Context"
+        },
         "kind": {
           "enum": [
             "state-snapshot",
@@ -1006,7 +1019,8 @@
     "mode": {
       "enum": [
         "simulator",
-        "ha-read-only"
+        "ha-read-only",
+        "miloco"
       ],
       "title": "Mode",
       "type": "string"

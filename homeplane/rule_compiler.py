@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .action_contracts import parameter_error
 from .rule_contracts import (
     CLOCK_TRIGGERS,
     ClimateInstruction,
@@ -100,8 +101,6 @@ def compile_rule(rule, snapshot):
             wan_known &= bool(cap and cap.wan_dependency == "no")
             desired = action.desired if isinstance(action, DeviceInstruction) else {"power": action.power}
             if isinstance(action, DeviceInstruction):
-                from .ha_control import parameter_error
-
                 if cap is not None and (error := parameter_error(cap, operation, desired)):
                     errors.append(error + ":" + action.target)
             if isinstance(action, LightInstruction) and cap:
@@ -242,7 +241,7 @@ def evaluate_rule(rule, snapshot, trial, *, now, allow_core=False, preview=False
 
     core_scope = (
         allow_core
-        and snapshot.mode == "ha-read-only"
+        and snapshot.mode == "miloco"
         and not rule.simulated
         and rule.execution.preferred_backend == "home_core"
         and compilation.status == "requires_core"
@@ -270,10 +269,16 @@ def evaluate_rule(rule, snapshot, trial, *, now, allow_core=False, preview=False
     if scheduled:
         if not clock_event_matches(t, event, preview=preview):
             return result('not_triggered', ['different_schedule_occurrence'])
-    elif p.get("entity_id") != t.entity or p.get("capability") != t.capability:
-        return result("not_triggered", ["different_trigger"])
+    else:
+        capability, value = p.get("capability"), p.get("value")
+        if (isinstance(t, EventTrigger) and t.capability != capability and event.source == "miloco"
+                and p.get("ingest_source") == "local_central" and isinstance(p.get("arguments"), dict)
+                and t.capability in p["arguments"]):
+            capability, value = t.capability, p["arguments"][t.capability]
+        if p.get("entity_id") != t.entity or capability != t.capability:
+            return result("not_triggered", ["different_trigger"])
     pairs = (
-        [(p.get("value"), t.value)]
+        [(value, t.value)]
         if isinstance(t, EventTrigger)
         else [(p.get("from"), t.from_value), (p.get("to"), t.to_value)]
     ) if not scheduled else []

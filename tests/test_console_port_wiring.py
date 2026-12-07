@@ -1,59 +1,15 @@
-"""Declared loopback origins, complete mocked OAuth and hostile-header rejection."""
+"""通过合成来源核对端口绑定、米家连接设置和跨来源请求。"""
 
-import json
-from urllib.parse import parse_qs, urlsplit
-
-import httpx
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from homeplane import ha_setup
 from homeplane.api import create_app
 from homeplane.settings import SettingsService
 
 
-@pytest.mark.parametrize('port', [8740, 18744])
-def test_declared_port_binds_every_oauth_step_and_rejects_spoofed_headers(tmp_path, monkeypatch, port):
-    origin = f'http://127.0.0.1:{port}'
-    config = tmp_path/'settings.json'
-    config.write_text(json.dumps({'ha_url':'http://ha.fixture.invalid:8123'}))
-    credential = tmp_path/'credential.json'
-    monkeypatch.setattr(ha_setup, 'CREDENTIAL_PATH', credential)
-    calls = []
-    def exchange(request):
-        calls.append(request)
-        return httpx.Response(200, json={'access_token':'SYNTHETIC', 'refresh_token':'SYNTHETIC',
-                                         'expires_in':1800, 'token_type':'Bearer'})
-    app = FastAPI()
-    ha_setup.install_oauth(app, config, base_url=origin, transport=httpx.MockTransport(exchange))
-    with TestClient(app, base_url=origin, follow_redirects=False) as client:
-        assert client.get('/api/settings/ha/status').status_code == 200
-        for headers in ({'Origin':'http://evil.invalid'}, {'Origin':origin,'Host':'evil.invalid'},
-                        {'Origin':origin,'Host':'127.0.0.1:9999'}, {'Origin':origin,'Sec-Fetch-Site':'cross-site'}):
-            assert client.post('/api/settings/ha/connect', headers=headers).status_code == 403
-        connected = client.post('/api/settings/ha/connect', headers={'Origin':origin})
-        query = parse_qs(urlsplit(connected.json()['authorization_url']).query)
-        assert query['client_id'] == [origin] and query['redirect_uri'] == [origin+ha_setup.CALLBACK]
-        assert not calls
-        result = client.get(ha_setup.CALLBACK, params={'code':'SYNTHETIC-CODE','state':query['state'][0]},
-                            headers={'Sec-Fetch-Site':'cross-site'})
-        assert result.status_code == 303
-        assert parse_qs(calls[0].content.decode())['client_id'] == [origin]
-        assert client.get(ha_setup.CALLBACK, params={'code':'SYNTHETIC-CODE','state':query['state'][0]}).status_code == 400
-        assert len(calls) == 1
-
-
-@pytest.mark.parametrize('origin', ['http://evil.invalid:18744','https://127.0.0.1:18744',
-                                  'http://127.0.0.1:18744/path','http://user@127.0.0.1:18744',
-                                  'http://127.0.0.1:0'])
-def test_only_explicit_loopback_origins_are_accepted(tmp_path, origin):
-    with pytest.raises(ValueError):
-        ha_setup.install_oauth(FastAPI(), tmp_path/'settings.json', base_url=origin)
-
-
 @pytest.mark.parametrize('port', [80, 8740, 18744])
-def test_actual_console_alias_keeps_the_declared_origin_and_privacy_boundary(tmp_path, port):
+def test_actual_console_alias_keeps_the_declared_origin_and_privacy_boundary(tmp_path, monkeypatch, port):
+    monkeypatch.setenv('MILOCO_HOME', str(tmp_path/'miloco'))
     authority = '' if port == 80 else f':{port}'
     origin = 'http://127.0.0.1' + authority
     alias = 'localhost' + authority
@@ -67,13 +23,21 @@ def test_actual_console_alias_keeps_the_declared_origin_and_privacy_boundary(tmp
         assert response.headers['referrer-policy'] == 'no-referrer'
         assert client.head('/', headers={'Host':alias}).status_code == 200
         assert client.get('/', headers={'Host':'localhost:9999'}).status_code == 200
-        assert client.post('/api/settings/ha/connect',
+        assert client.post('/api/settings/miloco/activate',
                            headers={'Host':alias, 'Origin':'http://' + alias}).status_code == 403
         for headers in ({}, {'Origin':'http://evil.invalid'},
                         {'Origin':origin, 'Sec-Fetch-Site':'cross-site'}):
             assert client.put('/api/settings', json={}, headers=headers).status_code == 403
         assert client.get('/api/settings', headers={'Sec-Fetch-Site':'cross-site'}).status_code == 403
         assert not settings.path.exists()
+        base = 'http://127.0.0.1:1812'
+        saved = client.post('/api/settings/setup', json={'miloco_url': base}, headers={'Origin': origin})
+        assert saved.status_code == 200 and saved.json()['miloco_url'] == base
+        status = client.get('/api/settings/miloco/status').json()
+        assert not status['credential_available'] and not status['home_readable']
+        assert client.get('/api/settings/ha/status').status_code == 404
+        assert client.post('/api/settings/ha/connect', headers={'Origin': origin}).status_code == 405
+        assert client.get('/auth/ha/callback').status_code == 404
 
 
 @pytest.mark.parametrize('port', [0, 65536, True, '18744'])

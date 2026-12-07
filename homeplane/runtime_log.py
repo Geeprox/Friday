@@ -32,7 +32,7 @@ embodied.start embodied.stop embodied.command embodied.preview embodied.voice
 people.collect people.enroll
 infrastructure.reconcile infrastructure.configure
 automation.catalog.read automation.catalog.import
-desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health
+desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health miloco.connect
 ha.connect ha.auth ha.snapshot ha.read ha.subscribe ha.stream ha.close
 ha.inventory ha.stream.gap
 flow.bootstrap flow.turn flow.cancel flow.invalidate flow.dispose flow.close
@@ -42,10 +42,11 @@ arl.thread nas.connect
 archive.privacy archive.playback archive.read archive.stream archive.cancel archive.close
 nas.start nas.configure nas.resume nas.disable nas.owner nas.read nas.health nas.close
 '''.split())
-UPSTREAMS = frozenset({'local', 'ha', 'arl', 'nas'})
+UPSTREAMS = frozenset({'local', 'ha', 'miloco', 'arl', 'nas'})
 RESULTS = frozenset({'ok', 'refused', 'unavailable', 'timeout', 'cancelled', 'error'})
 # Membership is the privacy boundary. Syntactically valid strings are NOT trusted codes.
 CODES = frozenset('''none unclassified internal_error invalid_local_origin origin_required
+miloco_authorization_required miloco_invalid_credentials miloco_scope_changed miloco_unavailable miloco_configuration_or_protocol_error
 unsupported_ttl identity_unavailable offline_dependency stale_input unsupported invalid_readback
 unavailable_readback invalid_actuator_binding request_refused
 authentication_unavailable subscription_disconnected event_buffer_overflow state_delta_discontinuity
@@ -59,7 +60,7 @@ flow_session_unavailable flow_operation_unavailable flow_operation_budget flow_o
 flow_operation_in_progress flow_context_changed flow_lane_changed flow_cancelled
 flow_live_write_held flow_report_unavailable flow_backend_unavailable
 awaiting_explicit_execution send_claim_recorded ha_service_accepted ha_reported_match
-rejected_by_ha reported_state_mismatch readback_or_transport_unavailable
+rejected_by_ha rejected_by_miloco miloco_outcome_unknown reported_state_mismatch readback_or_transport_unavailable
 request_cancelled_after_send expired_request restart_requires_new_plan authority_changed
 dispatch_guard_rejected managed_guard_required source_conflict readback_match_causality_unconfirmed
 late_or_mismatched_readback device_authority_missing action_authority_unavailable
@@ -135,7 +136,7 @@ def result_projection(value):
                 pass
         return ('timeout' if status in {408, 504} else 'unavailable' if status >= 500
                 else 'refused' if status >= 400 else 'ok'), code
-    if isinstance(value, str) and value in {'rejected_by_ha', 'service_outcome_unknown'}:
+    if isinstance(value, str) and value in {'rejected_by_ha', 'service_outcome_unknown', 'rejected_by_miloco', 'miloco_outcome_unknown'}:
         return 'unavailable', fixed_code(value)
     def field(name):
         return value.get(name) if isinstance(value, dict) else getattr(value, name, None)

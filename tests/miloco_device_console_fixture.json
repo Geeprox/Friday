@@ -1,0 +1,26 @@
+{
+  "catalog": {
+    "scope": "synthetic-home-scope", "home_id": "house-sim", "home_name": "示例家庭",
+    "devices": [
+      {
+        "did": "demo-air-01", "model": "demo.climate.indoor", "name": "模拟环境调节器", "room": "客厅", "online": true,
+        "spec": {
+          "prop.2.1": {"description":"运行状态","format":"bool","readable":true,"writeable":true,"notify":true,"authorized":false,"revision":"r1","service_description":"环境调节"},
+          "prop.2.2": {"description":"目标温度","format":"float","unit":"°C","value_range":[16,30,0.5],"readable":true,"writeable":true,"authorized":true,"revision":"r2","service_description":"环境调节"},
+          "prop.2.3": {"description":"风速","format":"uint8","value_list":[{"description":"静音","value":0},{"description":"标准","value":2}],"readable":true,"writeable":true,"authorized":false,"revision":"r3","service_description":"环境调节"},
+          "action.2.1": {"description":"定时运行","writeable":true,"authorized":false,"revision":"ra","service_description":"环境调节","in_params":[{"name":"时长（分钟）","format":"uint16","value_range":[1,120,1]},{"name":"提示音","format":"bool"}]},
+          "prop.3.1": {"description":"故障代码","format":"uint16","readable":true,"writeable":false,"service_description":"维护"},
+          "prop.3.2": {"description":"设备序列值","format":"uint64","readable":true,"writeable":true,"authorized":false,"revision":"r5","service_description":"维护"},
+          "prop.3.3": {"description":"设备备注","format":"string","readable":true,"writeable":true,"authorized":false,"revision":"r6","service_description":"维护"},
+          "action.3.3": {"description":"重置筛网提醒","writeable":true,"authorized":false,"revision":"r7","in_params":[],"service_description":"维护"}
+        }
+      },
+      {"did":"demo-sensor-02","name":"模拟门磁","room":"玄关","model":"demo.sensor.door","online":false,"spec":{}}
+    ], "scenes":[]
+  },
+  "properties":[
+    {"iid":"prop.2.1","value":false,"code":0},{"iid":"prop.2.2","value":24,"code":0},
+    {"iid":"prop.2.3","value":0,"code":0},{"iid":"prop.3.1","value":null,"code":-4004},
+    {"iid":"prop.3.2","value":null,"code":null},{"iid":"prop.3.3","value":"","code":0}
+  ]
+}

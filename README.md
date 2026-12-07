@@ -2,7 +2,7 @@
 
 Linux x86_64 CPU 适配的独立环境、ARL 入口、验证范围和平台边界见[Linux CPU 运行时](docs/linux-runtime.md)。
 
-一个本地优先的家庭控制面：把 Home Assistant 的房间、设备、自动化、摄像头和私有录像组织到同一界面。Agent 可协助部署依赖、解释状态并生成操作预览；实际控制仍由本地权限与设备能力校验决定。
+一个本地优先的家庭控制面：在同一界面查看米家房间、设备、自动化、摄像头和私有录像。Agent 可协助部署依赖、解释状态并生成操作预览；实际控制仍由本地权限与设备能力校验决定。
 
 Friday 不包含任何真实家庭的设备清单、户型、方向、成员、录像或登录状态。未导入户型时显示空状态；示例环境全部标记为 simulated。
 
@@ -22,27 +22,20 @@ Friday 不包含任何真实家庭的设备清单、户型、方向、成员、�
 
 把下面这段交给你的编程 Agent，并让它在仓库根目录工作：
 
-> 阅读 AGENTS.md、docs/deployment.md 和 docs/privacy.md。先执行 python3 scripts/setup-dependencies.py plan，检查当前系统与现有 HA/Miloco，再安装 Friday。复用已部署的服务；缺少 HA 时，在 Linux Docker Engine 上准备项目私有 Compose 配置。Miloco 按固定版本的官方指南、对应 Agent 平台单独安装。凭据由我在本机官方登录页面输入。通过 HA 注册表识别设备和房间，导入我自己的米家户型；未确认的能力保留不可用。最后报告实际启动、登录、读取和硬件验收各自的结果。
-
-可复现的环境入口：
+> 阅读 AGENTS.md、docs/deployment.md 和 docs/privacy.md。运行 python3 scripts/setup-dependencies.py plan，核对本机环境和 Miloco 目标版本，再安装 Friday。使用已授权的 Miloco 接入米家家庭。需要部署或升级 Miloco 时，先准备经过校验的官方安装器，再按对应平台的指南操作。分别记录安装、登录、设备状态读回和实物验收。
 
 ```sh
 python3 scripts/setup-dependencies.py plan
 python3 scripts/setup-dependencies.py prepare
-# 以下命令在准备运行 HA 的 Linux 主机执行：
-python3 scripts/setup-dependencies.py xiaomi-home
-python3 scripts/setup-dependencies.py ha-up
-# 可选：下载固定版本 Miloco 源码，之后按部署指南通过 scripts/install-miloco.sh 安装并启用升级维护：
-python3 scripts/setup-dependencies.py miloco-source
 ```
 
-详细步骤、macOS/Linux 区别和需要本人完成的账号步骤见 [部署指南](docs/deployment.md)。
+`prepare` 把通过 SHA-256 校验的官方安装器保存到项目的私有部署目录。需要安装时按[部署指南](docs/deployment.md)操作。
 
 ## 连接自己的家庭
 
-1. 在 HA 安装官方 [Xiaomi Home 集成](https://github.com/XiaoMi/ha_xiaomi_home)，在其页面登录并选择自己的家庭和设备。
-2. 首次打开 Friday 的“连接你的家”，点击“查找并连接”并完成官方登录，再“连接并读取设备”。未发现服务时可直接填写地址；多个实例需要选择。也可通过本机环境变量配置只读连接，见部署指南。
-3. Friday 从 HA 的 area/device/entity registries 与服务能力读取设备。设备名称、型号、地址和数量均来自当前实例。名称歧义需要用户选择，不按作者家庭做匹配。
+1. 在 Miloco 官方界面登录小米账号并选择自己的家庭。
+2. 打开 Friday 核对米家设备目录、房间和当前读数。相同名称的设备按登记标识区分。
+3. 米家设备可用的属性、事件与动作取决于该设备的 MIoT 规格、账号授权和连接状态。
 4. 在米家取得自己的 BakeData/楼层 JSON，再用 `scripts/embodied/import_home_layout.py` 预览与导入。缺失设备坐标保持未放置，不生成猜测户型或朝向。
 5. 摄像头、麦克风、人物识别、自动运行、云端模型与播报是可选功能，需要单独配置和授权。发现设备不会启用动作。
 
@@ -56,6 +49,7 @@ KTV 播放保留。云端语音输入与逐曲背景各自单独开启，见[智
 
 - **我的家**：按导入户型和真实房间查看设备模型，打开房间或设备完成主要控制。没有安装位置的数据保留未放置，不猜测坐标。
 - **设备**：灯光、电路开关、窗帘、空调和摄像头采用对应控件；可配置按键按注册模式区分动作触发与电路通断。点设备名称可展开详情，再点一次收起。空调的加减按设备支持的温度步进调整。
+- **米家设备**（设备 → 米家设备）按房间、名称或型号搜索当前家庭。打开设备可核对每条 MIoT 属性的原始读数、单位及 IID。可写属性和动作各自授权，按规格填写参数后执行，页面显示 Miloco 回报。可随时撤销单项授权。需要核对属性变化时点击“刷新读数”。设备页的“事件规格”可查看中枢公开的事件 IID、参数类型及单位。[模拟设备页](docs/screenshots/miloco-device-capabilities.png)
 - **互动控制**支持语音、手势和指向设备。已授权且打开的镜头可同时收音。说出配置的唤醒词，或在确认注视时直接说出指令。处于自动跟随模式的收音镜头可在唤醒后根据新画面转向。
   标记位置时自动选中唯一的镜头，有多个镜头时可选择，镜头关闭时由用户主动打开。状态读取中断后保留已收到的语音结果，可以在原页重新读取。
   单人可自动成为操作者。多人时持续比 OK 可以选择自己或接管，再放下手进行已绑定的动作。体感游戏期间自动暂停同房间镜头的设备手势，退出后放松手臂即可重新使用。

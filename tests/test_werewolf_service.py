@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 import httpx
 import pytest
+from tests.miloco_household_fixture import written
 
 from homeplane.werewolf_api import create_router
 from homeplane.werewolf_effects import HostEffects, SceneLights
@@ -424,7 +425,7 @@ async def test_camera_hints_require_explicit_binding_and_cannot_cast_votes():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual", [False, True])
 async def test_selected_lights_use_real_controller_path_and_restore_respects_manual_changes(tmp_path, manual):
-    core, rows, calls, *_ = rig(tmp_path)
+    core, rows, calls, *_ = await rig(tmp_path)
     try:
         lights = SceneLights(core, asyncio.Lock(), tmp_path / "scene-recovery.json")
         choices = await lights.choices()
@@ -433,18 +434,18 @@ async def test_selected_lights_use_real_controller_path_and_restore_respects_man
         await lights.select("SYNTHETIC", [target])
         assert not calls
         await lights.scene(True, 1, lambda: True)
-        assert len(calls) == 1 and json.loads(calls[0].content)["brightness"] == 46
-        row = next(r for r in rows if r["entity_id"] == "light.simulated")
-        assert row["state"] == "on"
+        assert len(calls) == 1 and written(calls[0], "prop.7.2") == 19
+        row = next(r for r in rows if r["did"] == "light")
+        assert row["values"]["prop.7.1"] == True
         if manual:
-            row["attributes"]["brightness"] = 220
+            row["values"]["prop.7.2"] = 86
         result = await lights.restore()
         assert result["recovery_pending"] is False
         if manual:
-            assert row["attributes"]["brightness"] == 220 and len(calls) == 1
+            assert row["values"]["prop.7.2"] == 86 and len(calls) == 1
             assert result["receipts"][-1]["status"] == "left_unchanged"
         else:
-            assert row["state"] == "off" and len(calls) == 2
+            assert row["values"]["prop.7.1"] == False and len(calls) == 2
             assert result["receipts"][-1]["status"] == "reported_match"
         assert not (tmp_path / "scene-recovery.json").exists()
     finally:
@@ -453,7 +454,7 @@ async def test_selected_lights_use_real_controller_path_and_restore_respects_man
 
 @pytest.mark.asyncio
 async def test_restart_preserves_recovery_and_does_not_write_until_explicit_restore(tmp_path):
-    core, _, calls, *_ = rig(tmp_path)
+    core, _, calls, *_ = await rig(tmp_path)
     path = tmp_path / "scene.json"
     try:
         first = SceneLights(core, asyncio.Lock(), path)
@@ -473,7 +474,7 @@ async def test_restart_preserves_recovery_and_does_not_write_until_explicit_rest
 
 @pytest.mark.asyncio
 async def test_uncertain_delayed_light_send_keeps_recovery_until_observed(tmp_path):
-    core, rows, calls, fault, *_ = rig(tmp_path)
+    core, rows, calls, fault, *_ = await rig(tmp_path)
     path = tmp_path / 'scene.json'
     try:
         lights = SceneLights(core, asyncio.Lock(), path)
@@ -484,19 +485,19 @@ async def test_uncertain_delayed_light_send_keeps_recovery_until_observed(tmp_pa
             await lights.scene(True, 1, lambda: True)
         result = await lights.restore()
         assert result['recovery_pending'] and path.exists() and len(calls) == 1
-        row = next(r for r in rows if r['entity_id'] == 'light.simulated')
-        row['state'] = 'on'
-        row['attributes']['brightness'] = 46  # Delayed synthetic HA application.
+        row = next(r for r in rows if r["did"] == "light")
+        row["values"]["prop.7.1"] = True
+        row["values"]["prop.7.2"] = 19  # Delayed synthetic HA application.
         fault['send'] = None
         result = await lights.restore()
-        assert not result['recovery_pending'] and row['state'] == 'off' and len(calls) == 2
+        assert not result['recovery_pending'] and row["values"]["prop.7.1"] == False and len(calls) == 2
     finally:
         await close(core)
 
 
 @pytest.mark.asyncio
 async def test_denied_day_scene_keeps_night_ownership_for_restoration(tmp_path):
-    core, rows, calls, fault, *_ = rig(tmp_path)
+    core, rows, calls, fault, *_ = await rig(tmp_path)
     try:
         lights = SceneLights(core, asyncio.Lock(), tmp_path / 'scene.json')
         target = (await lights.choices())[0]['id']
@@ -507,14 +508,14 @@ async def test_denied_day_scene_keeps_night_ownership_for_restoration(tmp_path):
         fault['send'] = None
         result = await lights.restore()
         assert not result['recovery_pending'] and len(calls) == 3
-        assert next(r for r in rows if r['entity_id']=='light.simulated')['state'] == 'off'
+        assert next(r for r in rows if r["did"] == "light")["values"]["prop.7.1"] == False
     finally:
         await close(core)
 
 
 @pytest.mark.asyncio
 async def test_phase_after_cancelled_send_keeps_original_light_recovery_responsibility(tmp_path):
-    core, rows, calls, fault, *_ = rig(tmp_path)
+    core, rows, calls, fault, *_ = await rig(tmp_path)
     path = tmp_path/'scene.json'
     try:
         lights = SceneLights(core, asyncio.Lock(), path)
@@ -528,17 +529,17 @@ async def test_phase_after_cancelled_send_keeps_original_light_recovery_responsi
         await lights.scene(False, 2, lambda: True)
         assert not lights.records[target].get('released') and len(calls)==1
         assert lights.status()['recovery_pending'] and path.exists()
-        row = next(r for r in rows if r['entity_id']=='light.simulated')
-        row.update(state='on');row['attributes']['brightness']=46
+        row = next(r for r in rows if r["did"] == "light")
+        row["values"]["prop.7.1"] = True;row["values"]["prop.7.2"]=19
         await lights.restore()
-        assert row['state']=='off' and len(calls)==2 and not path.exists()
+        assert row["values"]["prop.7.1"]== False and len(calls)==2 and not path.exists()
     finally:
         await close(core)
 
 
 @pytest.mark.asyncio
 async def test_service_pause_resume_cannot_release_uncertain_night_scene(tmp_path):
-    core, rows, calls, fault, *_ = rig(tmp_path)
+    core, rows, calls, fault, *_ = await rig(tmp_path)
     lights = SceneLights(core, asyncio.Lock(), tmp_path/'scene.json')
     service = WerewolfService(HostEffects(lights))
     try:
@@ -558,10 +559,10 @@ async def test_service_pause_resume_cannot_release_uncertain_night_scene(tmp_pat
         await asyncio.gather(service.effect_task, return_exceptions=True)
         assert not lights.records[target].get('released') and len(calls)==1
         assert service.public()['effects']['lights']['recovery_pending']
-        row=next(r for r in rows if r['entity_id']=='light.simulated')
-        row.update(state='on');row['attributes']['brightness']=46
+        row=next(r for r in rows if r["did"] == "light")
+        row["values"]["prop.7.1"] = True;row["values"]["prop.7.2"]=19
         await service.close_game()
-        assert row['state']=='off' and len(calls)==2
+        assert row["values"]["prop.7.1"]== False and len(calls)==2
     finally:
         fault['send']=None
         await service.close()
@@ -570,7 +571,7 @@ async def test_service_pause_resume_cannot_release_uncertain_night_scene(tmp_pat
 
 @pytest.mark.asyncio
 async def test_close_revokes_phone_access_even_if_light_journal_cannot_be_saved(tmp_path, monkeypatch):
-    core, rows, calls, *_ = rig(tmp_path)
+    core, rows, calls, *_ = await rig(tmp_path)
     lights=SceneLights(core, asyncio.Lock(), tmp_path/'scene.json')
     effects=HostEffects(lights)
     service=WerewolfService(effects, gateway_factory=NoNetwork, addresses=lambda:['192.168.50.20'])
@@ -615,7 +616,7 @@ async def test_cancelled_narration_never_stays_speaking_or_replays_same_announce
 
 @pytest.mark.asyncio
 async def test_proven_unsent_scene_can_recompute_for_the_next_phase(tmp_path, monkeypatch):
-    core, rows, calls, *_=rig(tmp_path)
+    core, rows, calls, *_=await rig(tmp_path)
     lights=SceneLights(core,asyncio.Lock(),tmp_path/'scene.json')
     entered=asyncio.Event();never=asyncio.Event()
     try:
@@ -631,7 +632,7 @@ async def test_proven_unsent_scene_can_recompute_for_the_next_phase(tmp_path, mo
             with pytest.raises(asyncio.CancelledError):await task
         assert not calls and not lights.status()['recovery_pending']
         await lights.scene(False,2,lambda:True)
-        assert len(calls)==1 and json.loads(calls[0].content)['brightness']==179
+        assert len(calls)==1 and written(calls[0], "prop.7.2")==70
         await lights.restore()
     finally:
         await close(core)

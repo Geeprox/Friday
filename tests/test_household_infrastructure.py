@@ -7,7 +7,6 @@ import pytest
 
 from homeplane.infrastructure import HouseholdInfrastructure, ServicePolicy
 from homeplane.embodied.household import DeviceCommands, supported_actions, summarize_outcomes
-from homeplane.actions import ActionController
 from homeplane.people.live import IdentityStore
 from homeplane.recognition.contracts import Embedding
 from homeplane.recognition.artifacts import SFACE_SHA256
@@ -106,10 +105,32 @@ async def test_saved_pause_fences_direct_starts_even_if_cleanup_fails(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_readback_waits_for_async_report_without_resending():
-    writer=SimpleNamespace(readback=AsyncMock(side_effect=[{'power':'off'},{'power':'on'}]))
-    result=await ActionController._settle(None,writer,{'power':'on'})
-    assert result=={'power':'on'} and writer.readback.await_count==2
+async def test_readback_waits_for_async_report_without_resending(tmp_path, monkeypatch):
+    from tests.miloco_household_fixture import Household
+    from tests.test_homeplane_actions import close
+    from tests.test_homeplane_device_controls import plan
+
+    house = Household(tmp_path, ["light"])
+    try:
+        await house.grants()
+        trace = await plan(house.core, "light.set", {"power": "on"})
+        original_read = house.devices.read
+        reads = []
+
+        async def read(did, iids, *, home_id):
+            rows = await original_read(did, iids, home_id=home_id)
+            if house.calls:
+                reads.append(tuple(iids))
+                if len(reads) == 1:
+                    return [dict(row, value=False) if row["iid"] == "prop.7.1" else row for row in rows]
+            return rows
+
+        monkeypatch.setattr(house.devices, "read", read)
+        receipt = await house.core.actions.execute(trace.action_id)
+        assert receipt.status == "reported_match" and receipt.reported["power"] == "on"
+        assert len(reads) == 2 and len(house.calls) == 1 and not receipt.physically_confirmed
+    finally:
+        await close(house.core)
 
 
 def test_unknown_send_never_becomes_acknowledged_success():

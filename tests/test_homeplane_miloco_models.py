@@ -27,8 +27,10 @@ def setup(tmp_path):
 
     def handler(request):
         requests.append(request)
-        assert request.url.host == "127.0.0.1" and request.url.port == 1810
-        assert request.headers["Authorization"] == "Bearer SIMULATED-service-token"
+        assert request.url.host == "127.0.0.1" and request.url.port == failure.get("port", 1810)
+        assert request.headers["Authorization"] == "Bearer " + failure.get("token", "SIMULATED-service-token")
+        if request.method == "GET" and (after_read := failure.pop("after_read", None)):
+            after_read()
         if failure.get("oversize"):
             return httpx.Response(200, content=b"x" * 65537)
         if failure.get("error"):
@@ -39,6 +41,8 @@ def setup(tmp_path):
             assert "original_label" not in body
             assert body["label"] != state["active"]["label"]
             state["profiles"].append({**body, "has_key": bool(body["api_key"]), "api_key_masked": KEY[:3] + "…" + KEY[-4:]})
+            if after_save := failure.pop("after_save", None):
+                after_save()
             if failure.get("unknown"):
                 # Apply then lose response: client must not repeat the mutation.
                 raise httpx.ReadTimeout("SIMULATED lost response " + KEY)
@@ -77,6 +81,47 @@ def test_candidate_save_preserves_active_and_secret_not_returned(setup):
     # Blank save is idempotent, preserving the key instead of replacing it empty.
     assert save(client).json()["status"] == "already_saved"
     assert sum(r.method == "PUT" for r in requests) == 1
+
+
+def test_selected_miloco_owns_model_requests_and_credentials(setup, tmp_path, monkeypatch):
+    client, _, requests, fixture, _ = setup
+    native = tmp_path / "selected-miloco"
+    native.mkdir()
+    config = native / "config.json"
+    config.write_text(json.dumps({"server": {"token": "SIMULATED-selected-token"}}))
+    config.chmod(0o600)
+    monkeypatch.setenv("MILOCO_HOME", str(native))
+    client.app.state.settings.update({"miloco_url": "http://127.0.0.1:1812"})
+    fixture.update(port=1812, token="SIMULATED-selected-token")
+    assert save(client, api_key=KEY).json()["status"] == "saved_inactive"
+    assert client.get("/api/settings/miloco/models").json()["status"] == "ready"
+    probe = client.post("/api/settings/miloco/models/probe", json={"preset": "mimo-flash"}, headers={"origin": ORIGIN})
+    assert probe.json()["status"] == "text_probe_pass"
+    assert [r.method for r in requests] == ["GET", "PUT", "GET", "GET", "POST"]
+
+
+@pytest.mark.parametrize("changed", ["origin", "token"])
+def test_model_source_changed_during_read_cancels_save(setup, changed):
+    client, _, requests, fixture, credential = setup
+
+    def change_source():
+        if changed == "origin":
+            client.app.state.settings.update({"miloco_url": "http://127.0.0.1:1813"})
+        else:
+            credential.write_text(json.dumps({"server": {"token": "SIMULATED-rotated-token"}}))
+
+    fixture["after_read"] = change_source
+    answer = save(client, api_key=KEY)
+    assert answer.status_code == 409 and answer.json() == {"code": "source_conflict"}
+    assert [r.method for r in requests] == ["GET"]
+
+
+def test_source_change_after_model_save_reports_unknown_without_retry(setup):
+    client, state, requests, fixture, _ = setup
+    fixture["after_save"] = lambda: client.app.state.settings.update({"miloco_url": "http://127.0.0.1:1813"})
+    report = save(client, api_key=KEY)
+    assert report.status_code == 503 and report.json()["verification"] == "unknown_outcome"
+    assert [r.method for r in requests] == ["GET", "PUT"] and len(state["profiles"]) == 1
 
 
 def test_key_change_creates_inactive_candidate_even_if_previous_is_active(setup):

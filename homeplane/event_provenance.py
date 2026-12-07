@@ -7,14 +7,17 @@ event from the current registry: the producer must record it at observation time
 
 import hashlib
 import json
+import re
 from abc import ABC, abstractmethod
-from urllib.parse import urlsplit
 
 from .contracts import Entity
 
 
+_CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+
+
 def valid_label(value):
-    if not isinstance(value, str) or not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if not isinstance(value, str) or not value or _CONTROL.search(value):
         return False
     try:
         return len(value.encode('utf8')) <= 4096
@@ -25,22 +28,6 @@ def valid_label(value):
 def source_digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(',', ':')).encode('utf8')).hexdigest()
-
-
-def ha_endpoint(url):
-    if not valid_label(url):
-        return None
-    try:
-        parts = urlsplit(url)
-        if (parts.scheme not in {'http', 'https'} or not parts.hostname
-                or parts.username is not None or parts.password is not None
-                or parts.query or parts.fragment):
-            return None
-        port = parts.port
-        return [parts.scheme, parts.hostname.lower(),
-                port if port is not None else (443 if parts.scheme == 'https' else 80), parts.path.rstrip('/')]
-    except ValueError:
-        return None
 
 
 def entity_binding(entity):

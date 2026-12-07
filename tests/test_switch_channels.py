@@ -1,46 +1,74 @@
-"""Wireless channel modes come from stable integration bindings, never names."""
+"""只按原生设备同一服务内的模式判定墙壁开关通道。"""
+import asyncio
 from types import SimpleNamespace
-from homeplane.switch_channels import project
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from homeplane.home_experience import create_router
+from tests.test_home_experience import Embodied, Runtime
+
+from tests.miloco_household_fixture import Household
+from tests.test_miloco_household_controls import prop
+from tests.test_homeplane_actions import close
+from tests.test_homeplane_device_controls import plan
 
 
-def records():
-    registry={
-        'switch.custom_name':dict(id='on-ref',device_id='device-one',platform='xiaomi_home',unique_id='xiaomi_home.imported_device_on_p_19_7'),
-        'select.any_name':dict(id='mode-ref',device_id='device-one',platform='xiaomi_home',unique_id='xiaomi_home.imported_device_mode_p_19_82')}
-    rows=[dict(entity_id='switch.custom_name',state='on',attributes={}),
-          dict(entity_id='select.any_name',state='无线开关',attributes={'options':['有线和无线开关','无线开关']})]
-    return registry,rows
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,role", [(1, "relay"), (2, "wireless"), (9, "unknown"), (None, "unknown")])
+async def test_wall_switch_uses_reported_mode_and_keeps_official_raw_iids(tmp_path, value, role):
+    house = Household(tmp_path, ["switch"])
+    row = house.row("switch")
+    row["spec"]["prop.7.2"] = dict(prop("mode", "uint8", choices={"wired-and-wireless-switch": 1, "wireless-switch": 2}),
+                                   service_type_name=row["spec"]["prop.7.1"]["service_type_name"])
+    row["values"]["prop.7.2"] = value
+    try:
+        await house.grants()
+        trace = await plan(house.core, "switch.set", {"power":"on"})
+        target = house.adapter.household_controls[trace.request.target]
+        assert target.switch_role == role
+        app = FastAPI()
+        settings = SimpleNamespace(path=tmp_path / "settings.json")
+        app.include_router(create_router(house.core, asyncio.Lock(), settings, Embodied(), None, Runtime()))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/api/home/overview")
+        assert response.status_code == 200
+        card = next(item for item in response.json()["devices"] if item["id"] == target.entity.physical_source_id)
+        assert [item["role"] for item in card["triggers"]] == ([] if role == "relay" else [role])
+        assert [item["id"] for item in card["controls"]] == ([target.id] if role == "relay" else [])
+        assert not house.calls
+        assert (trace.status == "planned") == (role == "relay") and not house.calls
+        assert "prop.7.1" in (await house.devices.catalog())["devices"][0]["spec"]
+        if role == "relay":
+            row["values"]["prop.7.2"] = 2
+            assert (await house.core.actions.execute(trace.action_id)).status == "rejected" and not house.calls
+    finally:
+        await close(house.core)
 
 
-def test_same_service_identity_distinguishes_wireless_from_relay_and_unknown():
-    registry,rows=records()
-    assert project(registry,rows)['switch.custom_name']['role']=='wireless'
-    rows[1]['state']='有线和无线开关';assert project(registry,rows)['switch.custom_name']['role']=='relay'
-    rows[1]['state']='unavailable';assert project(registry,rows)['switch.custom_name']['role']=='unknown'
+def test_notify_only_miloco_switch_does_not_publish_a_power_writer():
+    from homeplane.miloco_household import targets_for_device
+    from homeplane.contracts import PhysicalDevice
+    product = PhysicalDevice(id="sample", name="合成开关", kind="switch", function_ids=[], bindings=[],
+                             identity_basis="xiaomi_identifier")
+    spec = {"prop.2.1": {"service_type_name":"switch", "type_name":"on", "format":"bool", "notify":True,
+                         "readable":True, "writeable":False, "revision":"sample"}}
+    device = {"did":"switch", "home_id":"sample", "online":True, "spec":spec}
+    for target in targets_for_device(device, "a"*64, product, []):
+        assert target.capabilities({("switch", "prop.2.1")}) == []
 
 
-def test_renaming_and_on_off_values_cannot_change_channel_role():
-    registry,rows=records();rows[0]['state']='off';rows[0]['attributes']['friendly_name']='a real light'
-    assert project(registry,rows)['switch.custom_name']['role']=='wireless'
-    registry['select.any_name']['unique_id']='xiaomi_home.imported_device_mode_p_20_82'
-    assert project(registry,rows)['switch.custom_name']['role']=='unknown'
+def test_ambiguous_or_other_channel_mode_never_qualifies_a_relay():
+    from homeplane.switch_channels import switch_modes, switch_role
 
-
-def test_different_device_or_ambiguous_bindings_never_supply_wireless_evidence():
-    registry,rows=records();registry['select.other']=dict(registry['select.any_name']);rows.append(dict(rows[1],entity_id='select.other'))
-    assert project(registry,rows)['switch.custom_name']['role']=='unknown'
-    registry,rows=records();registry['select.any_name']['device_id']='different'
-    assert 'switch.custom_name' not in project(registry,rows)
-
-
-def test_wireless_and_unknown_roles_never_admit_relay_writes():
-    from homeplane.contracts import Entity,Binding
-    from homeplane.ha_control import admitted_capabilities
-    e=Entity(id='stable-id',name='any name',kind='switch',state_version='v1',physical_source_id='stable-id',
-             bindings=[Binding(source='ha',external_id='switch.custom_name'),Binding(source='ha-device-registry',external_id='device-one')],capabilities=[])
-    adapter=SimpleNamespace(_services=[dict(domain='switch',services={'turn_on':{},'turn_off':{}})],_control_attributes={})
-    for role in ['wireless','unknown']:
-        adapter._switch_channels={'switch.custom_name':{'role':role}}
-        assert admitted_capabilities(adapter,e,SimpleNamespace(operations=['switch.set']))==[]
-    adapter._switch_channels={'switch.custom_name':{'role':'relay'}}
-    assert [c.name for c in admitted_capabilities(adapter,e,SimpleNamespace(operations=['switch.set']))]==['switch.set']
+    mode = dict(prop("switch-mode", "uint8", choices={"wired": 1, "wireless": 2}),
+                service_type_name="switch")
+    mode["value_list"].append({"value": 1, "name": "wireless"})
+    modes = switch_modes({"7": [("prop.7.2", mode)]})
+    assert switch_role({}, "8", {}) == "relay"
+    assert switch_role(modes, "7", {"prop.7.2": 1}) == "unknown"
+    assert switch_role(modes, "7", {"prop.7.2": 2}) == "wireless"
+    assert switch_role(modes, "8", {"prop.7.2": 2}) == "unknown"
+    foreign = dict(prop("switch-mode", "uint8", choices={"unrecognized": 1}), service_type_name="settings")
+    foreign_modes = switch_modes({"9": [("prop.9.1", foreign)]})
+    assert switch_role(foreign_modes, "8", {"prop.9.1": 1}) == "unknown"

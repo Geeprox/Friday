@@ -644,6 +644,77 @@ async def test_scope_does_not_export_other_entity_source_times_or_source_metadat
 
 
 @pytest.mark.asyncio
+async def test_nested_ids_and_overlapping_evidence_keep_source_order_and_scope(setup, monkeypatch):
+    core, queries, scope, _ = setup
+    original = await core.snapshot()
+    observed = next(o for o in original.observations if o.entity_id == "sensor.living.temperature")
+    parent = next(e for e in original.entities if e.id == observed.entity_id)
+    child = parent.model_copy(update={"id": parent.id + ":probe"})
+    capability = "sample:temperature"
+    shared = parent.physical_source_id
+    records = [
+        observed.model_copy(update={"entity_id": entity, "physical_source_id": source,
+                                     "capability": capability, "ingest_source": f"report-{i}"})
+        for i, (entity, source) in enumerate([
+            ("light.hall", shared), (parent.id, shared), (child.id, "other"),
+            (child.id, shared), (parent.id, "other"), *[(child.id, shared)] * 7,
+        ])
+    ]
+    state = original.states[0].model_copy(update={"id": f"{child.id}:{capability}", "selected_source": shared})
+    devices = [
+        original.devices[0].model_copy(update={"id": key, "function_ids": [child.id]})
+        for key in ("first", "second")
+    ]
+
+    async def snapshot():
+        return original.model_copy(update={"entities": [parent, child], "derived_entities": [],
+                                           "observations": records, "states": [state], "devices": devices})
+
+    monkeypatch.setattr(core, "snapshot", snapshot)
+    report = await queries.read(HomeQuery(kind="state", rooms=["living-room"]), scope)
+    [row] = report.items
+    assert (row["entity_id"], row["capability"], row["device_id"]) == (child.id, capability, "first")
+    assert [o["ingest_source"] for o in row["source_times"]] == [
+        "report-1", "report-2", "report-3", "report-5", "report-6", "report-7", "report-8", "report-9",
+    ]
+    # 缩小到上级实体，不能把未选中子实体的状态解释为上级的一项能力。
+    from homeplane.home_questions import catalogue
+    parent_only = replace(scope, rooms=frozenset(), entities=frozenset({parent.id}), all_home=False)
+    restricted = await queries.read(HomeQuery(kind="state", entities=[parent.id]), parent_only)
+    assert restricted.status == "empty" and not restricted.items
+    _, full = catalogue(await snapshot(), scope)
+    _, limited = catalogue(await snapshot(), parent_only)
+    assert capability in full["capabilities"]
+    assert capability not in limited["capabilities"] and "probe:" + capability not in limited["capabilities"]
+
+
+@pytest.mark.asyncio
+async def test_device_capabilities_preserve_entity_order_and_shared_membership(setup, tmp_path):
+    from homeplane.actions import ActionController
+    from homeplane.contracts import Capability
+
+    core, *_ = setup
+    snapshot = await core.snapshot()
+    a = Capability(name="temperature", access="read", unit="old")
+    b = Capability(name="humidity", access="read")
+    new_a = a.model_copy(update={"unit": "new"})
+    first = snapshot.entities[0].model_copy(update={"capabilities": [a, b]})
+    second = snapshot.entities[1].model_copy(update={"capabilities": [new_a]})
+    template = snapshot.devices[0]
+    devices = [
+        template.model_copy(update={"function_ids": [second.id, first.id, first.id]}),
+        template.model_copy(update={"function_ids": [first.id]}),
+        template.model_copy(update={"function_ids": []}),
+    ]
+    controller = ActionController(core, tmp_path / "unconfigured.json")
+    try:
+        result = controller.decorate(snapshot.model_copy(update={"entities": [first, second], "devices": devices}))
+    finally:
+        controller.close()
+    assert [device.capabilities for device in result.devices] == [[new_a, b], [a, b], []]
+
+
+@pytest.mark.asyncio
 async def test_unknown_sample_time_stays_null_despite_new_receipt_and_canonical_validity(setup, monkeypatch):
     core, queries, scope, clock = setup
     original = core.snapshot

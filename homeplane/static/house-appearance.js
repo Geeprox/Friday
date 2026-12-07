@@ -3,7 +3,9 @@ export const MODEL_SCALE=16;
 export const modelPoint=p=>[(.5-p[0])*MODEL_SCALE,(p[1]-.5)*MODEL_SCALE];
 export const sourcePoint=p=>[.5-p[0]/MODEL_SCALE,p[1]/MODEL_SCALE+.5];
 export function placedDevice(devices,id){
- return devices.find(d=>d.id===id||d.bindings?.some(b=>b.source==='xiaomi-identity'&&(b.external_id===id||/^\d+$/.test(id)&&b.external_id.split('_').pop()===id)));
+ const matches=devices.filter(d=>Array.isArray(d.layout_ids)?d.layout_ids.includes(id):
+  d.id===id||d.bindings?.some(b=>b.source==='xiaomi-identity'&&(b.external_id===id||/^\d+$/.test(id)&&b.external_id.split('_').pop()===id)));
+ return matches.length===1?matches[0]:undefined;
 }
 export function powerOperation(control){
  return control?.capabilities?.find(c=>['light.set','switch.set','fan.set'].includes(c.name))?.name||null;
@@ -11,11 +13,16 @@ export function powerOperation(control){
 export function directPower(device){
  return device?.controls?.length===1&&powerOperation(device.controls[0])?device.controls[0]:null;
 }
+export function inLayoutRoom(device,room){
+ if(!room)return false;
+ if(typeof room==='string')return device.room===room&&device.room_id!==null;
+ return 'room_id' in device?device.room_id===room.id:device.room===room.name;
+}
 export function roomDeviceSummary(devices,room){
  const counts={total:0,on:0,off:0,idle:0,unavailable:0,unknown:0};
  const active=new Set(['on','open','opening','closing','cool','heat','heat_cool','dry','fan_only','playing','buffering','cleaning']);
  const inactive=new Set(['off','closed']);
- for(const device of devices.filter(d=>d.room===room)){
+ for(const device of devices.filter(d=>inLayoutRoom(d,room))){
   counts.total++;const controls=device.controls||[];
   if(device.available===false||controls.length&&controls.every(c=>c.available===false)){counts.unavailable++;continue;}
   const values=controls.filter(c=>c.available!==false).map(c=>c.value);
@@ -29,7 +36,7 @@ export function roomDeviceSummary(devices,room){
 }
 // Room anchors are grouped controls, not invented fixture coordinates.
 export function roomQuickControls(devices,room){
- const list=devices.filter(d=>d.room===room),result=[];
+ const list=devices.filter(d=>inLayoutRoom(d,room)),result=[];
  const lamps=list.flatMap(d=>(d.controls||[]).filter(c=>c.presentation?.emits_light&&powerOperation(c)).map(c=>({device:d,control:c})))
   .sort((a,b)=>Number(b.control.available)-Number(a.control.available)||Number(b.control.presentation.lighting_role==='main')-Number(a.control.presentation.lighting_role==='main'));
  if(lamps[0])result.push({device:lamps[0].device.id,control:lamps[0].control.id,kind:'light',name:lamps[0].control.name,on:lamps[0].control.value==='on',available:lamps[0].control.available});
@@ -67,7 +74,7 @@ export function arrangeRoomControls(items,width,height,topInset=54){
 }
 export function roomLighting(devices,room){
  const result={main:0,strip:0,downlight:0,spotlight:0,accent:0,kelvin:3000,lights:[]};let temperature=0,weight=0;
- for(const device of devices.filter(d=>d.room===room))for(const c of device.controls||[]){
+ for(const device of devices.filter(d=>inLayoutRoom(d,room)))for(const c of device.controls||[]){
   const role=c.presentation?.lighting_role;
   if(!c.available||c.value!=='on'||!c.presentation?.emits_light||!(role in result))continue;
   const raw=Number(c.attributes?.brightness),level=Number.isFinite(raw)&&c.attributes?.brightness!=null?Math.max(0,Math.min(1,raw/255)):1;

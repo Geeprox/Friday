@@ -70,14 +70,15 @@ def web():
     async def run():
         profile=os.environ.get('FRIDAY_CONTAINER_PROFILE','simulator')
         if profile=='household':
-            from homeplane.ha_configured import build
+            from homeplane.miloco_devices import MilocoDevices
+            from homeplane.miloco_home import MilocoHome
             from homeplane.settings import SettingsService
             from homeplane.people import PeopleCatalog
             state=ROOT/'data/household'
-            if not (state/'use-ha-source').is_file():raise RuntimeError('household_source_not_imported')
-            settings_service=SettingsService(state/'settings.json')
-            adapter=await build(settings_service.path)
-            # 在同一事件循环恢复已授权来源；连接失败不退回模拟家庭。
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            settings_service=SettingsService(state/'settings.json', token_path=ROOT/'data/miloco/config.json')
+            adapter=MilocoHome(MilocoDevices(settings_service))
+            # 入口只接受当前选用的家庭，用户可以通过本机设置恢复米家登录。
             people=PeopleCatalog(sqlite3.connect(state/'people.sqlite',check_same_thread=False))
             app=create_app(adapter,db_path=state/'traces.sqlite',settings_service=settings_service,
                 people_catalog=people,background_enabled=True,console_port=8740)
@@ -94,9 +95,10 @@ def health():
     with opener.open('http://127.0.0.1:8740/api/doctor',timeout=4) as response:
         if response.status!=200:raise RuntimeError('friday_unavailable')
         doctor=json.loads(response.read(32768))
-        expected='ha-read-only' if os.environ.get('FRIDAY_CONTAINER_PROFILE')=='household' else 'simulator'
+        expected='miloco' if os.environ.get('FRIDAY_CONTAINER_PROFILE')=='household' else 'simulator'
         if doctor.get('mode')!=expected:raise RuntimeError('unexpected_friday_mode')
-        if expected=='ha-read-only' and doctor.get('ha_ingress',{}).get('transport')!='online':raise RuntimeError('ha_offline')
+        if expected=='miloco' and (doctor.get('miloco_ingress') or {}).get('transport')!='online':
+            raise RuntimeError('miloco_offline')
     url=URL_FILE.read_text().strip();base,token=url.split('/#',1)
     request=urllib.request.Request(base+'/api/status',headers={'Authorization':'Bearer '+token})
     with opener.open(request,timeout=4) as response:

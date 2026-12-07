@@ -64,9 +64,10 @@ async function harness(initial=view(),localCredentials=false){
   const helpers=source.slice(source.indexOf('const $ ='),source.indexOf('const qualityNames'));
   const field=source.slice(source.indexOf('function settingsField('),source.indexOf('function settingsSection('));
   const button=source.match(/^function button\(.*$/m)[0];
-  const begin=source.indexOf('function renderNASConnection('),end=source.indexOf('\nasync function refreshHaStatus',begin);
+  const begin=source.indexOf('function renderNASConnection('),end=source.indexOf('\n}',begin);
+  assert(begin>=0&&end>begin,'NAS settings renderer is present');
   vm.runInContext(fs.readFileSync(require('node:path').join(require('node:path').dirname(process.argv[2]),'copy-layout.js'),'utf8'),context);
-  vm.runInContext("const copyName=FridayCopyLayout.name,withCopy=FridayCopyLayout.withCopy,copyLayout=FridayCopyLayout;\n"+helpers+'\n'+field+'\n'+button+'\nlet nasConnectionDraft=null,nasConnectionDraftGeneration=null,nasConnectionRefresh=null;\n'+source.slice(begin,end),context);
+  vm.runInContext("const copyName=FridayCopyLayout.name,withCopy=FridayCopyLayout.withCopy,copyLayout=FridayCopyLayout;\n"+helpers+'\n'+field+'\n'+button+'\nlet nasConnectionDraft=null,nasConnectionDraftGeneration=null,nasConnectionRefresh=null;\n'+source.slice(begin,end+2),context);
   let root;
   const render=()=>{if(root)root.alive=false;root=new Element('section');root.ownerDocument=document;body.replaceChildren(root);context.renderNASConnection(root);return root;};
   render();await tick();

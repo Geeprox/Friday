@@ -52,6 +52,7 @@ def macos_service(private, monkeypatch):
     python.parent.mkdir(parents=True)
     python.touch()
     monkeypatch.setattr("homeplane.geek_service.ROOT", root)
+    monkeypatch.setattr("homeplane.geek_service.BUNDLE", root / "dist/FridayGeekConnector.app")
     monkeypatch.setattr('homeplane.geek_service.platform', SimpleNamespace(system=lambda: 'Darwin'))
 
 

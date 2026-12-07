@@ -5,6 +5,7 @@ missing; membership does not create a point in the floor plan.
 """
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -52,26 +53,64 @@ def load(path: Path, layout) -> Membership | None:
     return value
 
 
-def project(devices: list[dict], layout, membership: Membership | None) -> list[dict]:
+def _device_layout(device, layout, membership, scope, legacy_ids):
+    bindings = {b['source']: b['external_id'] for b in device.get('bindings', [])}
+    native = bindings.get('miloco-device')
+    owner = layout.source.get('miloco_scope')
+    identities = {device.get('layout_device_id', device['id'])}
+    references = {f"friday:{device['id']}"}
+    if owner and owner != scope:
+        return set(), set(), None, False
+    if native is None:
+        if scope and not owner:
+            return identities, set(), None, False
+        identities.update(b['external_id'] for b in device.get('bindings', []))
+        if old := bindings.get('xiaomi-identity'):
+            region, _, did = old.partition('_')
+            if len(region) == 2 and region.isalpha() and did:
+                identities.add(did)
+        references.update(f"{b['source']}:{b['external_id']}" for b in device.get('bindings', []))
+        return identities, references, None, True
+
+    same_home = membership is not None and membership.home_id == bindings.get('miloco-home')
+    if not owner and membership and not same_home:
+        return set(), set(), None, False
+    if owner or same_home:
+        identities.update((native, device['id']))
+        if same_home:
+            references.add('miloco-device:' + native)
+            regional_ids = legacy_ids.get(native, ())
+            if len(regional_ids) == 1:
+                regional = regional_ids[0]
+                references.add('xiaomi-identity:' + regional)
+                identities.add(regional)
+        return identities, references if same_home else set(), bindings.get('miloco-room'), False
+    return identities, references, None, False
+
+
+def project(devices: list[dict], layout, membership: Membership | None, *, scope=None) -> list[dict]:
     if layout is None:
         return devices
     rooms = {r.id: r for r in layout.rooms}
-    located = {p.id: p.room_id for p in [*layout.devices, *layout.unplaced_devices]
-               if p.room_id in rooms}
+    located = {p.id: p.room_id for p in [*layout.devices, *layout.unplaced_devices] if p.room_id in rooms}
+    legacy_ids = {}
+    for key in membership.device_rooms if membership else ():
+        if key.startswith('xiaomi-identity:'):
+            identity = key.removeprefix('xiaomi-identity:')
+            region, _, did = identity.partition('_')
+            if did and len(region) == 2 and region.isalpha():
+                legacy_ids.setdefault(did, []).append(identity)
+    matches = [_device_layout(device, layout, membership, scope, legacy_ids) for device in devices]
+    counts = Counter(identity for ids, *_ in matches for identity in ids)
     result = []
-    for device in devices:
-        bindings = device.get('bindings', [])
-        identities = [device['id'], *[b['external_id'] for b in bindings]]
+    for device, (ids, references, registered_room, use_labels) in zip(devices, matches):
+        identities = {k for k in ids if counts[k] == 1}
         placed = {located[key] for key in identities if key in located}
-        imported = {membership.device_rooms[key] for key in [f'friday:{device["id"]}',
-                    *[f'{b["source"]}:{b["external_id"]}' for b in bindings]]
-                    if membership and key in membership.device_rooms}
-        candidates = placed or imported
-        # Exact unique labels cover non-Mi Home sources assigned to the same
-        # imported room. Prefix/suffix and fuzzy names are deliberately refused.
-        if not candidates:
+        imported = {membership.device_rooms[key] for key in references if membership and key in membership.device_rooms}
+        candidates = placed or imported or ({registered_room} if registered_room in rooms else set())
+        if not candidates and use_labels:
             candidates = {r.id for r in layout.rooms if r.name == device['room']}
         room_id = next(iter(candidates)) if len(candidates) == 1 else None
-        result.append(dict(device, source_room=device['room'], room_id=room_id,
+        result.append(dict(device, source_room=device['room'], room_id=room_id, layout_ids=sorted(identities),
                            room=rooms[room_id].name if room_id else device['room']))
     return result

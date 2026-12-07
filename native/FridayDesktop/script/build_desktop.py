@@ -174,7 +174,7 @@ def package(args, destination, records, area):
     try:
         sdk_root, sdk_records = frozen_sdk_input(args, records)
         state['sdk_input'] = {'path': str(sdk_root), 'records': sdk_records}
-        run([str(args.python), '-I', '-B', '-c', 'import fastapi, httpx, pydantic, zeroconf, websockets'])
+        run([str(args.python), '-I', '-B', '-c', 'import fastapi, httpx, pydantic, websockets'])
         command = ['xcrun', 'swift', 'build', '--package-path', str(NATIVE),
                    '--scratch-path', str(area/'swift-build'), '--cache-path', str(area/'swift-cache'),
                    '--config-path', str(area/'swift-config'), '--security-path', str(area/'swift-security'),

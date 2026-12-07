@@ -23,12 +23,25 @@
             "fan.set",
             "fan.percentage",
             "climate.mode",
+            "climate.power",
             "climate.temperature",
+            "climate.fan_mode",
+            "light.color_temperature",
             "cover.position",
+            "cover.tilt",
             "cover.state",
             "lock.set",
             "number.value",
-            "select.option"
+            "select.option",
+            "media_player.power",
+            "media_player.volume",
+            "media_player.mute",
+            "media_player.playback",
+            "humidifier.power",
+            "humidifier.humidity",
+            "humidifier.mode",
+            "water_heater.power",
+            "water_heater.mode"
           ],
           "title": "Operation",
           "type": "string"
@@ -122,12 +135,25 @@
             "fan.set",
             "fan.percentage",
             "climate.mode",
+            "climate.power",
             "climate.temperature",
+            "climate.fan_mode",
+            "light.color_temperature",
             "cover.position",
+            "cover.tilt",
             "cover.state",
             "lock.set",
             "number.value",
-            "select.option"
+            "select.option",
+            "media_player.power",
+            "media_player.volume",
+            "media_player.mute",
+            "media_player.playback",
+            "humidifier.power",
+            "humidifier.humidity",
+            "humidifier.mode",
+            "water_heater.power",
+            "water_heater.mode"
           ],
           "title": "Operation",
           "type": "string"
@@ -192,6 +218,19 @@
         "source": {
           "title": "Source",
           "type": "string"
+        },
+        "source_context": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Context"
         },
         "kind": {
           "enum": [
@@ -447,7 +486,9 @@
       "default": "ha-scoped-light",
       "enum": [
         "ha-scoped-light",
-        "ha-scoped-device"
+        "ha-scoped-device",
+        "miloco-scoped-device",
+        "unavailable"
       ],
       "title": "Route",
       "type": "string"

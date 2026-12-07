@@ -307,7 +307,7 @@ function navigationFixture(){
  const entries=[],location={hash:'#home'},history={replaceState(_state,_unused,hash){location.hash=hash;},pushState(_state,_unused,hash){entries.push(hash);location.hash=hash;}};
  let disposed=0;
  const context=vm.createContext({location,history,URLSearchParams,pages:['Home','Safety','Devices','Settings','Activity'],page:'Home',pageRefresh:null,requestedSafetyEvent:null,requestedRecordingCamera:null,
-  archiveVersion:0,archiveSetupVersion:0,lastTrace:null,stopArchivePlayer(){},render(){},refreshHaStatus(){},$:()=>null,
+  archiveVersion:0,archiveSetupVersion:0,lastTrace:null,stopArchivePlayer(){},render(){},refreshMilocoStatus(){},$:()=>null,
   experiencePage:'Home',experienceView:{selectEvent:id=>selected.push(id),dispose(){disposed++;}}});
  vm.runInContext(routes,context);return{context,location,selected,entries,disposed:()=>disposed};
 }

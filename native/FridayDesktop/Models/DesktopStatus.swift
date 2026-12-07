@@ -93,94 +93,18 @@ struct ARLStatus: Decodable {
     }
 }
 
-struct HAHTTPRead: Decodable {
-    var status: Int
-}
-
-struct HAFailureEvidence: Decodable {
-    var httpReads: [HAHTTPRead]
-}
-
 struct DesktopStatus: Decodable {
-    var service: String
     var connection: String
-    var failure: String?
-    var failureEvidence: HAFailureEvidence?
-    var authorizationRevision: String?
     var source: String
-    var entityCount: Int
     var deviceWrites: String
     var simulated: Bool
     var pid: Int32
-    var configurationAvailable: Bool
-    var credentialAvailable: Bool
-    var networkHost: String?
-    var networkPort: UInt16
     var arl: ARLStatus
-    var lifetime: String? = nil
+    var lifetime: String?
+
+    var homeReadable: Bool { connection == "connected" }
 }
 
 enum ServicePhase: String {
     case stopped, starting, running, stopping, failed
-}
-
-// Shared presentation consumed by the actual views and the finite native probe.
-struct HomeConnectionPresentation {
-    let status: DesktopStatus?
-    let readable: Bool
-    let phase: ServicePhase
-    var unknown: Bool { phase == .running && !readable }
-    var failure: String? { readable ? status?.failure : nil }
-    var retainsConsole: Bool { phase == .running && status?.connection == "connected" }
-    var needsAuthorization: Bool { failure == "ha_authorization_rejected" }
-    var header: String {
-        if unknown { return "连接状态待核对" }
-        if status?.connection == "connected" { return "家庭已连接" }
-        return needsAuthorization ? "需要授权" : "家庭未连接"
-    }
-    var headerDetail: String? {
-        if unknown { return "历史家庭状态不能证明当前连接。" }
-        if let report = status, report.connection == "connected" {
-            if report.deviceWrites == "scoped" {
-                return "家庭已连接 · 家居按授权控制 · \(report.entityCount) 个设备条目"
-            }
-            return "请核对连接状态与使用范围。家庭已连接 · 只读 · \(report.entityCount) 个设备条目"
-        }
-        return needsAuthorization ? "家庭连接需要重新授权" : nil
-    }
-    var title: String {
-        if unknown { return "连接状态待核对" }
-        if needsAuthorization { return "需要重新授权 Home Assistant" }
-        switch failure {
-        case "ha_unreachable": return "无法连接 Home Assistant"
-        case "ha_read_timeout": return "读取超时"
-        case "subscription_disconnected": return "家庭状态同步已中断"
-        case nil: return "连接已有家庭"
-        default: return "暂时无法读取家庭状态"
-        }
-    }
-    var titleDetail: String? {
-        if needsAuthorization { return "请核对权限与本次操作范围。" }
-        return failure == "ha_read_timeout" ? "家庭状态读取超时" : nil
-    }
-    var detail: String {
-        if unknown { return "当前连接状态暂不可读取，历史家庭状态不能证明当前连接。" }
-        if needsAuthorization {
-            let code = status?.failureEvidence?.httpReads.first(where: { [401, 403].contains($0.status) })?.status
-            return code.map { "Home Assistant 拒绝了现有授权（HTTP \($0)）。" }
-                ?? "家庭授权暂不可用，请重新登录并确认授权。"
-        }
-        switch failure {
-        case "ha_unreachable": return "请检查 Home Assistant 是否在线，以及 Friday 的本地网络权限。"
-        case "ha_read_timeout": return "网关没有及时响应。请稍后重新读取。"
-        case "subscription_disconnected": return "家庭状态更新出现缺口，历史读数不能代表当前状态。请重新读取；设备操作仍未启用。"
-        case nil: return "读取你已配置的家庭网关，查看家庭状态。"
-        default: return "连接检查未通过。请重新读取，或查看本机运行记录。"
-        }
-    }
-}
-
-struct ServiceRequestContext: Equatable {
-    let lifecycle: UInt64
-    let request: UInt64
 }

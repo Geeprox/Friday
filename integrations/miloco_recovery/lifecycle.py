@@ -23,7 +23,7 @@ BASE = (
     if MAC
     else Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "friday/miloco-components"
 )
-FILES = ("install.py", "friday_auth_recovery.py", "lifecycle.py")
+FILES = ("install.py", "friday_auth_recovery.py", "friday_device_changes.py", "lifecycle.py")
 PROFILE_KEYS = ("MILOCO_RUNTIME_ENV", "MILOCO_HOME")
 
 

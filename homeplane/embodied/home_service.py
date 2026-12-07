@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 
 import numpy as np
+import httpx
 
 from homeplane.embodied import bridge
 from homeplane.embodied.camera_audio import MAX_AGE as CAMERA_INPUT_MAX_AGE
@@ -18,7 +19,7 @@ from homeplane.embodied.household import basic_command
 from homeplane.embodied.intent import address, parse_plan, utterance_focus
 from homeplane.embodied.local_intent import household_plan
 from homeplane.embodied.paths import DATA, PRIVATE, PYTHON
-from homeplane.embodied.smart_home import Attention, Curtain, WindowGesture
+from homeplane.embodied.smart_home import Attention, WindowGesture
 from homeplane.embodied.speech import Speaker
 from homeplane.embodied.voice_activity import VoiceActivity
 from homeplane.embodied.voice_preferences import read_preferences
@@ -52,7 +53,8 @@ def voice_command_outcome(receipt):
 
 
 class HomeService:
-    def __init__(self, camera_id=None, voice_provider=None, *, voice_preferences=None, voice_routing=None):
+    def __init__(self, camera_id=None, voice_provider=None, *, voice_preferences=None, voice_routing=None,
+                 show_cover=None):
         self.camera_id = camera_id
         self.voice_provider = voice_provider
         self.voice_routing = voice_routing
@@ -61,7 +63,9 @@ class HomeService:
         self.runtime_log = RuntimeLog(DATA / "logs")
         self.enabled = False
         self.armed = False
-        self.curtain = Curtain()
+        self.show_cover = show_cover
+        self.cover_state = {"status": "unavailable", "position": None}
+        self.cover_read_at = None
         self.gesture = WindowGesture()
         self.attention = Attention()
         self.voice_process = None if voice_provider else VoiceProcess(
@@ -127,7 +131,9 @@ class HomeService:
             'audio_input': audio_input,
             "enabled": self.enabled and self.armed,
             "owner_track": self.owner,
-            "curtain": dict(self.curtain.state),
+            "curtain": dict(self.cover_state) if (self.armed and self.cover_read_at is not None
+                and self.show_cover and self.show_cover() and time.monotonic() - self.cover_read_at < 16)
+                else {"status": "unavailable", "position": None},
             "attention": list(self.attention.public),
             "window_gesture": dict(self.gesture.public),
             "speaker": dict(self.speaker.state),
@@ -168,7 +174,7 @@ class HomeService:
 
     async def enable(self):
         self.armed = True
-        if not self.enabled and self.voice_provider is None:
+        if not self.enabled and self.show_cover:
             self.poller = asyncio.create_task(self.poll_curtain())
         self.enabled = True
         self.state['enabled'] = True
@@ -182,16 +188,17 @@ class HomeService:
         self.refresh_voice()
 
     async def poll_curtain(self):
-        try:
-            await self.curtain.connect()
-            while True:
+        while True:
+            if self.armed and self.show_cover():
+                try:
+                    self.cover_state = await bridge.cover_status(self.camera_id)
+                    self.cover_read_at = time.monotonic()
+                except (httpx.HTTPError, OSError, ValueError, KeyError):
+                    self.cover_read_at = None
                 await asyncio.sleep(12)
-                if not self.curtain.busy:
-                    await self.curtain.read()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            self.curtain.state.update(status="unavailable", error_class=type(e).__name__)
+            else:
+                self.cover_read_at = None
+                await asyncio.sleep(1)
 
     async def request(self, op, **kwargs):
         if self.voice_provider is not None:
@@ -802,7 +809,6 @@ class HomeService:
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.voice_process:
             await self.voice_process.close()
-        await self.curtain.close()
         self.enabled = False
         self.armed = False
         self.state.update(enabled=False, voice="stopped")

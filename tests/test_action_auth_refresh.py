@@ -1,48 +1,47 @@
-import asyncio
-import time
+"""旧来源、旧授权与旧执行记录必须在任何网络 I/O 前终止。"""
+import json
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
+
 import pytest
-from tests.test_homeplane_actions import rig, plan, close
+
+from homeplane.api import create_app
+from homeplane.action_contracts import LightExecutionTrace
+from tests.test_homeplane_actions import close, plan, rig
+
+
+def test_injected_unsupported_source_is_rejected_before_any_io(tmp_path):
+    class RetiredSource:
+        snapshot = AsyncMock(side_effect=AssertionError("retired reader invoked"))
+        subscribe = AsyncMock(side_effect=AssertionError("retired stream invoked"))
+
+    old = RetiredSource()
+    with pytest.raises(ValueError, match="unsupported_household_source"):
+        create_app(old, db_path=tmp_path / "journal.sqlite", settings_path=tmp_path / "settings.json")
+    old.snapshot.assert_not_called()
+    old.subscribe.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_cached_snapshot_still_refreshes_write_grant_once(tmp_path):
- core,_,_,post,_,_,_=rig(tmp_path)
- try:
-  trace=await plan(core);snapshot=await core.snapshot()
-  core.snapshot=AsyncMock(return_value=snapshot)
-  core.adapter._token='EXPIRED-SYNTHETIC'
-  core.adapter._token_provider=AsyncMock(return_value='FRESH-SYNTHETIC')
-  result=await core.actions.execute(trace.action_id)
-  assert result.status=='reported_match' and len(post)==1
-  assert post[0].headers['Authorization']=='Bearer FRESH-SYNTHETIC'
-  core.adapter._token_provider.assert_awaited_once()
-  await core.actions.execute(trace.action_id)
-  assert len(post)==1
- finally:await close(core)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('failure',['expired','auth','gesture'])
-async def test_refresh_wait_cannot_bypass_final_dispatch_guards(tmp_path,failure):
- core,_,_,post,_,_,_=rig(tmp_path)
- try:
-  trace=await plan(core);snapshot=await core.snapshot();core.snapshot=AsyncMock(return_value=snapshot)
-  current=True
-  async def token():
-   nonlocal current
-   if failure=='auth':raise ValueError('SYNTHETIC-secret')
-   if failure=='expired':await asyncio.sleep(.05)
-   current=False
-   return 'FRESH-SYNTHETIC'
-  core.adapter._token_provider=token
-  if failure=='expired':core.actions._deadlines[trace.action_id]=time.monotonic()+.005
-  if failure=='gesture':
-   with pytest.raises(ValueError,match='dispatch_guard_rejected'):
-    await core.actions.execute(trace.action_id,dispatch_guard=lambda:current)
-  else:
-   result=await core.actions.execute(trace.action_id)
-   assert result.status==('expired' if failure=='expired' else 'rejected')
-   assert not result.real_write_attempted and 'secret' not in result.model_dump_json()
-  assert not post
- finally:await close(core)
+async def test_old_grant_and_historical_outcome_cannot_use_current_home(tmp_path, monkeypatch):
+    core, _, _, calls, _, old_grant, home = await rig(tmp_path)
+    try:
+        historical = {"enabled": True, "ha_instance": "old-home", "scope": "all_registered_devices",
+                      "ha_url": "http://retired.invalid", "operations": ["light.set"]}
+        old_grant.write_text(json.dumps(historical))
+        old_grant.chmod(0o600)
+        await home.grants(False)
+        result = await plan(core)
+        assert result.status == "rejected" and not calls and not core.actions.policy_report()["enabled"]
+        data = result.model_dump()
+        data.pop("route")
+        data.update(status="unknown_outcome", code="interrupted_send_requires_readback", real_write_attempted=True)
+        receipt = LightExecutionTrace.model_validate(data)
+        core.store.save_light_action(receipt, expected_status=result.status)
+        monkeypatch.setattr(core, "snapshot", AsyncMock(side_effect=AssertionError("history touched the home")))
+        assert (await core.actions.reconcile(receipt.action_id)) == receipt
+        assert (await core.actions.execute(receipt.action_id)) == receipt
+        assert core.store.light_action(receipt.action_id).route == "ha-scoped-light"
+        assert json.loads(old_grant.read_text()) == historical and not calls
+    finally:
+        await close(core)

@@ -11,11 +11,13 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
 from .action_contracts import DevicePlanRequest
+from .query_contracts import state_entity_id
 from .recordings import Recordings
 from .preview_request import prepare_for_viewer
 from . import home_presentation
@@ -57,11 +59,13 @@ class LayoutInput(BaseModel):
     layout: dict
     expected_revision: int | None = Field(default=None,ge=0)
     accept_device_changes: bool = False
+    expected_scope: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 class DevicePosition(BaseModel):
     model_config=ConfigDict(extra='forbid')
+    expected_scope: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     expected_revision:int=Field(ge=0)
-    device_id:str=Field(min_length=1,max_length=128)
+    device_id:str=Field(min_length=1)
     room_id:str=Field(min_length=1,max_length=128)
     position:list[float]=Field(min_length=2,max_length=2)
 
@@ -194,66 +198,79 @@ class HomeExperience:
 
     async def overview(self):
         snapshot = await self.core.snapshot()
+        scope = getattr(self.core.adapter, "scope", None) if snapshot.mode == "miloco" else None
         entities = {e.id:e for e in snapshot.entities}
-        states = {s.id:s for s in snapshot.states}
         observations = {(o.entity_id,o.capability):o for o in snapshot.observations}
         authorized = set(snapshot.action_targets)
+        control_states, control_readings = {}, {}
+        if authorized:
+            registered = entities.keys() | {e.id for e in snapshot.derived_entities}
+            for observation in observations.values():
+                if observation.entity_id in authorized:
+                    control_readings.setdefault(observation.entity_id, observation)
+            for state in {s.id:s for s in snapshot.states}.values():
+                owner = state_entity_id(state.id, registered)
+                if owner in authorized:
+                    control_states.setdefault(owner, state)
         try:
             from .embodied.paths import PRIVATE
             aliases = json.loads((PRIVATE/'device-aliases.json').read_text())
         except (OSError,ValueError):
             aliases = {}
         from .embodied.paths import configuration
-        try:camera_dids={str(c["device"]["did"]) for c in configuration()["cameras"]}
-        except (OSError,ValueError,KeyError):camera_dids=set()
+        try:camera_ids={c['id']:str(c['device']['did']) for c in configuration()['cameras']}
+        except (OSError,ValueError,KeyError):camera_ids={}
+        camera_dids=set(camera_ids.values())
+        camera_catalog={}
         devices=[]
+        native_targets = getattr(self.core.adapter, 'household_controls', {})
+        native_buttons = getattr(self.core.adapter, 'button_channels', None)
         for device in snapshot.devices:
-            if device.category == 'service' or any(b.source=='xiaomi-identity' and b.external_id.split('_')[-1] in camera_dids for b in device.bindings):
+            native_did=next((b.external_id for b in device.bindings if b.source=='miloco-device'),None)
+            if native_did in camera_dids:
+                camera_catalog[native_did]=device
+                continue
+            if device.category == 'service' or any(b.source=='xiaomi-identity' and b.external_id.partition('_')[2] in camera_dids for b in device.bindings):
                 continue
             functions=[entities[x] for x in device.function_ids if x in entities]
-            # Internal per-property HA functions are not separate household items.
+            # 同一物理设备的原生属性、服务与动作归入同一张家庭卡片。
             primary = sorted(functions, key=lambda e: {'light':0,'climate':1,'humidifier':1,'water_heater':1,'cover':2,'fan':3,'camera':4,'media_player':5,'lock':6,'sensor':7,'binary_sensor':8,'switch':9}.get(e.kind,20))
             controls=[]
-            triggers=[]
+            triggers = native_buttons(device, native_did) if scope and native_did and native_buttons else []
             readings=[]
             for e in functions:
                 binding=next((b.external_id for b in e.bindings if b.source=='ha'),'')
                 alias=aliases.get(binding,{})
-                channel=getattr(self.core.adapter,'_switch_channels',{}).get(binding,{})
-                if e.kind=='event' and getattr(self.core.adapter,'_control_attributes',{}).get(binding,{}).get('device_class')=='button' and not any(f.kind in {'switch','light','climate','fan','cover','humidifier','water_heater'} for f in functions):
-                    triggers.append(dict(id=e.id,name=control_name(e.name,device.name),role='event',basis='ha_event_button',mode=None,mode_entity=None))
-                if e.kind=='switch' and channel.get('role') in {'wireless','unknown'}:
-                    triggers.append(dict(id=e.id,name=control_name(e.name,device.name),role=channel['role'],mode=channel.get('mode'),basis=channel.get('basis'),mode_entity=channel.get('mode_entity')))
                 caps=[c.model_dump(mode='json') for c in e.capabilities if c.access=='write' and c.support=='supported' and c.name in {'humidifier.power','humidifier.humidity','humidifier.mode','water_heater.power','water_heater.mode','light.set','light.color_temperature','switch.set','fan.set','fan.percentage','climate.mode','climate.power','climate.temperature','climate.fan_mode','cover.position','cover.tilt','cover.state','lock.set','media_player.power','media_player.volume','media_player.mute','media_player.playback'}] if e.id in authorized else []
-                if not home_presentation.household_function(e,alias,functions):caps=[]
+                native = native_targets.get(e.id)
+                if native is None and not home_presentation.household_function(e,alias,functions):caps=[]
                 if caps:
-                    attrs=getattr(self.core.adapter,'_control_attributes',{}).get(binding,{})
-                    o=next((v for (id,_),v in observations.items() if id==e.id),None)
-                    state=next((s for id,s in states.items() if id.startswith(e.id+':')),None)
+                    attrs=native.attributes() if native else {}
+                    o=control_readings.get(e.id)
+                    state=control_states.get(e.id)
                     controls.append(dict(id=e.id,name=alias.get('name') or control_name(e.name,device.name),
                         kind=alias.get('kind')or e.kind,capabilities=caps,state_version=e.state_version,
-                        value=o.value if o else None,available=bool(o and o.transport_health=='online' and o.value not in (None,'unknown','unavailable')),
+                        value=o.value if o else None,available=native.online if native else bool(o and o.transport_health=='online' and o.value not in (None,'unknown','unavailable')),
                         quality=state.quality if state else 'unknown',
-                        attributes={k:attrs[k]for k in ('brightness','color_temp_kelvin','color_temp','temperature','current_temperature','current_position','current_tilt_position','percentage','hvac_modes','fan_modes','fan_mode','hvac_action','unit_of_measurement','volume_level','is_volume_muted','media_title','source','humidity','current_humidity','mode','operation_mode','operation_list')if k in attrs}))
+                        attributes={k:attrs[k]for k in ('brightness','color_temp_kelvin','color_temp','temperature','current_temperature','current_position','current_tilt_position','position_semantics','feedback_quality','requested_position','percentage','hvac_modes','fan_modes','fan_mode','hvac_action','unit_of_measurement','volume_level','is_volume_muted','media_title','source','humidity','current_humidity','mode','operation_mode','operation_list')if k in attrs}))
+                native_iid = next((b.external_id for b in e.bindings if b.source == 'miloco-iid'), '') if scope else ''
+                native_reading = native_iid and e.kind == 'sensor'
+                push_only = native_iid.startswith('prop.') and all(c.access != 'read' for c in e.capabilities)
                 for cap in e.capabilities:
-                    if cap.access!='read' or cap.name not in ('temperature','humidity','sensor.state','binary_sensor.state','media_player.state'):
+                    passive = push_only and cap.access == 'event'
+                    if not passive and (cap.access != 'read' or (not native_reading and cap.name not in
+                            ('temperature','humidity','sensor.state','binary_sensor.state','media_player.state'))):
                         continue
                     o=observations.get((e.id,cap.name))
                     if o:
-                        attrs=getattr(self.core.adapter,'_control_attributes',{}).get(binding,{})
                         value=o.value
-                        if attrs.get('device_class')=='enum':value={'Fully':'充足','Low':'偏低','Exhausted':'已耗尽','Keep-warming':'保温中','Heat':'加热中'}.get(value,value)
                         available=o.transport_health=='online' and value not in (None,'unknown','unavailable')
                         if not isinstance(value, (str, int, float, bool, type(None))):continue
                         if isinstance(value,str) and (len(value)>128 or value.lstrip().startswith(('[','{','http:','https:'))):continue
                         if any(word in e.name for word in ('ui支持控制的品类','搭配appconfig','接入设备列表','外部 IP')):continue
-                        device_class=attrs.get('device_class')
+                        device_class=None
                         if e.kind=='binary_sensor' and value in ('on','off'):
-                            labels={'moisture':('未检测到漏水','检测到漏水'),'motion':('无人移动','检测到移动'),
-                                    'occupancy':('无人','有人'),'door':('已关闭','已打开'),'opening':('已关闭','已打开'),
-                                    'smoke':('正常','检测到烟雾'),'connectivity':('离线','在线')}
-                            pair=labels.get(device_class,('未触发','已触发'))
-                            value=pair[value=='on']
+                            value='已触发' if value=='on' else '未触发'
                         label=re.sub(r'[（(].*?[）)]','',e.name.rsplit(' ',1)[-1]).strip() or e.name
                         # 播放器状态是只读观测，不以音量或播放控制授权为显示条件。
                         if cap.name=='media_player.state':
@@ -261,11 +278,15 @@ class HomeExperience:
                             value={'idle':'待机','playing':'正在播放','paused':'已暂停','buffering':'正在缓冲',
                                    'off':'已关闭','on':'已开启','standby':'待机'}.get(value,value)
                             device_class='media_player'
+                        basis = 'reported'
+                        if passive:
+                            basis = o.ingest_source.removeprefix('miloco:') if o.source_reported_at else 'awaiting_report'
                         readings.append(dict(id=e.id,name=label,value=value if available else None,available=available,
-                            unit=o.unit,device_class=device_class,reported_at=o.integration_written_at,
-                            measured_at=o.measured_at,basis='reported',transport=o.transport_health))
+                            unit=o.unit,device_class=device_class,reported_at=o.source_reported_at or o.integration_written_at,
+                            measured_at=o.measured_at,basis=basis,transport=o.transport_health))
             kind=controls[0]['kind'] if controls else ('lock' if '门锁' in device.name else primary[0].kind if primary else device.kind)
-            if triggers:kind='switch' if controls else 'trigger'
+            if triggers and not controls:
+                kind = next((f.kind for f in primary if f.id in native_targets and f.kind != 'switch'), 'trigger')
             if not triggers and not controls and readings and kind in {'light','switch'}:
                 kind='binary_sensor' if all(e.kind=='binary_sensor' for e in functions if e.kind in {'sensor','binary_sensor'}) else 'sensor'
             if kind=='camera':
@@ -277,29 +298,15 @@ class HomeExperience:
                 name=controls[0]['name']
             known=[observations[(e.id,c.name)] for e in functions for c in e.capabilities
                    if c.access=='read' and (e.id,c.name) in observations]
-            available=any(o.transport_health=='online' and o.value not in (None,'unknown','unavailable') for o in known)
+            available=(any(o.transport_health=='online' and o.value not in (None,'unknown','unavailable') for o in known)
+                       or any(r['available'] for r in readings))
+            if native_did and scope and kind == 'trigger' and triggers:
+                # 纯按键可能只发事件；以本轮目录的在线回报判断，不依赖电量等可读属性。
+                available = not any(reason in device.limitations for reason in
+                                    ('miloco_device_offline', 'miloco_device_availability_unknown'))
             devices.append(dict(id=device.id,name=name,room=room_name(device.room),kind=kind,controls=controls,
                 readings=readings,triggers=triggers,available=available,bindings=[b.model_dump(mode='json')for b in device.bindings]))
         devices.sort(key=lambda d: ({'light':0,'cover':1,'climate':2,'camera':3,'sensor':4,'binary_sensor':5,'media_player':6}.get(d['kind'],9),d['room'],d['name']))
-        from .embodied.miot_spec import optional_cover
-        cover = optional_cover() if self.embodied.configured() else None
-        if cover:
-            # One registered DID has one household card. The explicitly imported
-            # binding owns its semantics, including unreliable slat feedback;
-            # a later HA device sync must not introduce a second travel slider.
-            identity='cn_'+str(cover['did'])
-            devices=[d for d in devices if not any(b.get('source')=='xiaomi-identity' and b.get('external_id')==identity for b in d.get('bindings',[]))]
-            from .embodied.miot_spec import cover_revision
-            try:readback=await self.embodied.miot_cover('read',None)
-            except (OSError,ValueError,TimeoutError):readback={}
-            available=readback.get('fault')==0 and readback.get('status')not in {'unavailable','connecting'}
-            unreliable=cover.get('feedback_quality')=='unreliable'
-            devices.append(dict(id='friday:configured-cover',name=cover['name'],room=cover['room'],kind='cover',readings=[],available=available,
-                bindings=[dict(source='xiaomi-identity',external_id='cn_'+str(cover['did']))],
-                controls=[dict(id='friday:configured-cover',name=cover['name'],kind='cover',state_version=cover_revision(cover),
-                    value='unconfirmed' if unreliable else 'closed' if readback.get('position')==0 else 'open',available=available,quality='unknown' if unreliable else 'reported',
-                    attributes=dict(current_position=None if unreliable else readback.get('position'),position_semantics=cover.get('position_semantics','travel'),feedback_quality=cover.get('feedback_quality','reported')),
-                    capabilities=[dict(name='cover.position',minimum=0,maximum=100,step=1,unit='%'),dict(name='cover.state',choices=['open','closed','stopped'])] if self.core.actions.policy_report().get('enabled') else [])]))
         cameras=self.embodied.cameras()
         camera_sessions={}
         if cameras and callable(getattr(self.embodied,'status',None)):
@@ -311,7 +318,14 @@ class HomeExperience:
                     camera_sessions={c['id']:'paused' for c in cameras}
             except (OSError,ValueError,KeyError):pass
         for camera in cameras:
-            devices.append(dict(id=camera['id'],name=camera['name'],room=room_name(camera['room']),kind='camera',controls=[],readings=[],camera=camera,camera_state=camera_sessions.get(camera['id'],'unknown'),bindings=[dict(source='xiaomi-identity',external_id='cn_'+str(next(c['device']['did']for c in configuration()['cameras']if c['id']==camera['id'])))]))
+            did=camera_ids.get(camera['id'])
+            native=camera_catalog.get(did)
+            bindings=[b.model_dump(mode='json') for b in native.bindings] if native else []
+            if did and not native:
+                bindings.append(dict(source='xiaomi-identity',external_id='cn_'+did))
+            devices.append(dict(id=camera['id'],name=camera['name'],room=room_name(camera['room']),kind='camera',
+                                controls=[],readings=[],camera=camera,camera_state=camera_sessions.get(camera['id'],'unknown'),
+                                bindings=bindings,layout_device_id=native.id if native else camera['id']))
         try: profile=home_presentation.load()
         except (OSError,ValueError): profile=home_presentation.Profile()
         devices=[home_presentation.project(d,profile) for d in devices]
@@ -319,11 +333,14 @@ class HomeExperience:
         from .home_layout import LayoutStore
         try:
             layout=LayoutStore(PRIVATE/'home-layout.json').current()
+        except (OSError,ValueError):
+            layout=None
+        try:
             membership=home_spatial.load(PRIVATE/'home-room-membership.json',layout)
         except (OSError,ValueError):
-            layout,membership=None,None
-        devices=home_spatial.project(devices,layout,membership)
-        return dict(home_name=HOME_NAME,devices=devices,preferences=self.preferences,presentation=profile.model_dump(),
+            membership=None
+        devices=home_spatial.project(devices,layout,membership,scope=scope)
+        return dict(home_name=HOME_NAME,devices=devices,layout_scope=scope,preferences=self.preferences,presentation=profile.model_dump(),
                     rooms=sorted({d['room']for d in devices if d['room']!='其他'} | {r.name for r in layout.rooms} if layout else {d['room']for d in devices if d['room']!='其他'}),
                     connected=self.connection_health().get('transport')=='online',
                     generated_at=snapshot.generated_at,simulated=snapshot.mode=='simulator',
@@ -344,6 +361,7 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
     from .embodied.household import DeviceCommands
     device_commands=DeviceCommands(core,lock,embodied)
     from .home_layout import LayoutStore,LayoutError,normalize_layout
+    from .miloco_home import MilocoHome
     from .embodied.paths import PRIVATE
     layout_store=LayoutStore(PRIVATE/'home-layout.json')
 
@@ -376,15 +394,51 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         try:return layout_store.current()
         except (OSError,ValueError):raise HTTPException(409,detail='layout_unavailable')from None
 
+    def selected_scope():
+        return core.adapter.scope if isinstance(core.adapter, MilocoHome) else None
+
+    async def scoped_layout(request):
+        from .home_spatial import load
+        layout = normalize_layout(request.layout)
+        scope = legacy_floor = None
+        adapter = core.adapter
+        if isinstance(adapter, MilocoHome):
+            # 导入只需要家庭目录，无需逐设备读取全部属性。
+            try:
+                catalog = await adapter.service.catalog()
+            except (OSError, ValueError):
+                raise HTTPException(503, detail='layout_home_unavailable') from None
+            scope = catalog['scope']
+            if core.adapter is not adapter or not scope or layout.source.get('miloco_scope', scope) != scope:
+                raise LayoutError('layout_home_changed')
+            layout.source['miloco_scope'] = scope
+            try:
+                membership = load(PRIVATE/'home-room-membership.json', layout)
+            except (OSError, ValueError):
+                membership = None
+            if membership and membership.home_id == catalog['home_id']:
+                legacy_floor = membership.floor_id
+        if 'expected_scope' in request.model_fields_set and scope != request.expected_scope:
+            raise LayoutError('layout_home_changed')
+        return layout, scope, legacy_floor
+
     @router.post('/layout/preview')
     async def layout_preview(request:LayoutInput):
-        try:return layout_store.preview(request.layout)
+        try:
+            layout,scope,legacy_floor=await scoped_layout(request)
+            return {**layout_store.preview(layout,legacy_floor=legacy_floor), 'expected_scope': scope}
+        except LayoutError as exc:
+            if exc.code=='layout_home_changed':raise HTTPException(409,detail=exc.code)from None
+            raise HTTPException(422,detail='layout_invalid_import')from None
         except (OSError,ValueError):raise HTTPException(422,detail='layout_invalid_import')from None
 
     @router.post('/layout/import')
     async def layout_import(request:LayoutInput):
         if request.expected_revision is None:raise HTTPException(422)
-        try:return layout_store.apply(request.layout,request.expected_revision,accept_device_changes=request.accept_device_changes)
+        try:
+            layout,_,legacy_floor=await scoped_layout(request)
+            return layout_store.apply(layout,request.expected_revision,accept_device_changes=request.accept_device_changes,
+                                      legacy_floor=legacy_floor)
         except LayoutError as exc:raise HTTPException(409,detail=exc.code)from None
         except (OSError,ValueError):raise HTTPException(422,detail='layout_invalid_import')from None
 
@@ -393,12 +447,24 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         current=layout_store.current()
         if current is None:raise HTTPException(409,detail='layout_not_imported')
         snapshot=await owner.overview()
-        known={d['id'] for d in snapshot['devices']}
-        known.update(b['external_id']for d in snapshot['devices']for b in d.get('bindings',[])if b['source']=='xiaomi-identity')
-        if request.device_id not in known:raise HTTPException(422,detail='layout_device_unknown')
-        devices=[d.model_dump()for d in current.devices if d.id!=request.device_id]
-        devices.append(dict(id=request.device_id,room_id=request.room_id,position=request.position))
-        try:return layout_store.replace_devices(devices,request.expected_revision)
+        scope=selected_scope()
+        if (snapshot['layout_scope'] != scope or 'expected_scope' in request.model_fields_set and request.expected_scope != scope
+                or current.source.get('miloco_scope') and current.source['miloco_scope'] != scope):
+            raise HTTPException(409,detail='layout_home_changed')
+        matches=[]
+        for d in snapshot['devices']:
+            ids=set(d.get('layout_ids', ()))
+            native=next((b['external_id'] for b in d.get('bindings', ()) if b['source']=='miloco-device'), None)
+            if ids and (request.device_id in ids or native is not None and request.device_id in {native,d['id']}):
+                matches.append((d, ids, native))
+        if len(matches)!=1:raise HTTPException(422,detail='layout_device_unknown')
+        d,ids,native=matches[0]
+        # 原生设备的手动位置始终保存家庭范围内的稳定 ID，同时替换同一设备的旧位置。
+        identity=d.get('layout_device_id',d['id']) if native is not None else request.device_id
+        aliases=ids | {request.device_id}
+        devices=[p.model_dump() for p in current.devices if p.id not in aliases]
+        devices.append(dict(id=identity,room_id=request.room_id,position=request.position))
+        try:return layout_store.replace_devices(devices,request.expected_revision,replaced_ids=aliases)
         except LayoutError as exc:raise HTTPException(409,detail=exc.code)from None
         except (OSError,ValueError):raise HTTPException(422,detail='layout_invalid_position')from None
 
@@ -423,7 +489,12 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
 
     @router.get('/overview')
     async def overview():
-        return await owner.overview()
+        result = await owner.overview()
+        # 设备卡是有固定字段的 JSON 数据。让编码器直接写出这些行，只转换日期和自定义设置。
+        for key in ('preferences', 'presentation'):
+            result[key] = jsonable_encoder(result[key])
+        return Response(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
+                                   default=jsonable_encoder), media_type='application/json')
 
     @router.post('/preferences')
     async def preferences(edit:Preferences):
@@ -435,15 +506,6 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
     @router.post('/control')
     async def control(request:Control):
         await runtime.hold_for_manual()
-        if request.target=='friday:configured-cover':
-            from .embodied.miot_spec import optional_cover,cover_revision
-            cover=optional_cover()
-            if cover is None or request.expected_state_version!=cover_revision(cover):raise HTTPException(409,detail='cover_binding_changed')
-            if request.operation=='cover.position' and set(request.desired)=={'position'} and type(request.desired['position'])is int and 0<=request.desired['position']<=100:action='position:'+str(request.desired['position'])
-            elif request.operation=='cover.state' and request.desired in ({'state':'open'},{'state':'closed'},{'state':'stopped'}):action={'open':'open','closed':'close','stopped':'stop'}[request.desired['state']]
-            else:raise HTTPException(422,detail='unsupported_curtain_parameters')
-            result=await device_commands.command(None,action,request.event_id,target=request.target)
-            return dict(status=result.get('status','unknown_outcome'),code=result.get('code','curtain_readback'),feedback_quality=cover.get('feedback_quality','reported'),result=result)
         async with lock:
             try:
                 existing=core.store.light_action(key=request.event_id)

@@ -1,17 +1,15 @@
-"""Offline system TTS and bounded playback on a configured HA speaker."""
+"""在本机离线生成语音，按选择播放这一次回复。"""
 
 import asyncio
-import re
 import secrets
 import shutil
 import sys
 import threading
 import wave
 from array import array
-from urllib.parse import urlencode
 
 from .local_child import LocalChild, owned
-from .paths import DATA, PRIVATE, configuration
+from .paths import DATA, PRIVATE
 from .speech_lifecycle import SpeechGuard, finish_cancelled
 
 _SLOTS = threading.BoundedSemaphore(1)
@@ -136,50 +134,23 @@ async def _synthesize(text, *, voice, file_format, guard):
             audio.unlink(missing_ok=True)
 
 
-async def play_media_player(ha, text, *, config=None, guard=None):
-    """Use the selected player's current volume; never queue over other media."""
-    if (PRIVATE / "voice-paused").exists():
-        return dict(status="paused")
-    config = config or configuration()
-    guard = guard or SpeechGuard(lambda: not (PRIVATE / "voice-paused").exists())
-    guard.check()
-    entity = config.get("speaker_entity")
-    if not isinstance(entity, str) or not re.fullmatch(r"media_player\.[a-z0-9_]+", entity):
-        return dict(status="unavailable")
-    before = await ha.arequest("states/" + entity, guard=guard)
-    if before.get("state") not in {"idle", "off", "paused"}:
-        return dict(status="busy")
-    if before.get("attributes", {}).get("is_volume_muted") is True:
-        return dict(status="muted")
-    audio = None
+async def play_local(text, guard):
+    command = "/usr/bin/afplay" if SPEECH_PLATFORM == "darwin" else shutil.which("aplay")
+    if not command:
+        return {"status": "unavailable", "reason": "speech_local_player_unavailable"}
+    audio, _ = await synthesize(text, file_format="wav", guard=guard)
+    child = LocalChild((command, str(audio)), _SLOTS)
     try:
-        audio, token = await synthesize(text, guard=guard)
-        guard.check()
-        # Another player may have started music while local speech was prepared.
-        before = await ha.arequest("states/" + entity, guard=guard)
-        if before.get("state") not in {"idle", "off", "paused"}:
-            return dict(status="busy")
-        if before.get("attributes", {}).get("is_volume_muted") is True:
-            return dict(status="muted")
-        query = urlencode(dict(k=(PRIVATE / "viewer-key").read_text().strip()))
-        url = f"http://{config['viewer_host']}:{config['viewer_port']}/audio/{token}?{query}"
-        await ha.arequest(
-            "services/media_player/play_media",
-            dict(entity_id=entity, media_content_id=url, media_content_type="audio/mp4"),
-            guard=guard,
-        )
-        started = False
-        for _ in range(40):
-            await asyncio.sleep(0.5)
-            state = await ha.arequest("states/" + entity, guard=guard)
-            started |= state.get("state") == "playing"
-            if started and state.get("state") != "playing":
-                break
-        return dict(status="accepted", playback_state_observed=started, physical_audio_confirmed=False)
+        await guard.checkpoint()
+        guard.dispatch()
+        process = await child.start()
+        completed = await process.wait() == 0
+        return {"status": "accepted" if completed else "unconfirmed", "backend_completed": completed,
+                "transport": "local", "physical_audio_verified": False}
     finally:
-        if audio is not None:
+        try:
+            await child.close()
+            if child.reaper is not None:
+                await asyncio.shield(child.reaper)
+        finally:
             audio.unlink(missing_ok=True)
-
-
-# Compatibility for existing private configurations; the transport is brand independent.
-play_jbl = play_media_player

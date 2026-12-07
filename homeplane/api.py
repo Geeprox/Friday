@@ -65,7 +65,6 @@ from .core_rule_contracts import (
 )
 from .core_rules import CoreRuleRuntime, CoreRules
 from .diagnostics import Diagnostics, DiagnosticsExportRequest, DiagnosticsPolicy, readiness
-from .discovery import HADiscovery
 from .family_media import FamilyMediaCatalog
 from .family_media.api import create_router as family_media_router
 from .file_steward import FileSteward
@@ -77,7 +76,7 @@ from .geek_background import last_attempt as geek_background_last_attempt
 from .geek_contracts import GeekInventoryView, GeekSessionView
 from .geek_session import GeekSession
 from .geek_setup import GeekSetup
-from .ha_setup import install_oauth
+from .miloco_home import MilocoHome
 from .home_flow import HomeFlow
 from .home_flow import create_router as home_flow_router
 from .measurement_settings import MeasurementSettings
@@ -131,7 +130,6 @@ def create_app(
     *,
     settings_path=None,
     settings_service=None,
-    oauth_transport=None,
     authority_path=None,
     arl_runtime=None,
     intelligence_runtime=None,
@@ -151,6 +149,7 @@ def create_app(
     people_catalog=None,
     flow_household_timezone=None,
     console_read_only=False,
+    miloco_owner_writes=False,
     ktv_owner_writes=False,
     runtime_log=None,
     embodied_service=None,
@@ -162,6 +161,8 @@ def create_app(
     console_origin = 'http://127.0.0.1' + (f':{console_port}' if console_port != 80 else '')
     localhost_authority = 'localhost' + (f':{console_port}' if console_port != 80 else '')
     adapter = adapter or Simulator()
+    if not isinstance(adapter, (MilocoHome, Simulator)):
+        raise ValueError("unsupported_household_source")
     store = TraceStore(Path(db_path or "data/homeplane/traces.sqlite"))
     core = HomeCore(adapter, store)
     diagnostics = Diagnostics(store.path)
@@ -254,7 +255,6 @@ def create_app(
         report = await geek_session.refresh()
         return {**report, "background_last_attempt": geek_background_last_attempt(geek_directory)}
 
-    discovery = HADiscovery()
     runtime = arl_runtime or ARLRuntime(
         lambda: Path(settings.config.arl_home) if settings.config.arl_home else DEFAULT_HOME,
         state_directory=lambda: settings.path.parent,
@@ -288,7 +288,6 @@ def create_app(
     from .embodied.api import create_router as embodied_router
     embodied = embodied_service or EmbodiedService()
     from .infrastructure import HouseholdInfrastructure, ServicePolicy
-    from .ha import HAReadOnlyAdapter
     async def prepare_household_interactions():
         from .embodied.paths import PRIVATE
         if (PRIVATE / 'interactions.json').exists():
@@ -300,7 +299,7 @@ def create_app(
 
     infrastructure = HouseholdInfrastructure(
         embodied, settings.path.with_name("infrastructure.json"),
-        admitted=lambda: background_enabled and isinstance(core.adapter, HAReadOnlyAdapter), people=people_catalog, prepare=prepare_household_interactions,
+        admitted=lambda: background_enabled and isinstance(core.adapter, MilocoHome), people=people_catalog, prepare=prepare_household_interactions,
     )
 
     def ingress(active, events):
@@ -311,8 +310,6 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         nonlocal nas_failure
-        from .ha import HAReadOnlyAdapter
-
         try:
             if arl_runtime is None and not isinstance(core.adapter, Simulator):
                 await runtime.start_application()
@@ -321,7 +318,7 @@ def create_app(
                     await nas.start()
                 except NASConnectionError as exc:
                     nas_failure = exc.code
-            if isinstance(core.adapter, HAReadOnlyAdapter):
+            if hasattr(core.adapter, "subscribe"):
                 active = core.adapter
                 await active.subscribe(event_sink=lambda events: ingress(active, events))
             core_rule_runtime.start()
@@ -366,6 +363,18 @@ def create_app(
             store.close()
 
     app = FastAPI(title="Home Control Plane", version="1", lifespan=lifespan)
+    from .miloco_device_api import create_router as miloco_device_router
+    def selected_miloco():
+        active = core.adapter
+        if isinstance(active, MilocoHome) and active.url == settings.miloco_origin == active.service.settings.miloco_origin:
+            return active.service
+        return None
+
+    app.include_router(miloco_device_router(
+        get_service=selected_miloco,
+        get_home=lambda: core.adapter,
+        read_only=console_read_only and not miloco_owner_writes,
+    ))
     from .intelligence.api import create_router as intelligence_api
     intelligence_router = intelligence_api(intelligence, origin=console_origin)
     app.include_router(intelligence_router)
@@ -384,7 +393,7 @@ def create_app(
         except ValueError:
             raise HTTPException(409, detail="source_conflict") from None
     app.include_router(embodied_router(embodied, core, lock, infrastructure, arl_runtime=intelligence, archive=archive,
-                                     home_flow=home_flow))
+                                     home_flow=home_flow, miloco_read_only=console_read_only and not miloco_owner_writes))
     from .werewolf_api import create_router as werewolf_router
     party_router = werewolf_router(core, lock, embodied, settings.path.parent)
     app.include_router(party_router)
@@ -406,7 +415,6 @@ def create_app(
     app.state.nas_connection = nas
     app.state.family_media = family_media
     app.state.file_steward = file_steward
-    app.state.discovery = discovery
     app.state.rules = rules
     app.state.rule_runtime = rule_runtime
     app.state.core_rules = core_rules
@@ -446,9 +454,23 @@ def create_app(
         return runtime_log.export()
 
     @app.middleware("http")
+    async def miloco_requests(request: Request, call_next):
+        path = request.url.path
+        devices = path.startswith("/api/home/miloco/")
+        settings_route = path in {"/api/settings", "/api/settings/setup"} or path.startswith("/api/settings/miloco/")
+        scenes = path in {"/api/embodied/scenes", "/api/embodied/scenes/run"}
+        if (devices or settings_route or scenes and isinstance(core.adapter, MilocoHome)) and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if request.headers.get("origin") != console_origin or str(request.base_url).rstrip("/") != console_origin:
+                return JSONResponse({"code": "unauthorized"}, status_code=403)
+        if devices or scenes:
+            # 使用与家庭切换相同的锁，晚到的请求重新解析当前来源。
+            async with lock:
+                return await call_next(request)
+        return await call_next(request)
+
+    @app.middleware("http")
     async def local_boundary(request: Request, call_next):
-        # OAuth cookies and client_id use the declared loopback origin. Canonicalize
-        # the UI alias before login instead of letting localhost start a broken flow.
+        # 统一控制台入口，使浏览器后续请求使用配置的本机来源。
         if (
             request.method == "GET"
             and request.url.path == "/"
@@ -464,8 +486,7 @@ def create_app(
         if request.method not in {"GET", "HEAD", "OPTIONS"} and origin:
             if origin != str(request.base_url).rstrip("/"):
                 return JSONResponse({"code": "unauthorized"}, status_code=403)
-        callback = request.method == "GET" and request.url.path == "/auth/ha/callback"
-        if request.headers.get("sec-fetch-site") == "cross-site" and not callback:
+        if request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse({"code": "unauthorized"}, status_code=403)
         body_limit=2*1024*1024 if request.url.path in {"/api/home/layout/preview","/api/home/layout/import"} else 16384
         if request.url.path == "/api/home/automations/catalog":
@@ -594,15 +615,13 @@ def create_app(
 
     @app.post("/api/diagnostics/export")
     async def diagnostic_export(request: DiagnosticsExportRequest):
-        from .ha import HAReadOnlyAdapter
-
         active = core.adapter
         cached = core._diagnostic_snapshot
         source = cached[1] if cached is not None and cached[0] is active else None
-        mode = "simulator" if isinstance(active, Simulator) else "ha-read-only" if isinstance(active, HAReadOnlyAdapter) else "unavailable"
-        ha = active.health() if isinstance(active, HAReadOnlyAdapter) else None
+        mode = "miloco" if isinstance(active, MilocoHome) else "simulator" if isinstance(active, Simulator) else "unavailable"
         try:
-            data = await diagnostics.export(source, mode, ha, geek_session.status())
+            health = active.health() if isinstance(active, MilocoHome) else None
+            data = await diagnostics.export(source, mode, health, geek_session.status())
         except ValueError as error:
             busy = str(error) == "diagnostics_busy"
             return JSONResponse({"code": "diagnostics_busy" if busy else "diagnostics_unavailable"}, status_code=429 if busy else 503)
@@ -1153,19 +1172,25 @@ def create_app(
         except (TypeError, KeyError, sqlite3.Error):
             return JSONResponse({"code": "archive_unavailable"}, status_code=503)
 
-    @app.get("/api/settings/ha/discover")
-    async def ha_discover():
-        return await discovery.discover()
-
     @app.get('/api/settings/setup')
     async def connection_setup_status():
         from .onboarding import setup_report
         health = app.state.home_experience.connection_health()
-        if not health.get('simulated') and getattr(core.adapter, 'url', None) != (settings.config.ha_url or '').rstrip('/'):
-            health = {'transport': 'configuration_changed'}
+        if isinstance(core.adapter, MilocoHome) and core.adapter.url != settings.miloco_origin:
+            health = {**health, 'transport': 'configuration_changed'}
         return setup_report(settings, health,
                             camera_configured=embodied.configured(),
-                            control_enabled=core.actions.policy_report()['enabled'])
+                            control_enabled=bool(core.adapter.grants()) if isinstance(core.adapter, MilocoHome)
+                            else core.actions.policy_report()['enabled'])
+
+    @app.get('/api/settings/miloco/status')
+    async def miloco_status():
+        from .onboarding import miloco_authorization
+        available, state, _ = miloco_authorization(settings)
+        active = core.adapter
+        return {"configured": bool(settings.miloco_origin), "credential_available": available,
+                "authorization_state": state, "home_readable": isinstance(active, MilocoHome)
+                and active.url == settings.miloco_origin and active.health()["transport"] == "online"}
 
     from .onboarding import SetupConfiguration
 
@@ -1374,23 +1399,16 @@ def create_app(
             await geek_session.close()
             return await geek_public_status()
 
-    @app.post("/api/settings/ha/activate", response_model=Snapshot)
-    async def ha_activate():
+    @app.post("/api/settings/miloco/activate", response_model=Snapshot)
+    async def miloco_activate():
         home_flow.invalidate()
-        from .ha_configured import build
+        from .miloco_devices import MilocoDevices
 
         revision = settings.revision
         candidate = None
         try:
-            candidate = await build(settings.path)
-            from .ha import HAReadOnlyAdapter
-
-            if isinstance(candidate, HAReadOnlyAdapter):
-                selected = candidate
-                await candidate.subscribe(event_sink=lambda events: ingress(selected, events))
+            candidate = MilocoHome(MilocoDevices(settings))
             initial = await candidate.snapshot()
-            if candidate.health().get("transport") != "online":
-                raise ValueError("ha_unavailable")
             async with lock:
                 if revision != settings.revision:
                     raise ValueError("source_conflict")
@@ -1398,13 +1416,18 @@ def create_app(
                 old = core.adapter
                 await core_rule_runtime.invalidate("source_changed")
                 await rule_runtime.invalidate("source_changed", reset_modes=True)
+                selected = candidate
+                await selected.subscribe(event_sink=lambda events: ingress(selected, events))
                 core.adapter = candidate
                 candidate = None
-        except Exception:
+        except Exception as exc:
             if candidate:
                 await candidate.close()
+            code = str(exc) if str(exc) in {"miloco_authorization_required", "miloco_scope_changed",
+                                           "miloco_not_configured", "source_conflict"} else "miloco_unavailable"
             return JSONResponse(
-                {"code": "ha_readonly_activation_failed", "source_unchanged": True}, status_code=503
+                {"code": code, "source_unchanged": True},
+                status_code=403 if code == "miloco_authorization_required" else 409 if code == "source_conflict" else 503,
             )
         try:
             await old.close()
@@ -1425,8 +1448,6 @@ def create_app(
             core.adapter = Simulator()
             await old.close()
             return await core.snapshot()
-
-    install_oauth(app, settings.path, base_url=console_origin, transport=oauth_transport)
 
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     @app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)

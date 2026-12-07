@@ -125,7 +125,8 @@ def project(device: dict, profile: Profile) -> dict:
     for control in device['controls']:
         controls.append(dict(control, presentation=appearance(control['kind'], control['name'], profile,
                                                                [control['id'], *identities])))
-    if device.get('triggers'):visual=appearance('switch',device['name'],profile,identities)
+    if device.get('triggers') and device['kind'] in {'switch', 'trigger'}:
+        visual = appearance('switch', device['name'], profile, identities)
     if not device.get('triggers') and not any(i in profile.overrides for i in identities):
         if len(controls) == 1:
             visual = controls[0]['presentation']

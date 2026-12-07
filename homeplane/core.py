@@ -20,10 +20,69 @@ class HomeCore:
             snapshot = self.measurements.apply(self.adapter, snapshot)
         self.store.append_events(snapshot.events)
         events = self.store.recent_events(simulated=snapshot.mode == "simulator")
+        if snapshot.mode == "miloco":
+            events = [event for event in events if self.adapter.owns_event(event)]
         snapshot = snapshot.model_copy(update={"events": events})
         snapshot = self.actions.decorate(snapshot) if self.actions else snapshot
         self._diagnostic_snapshot = (self.adapter, snapshot)
         return snapshot
+
+    async def query_snapshot(self, request, scope, *, question_source=None):
+        from .miloco_home import MilocoHome
+        from .miloco_query import MilocoQuerySelection
+
+        adapter = self.adapter
+        if not isinstance(adapter, MilocoHome):
+            if question_source is not None:
+                raise ValueError("miloco_scope_changed")
+            return await self.snapshot()
+        selection = MilocoQuerySelection(
+            scope, rooms=request.rooms, entities=request.entities, capabilities=request.capabilities,
+            measurements=self.measurements, question_source=question_source,
+        )
+        try:
+            snapshot, controls = await adapter.query_snapshot(selection)
+        finally:
+            if adapter._last is None:
+                self._diagnostic_snapshot = None
+        if adapter is not self.adapter:
+            raise ValueError("miloco_scope_changed")
+        if self.measurements and adapter.scope:
+            current, _ = self.measurements.query_inputs(adapter.scope, selection.includes, selection.locations)
+            if current != selection.revision:
+                raise ValueError("measurement_configuration_changed")
+            if selection.sources is None:
+                snapshot = self.measurements.apply(adapter, snapshot)
+            elif selection.sources:
+                snapshot = self.measurements.apply(adapter, snapshot, selected_sources=set(selection.sources))
+        self.store.append_events(snapshot.events)
+        if self.actions:
+            return self.actions.decorate(snapshot, controls=controls, grants=adapter.service.authorized_operations())
+        return snapshot
+
+    async def miloco_registry(self, adapter):
+        try:
+            registry = await adapter.question_registry()
+        finally:
+            if adapter._last is None:
+                self._diagnostic_snapshot = None
+        if adapter is not self.adapter:
+            raise ValueError("miloco_scope_changed")
+        return registry
+
+    async def question_catalogue(self, scope):
+        from .home_questions import catalogue, registered_catalogue
+        from .miloco_home import MilocoHome
+
+        adapter = self.adapter
+        if not isinstance(adapter, MilocoHome):
+            return (*catalogue(await self.snapshot(), scope), None)
+        entities, state_ids, source = await self.miloco_registry(adapter)
+        derived = []
+        if self.measurements and adapter.scope:
+            measured, derived = self.measurements.registered_state_ids(adapter.scope)
+            state_ids.extend(measured)
+        return (*registered_catalogue(entities, scope, state_ids, derived), source)
 
     async def dry_run(self, request: ActionRequest) -> ActionTrace:
         existing = self.store.by_key(request.idempotency_key)

@@ -1,5 +1,4 @@
 import asyncio
-import http.client
 import importlib.util
 import json
 import os
@@ -11,22 +10,36 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
-SPEC = importlib.util.spec_from_file_location("ktv_network_audio", Path(__file__).parents[1] / "scripts/ktv_network_audio.py")
+from scripts import ktv_renderer_state as renderer
+
+SPEC = importlib.util.spec_from_file_location(
+    "ktv_network_audio", Path(__file__).parents[1] / "scripts/ktv_network_audio.py"
+)
 ktv = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ktv)
 
 
-@pytest.fixture(autouse=True)
-def selected_private_speaker(monkeypatch):
-    monkeypatch.setattr(ktv, 'speaker_entity', lambda: 'media_player.example_speaker')
-
-
 def header(frames=441, *, rate=44100, channels=2):
     size = frames * channels * 2
-    return struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", size + 36, b"WAVE", b"fmt ", 16,
-                       1, channels, rate, rate * channels * 2, channels * 2, 16, b"data", size)
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        size + 36,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        rate,
+        rate * channels * 2,
+        channels * 2,
+        16,
+        b"data",
+        size,
+    )
 
 
 class Config:
@@ -51,7 +64,9 @@ def test_identity_never_falls_back_to_same_name_or_different_receiver():
     assert duplicate.value.code == "receiver_identity_ambiguous"
 
 
-@pytest.mark.parametrize("host", ["8.8.8.8", "127.0.0.1", "169.254.1.1", "224.1.1.1", "0.0.0.0", "example.com", "::1"])
+@pytest.mark.parametrize(
+    "host", ["8.8.8.8", "127.0.0.1", "169.254.1.1", "224.1.1.1", "0.0.0.0", "example.com", "::1"]
+)
 def test_network_target_is_private_ipv4_only(host):
     with pytest.raises(ktv.Unavailable) as error:
         ktv.private_host(host)
@@ -62,9 +77,15 @@ def test_network_target_is_private_ipv4_only(host):
 async def test_silent_discovery_exports_all_identified_receivers_and_private_report(tmp_path, monkeypatch):
     monkeypatch.setattr(ktv, "ROOT", tmp_path)
     calls = []
+
     async def scan(loop, **kwargs):
         calls.append(kwargs)
-        return [Config(), Config("Another receiver", identifier="SYNTHETIC-SECOND"), Config("TV receiver", identifier="SYNTHETIC-THIRD")]
+        return [
+            Config(),
+            Config("Another receiver", identifier="SYNTHETIC-SECOND"),
+            Config("TV receiver", identifier="SYNTHETIC-THIRD"),
+        ]
+
     report = tmp_path / "discovery.json"
     result = await ktv.discover(report, scan=scan, protocol="RAOP")
     assert result["status"] == "ready" and len(result["devices"]) == 3
@@ -148,21 +169,6 @@ def test_report_rejects_symlink(tmp_path, monkeypatch):
     assert error.value.code == "report_unavailable" and original.read_text() == "preserve"
 
 
-@pytest.mark.parametrize("state,attributes,expected", [
-    ("playing", {"volume_level": .35}, "receiver_busy"),
-    ("idle", {"volume_level": .35, "is_volume_muted": True}, "receiver_muted"),
-    ("idle", {"volume_level": None}, "receiver_volume_unavailable"),
-    ("idle", {"volume_level": False}, "receiver_volume_unavailable"),
-])
-def test_ha_busy_muted_or_unknown_volume_never_guesses_audible_volume(monkeypatch, state, attributes, expected):
-    speech = ModuleType("homeplane.embodied.speech")
-    speech.HA = lambda: SimpleNamespace(request=lambda _: {"state": state, "attributes": attributes})
-    monkeypatch.setitem(sys.modules, "homeplane.embodied.speech", speech)
-    with pytest.raises(ktv.Unavailable) as error:
-        ktv.jbl_state()
-    assert error.value.code == expected
-
-
 def fake_pyatv(monkeypatch):
     root = ModuleType("pyatv")
     root.connect = AsyncMock()
@@ -181,7 +187,9 @@ def fake_pyatv(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True])
-async def test_stream_seeds_existing_volume_and_closes_own_device_on_all_exits(tmp_path, monkeypatch, cancelled):
+async def test_stream_seeds_existing_volume_and_closes_own_device_on_all_exits(
+    tmp_path, monkeypatch, cancelled
+):
     fake_pyatv(monkeypatch)
     monkeypatch.setattr(ktv, "ROOT", tmp_path)
     reader, writer = os.pipe()
@@ -189,112 +197,143 @@ async def test_stream_seeds_existing_volume_and_closes_own_device_on_all_exits(t
     os.close(writer)
     stopped = threading.Event()
     closed = []
+
     async def cleanup():
         closed.append(True)
+
     async def send(source, **kwargs):
         assert kwargs["metadata"].title == "Friday KTV 试听"
         if cancelled:
             raise asyncio.CancelledError()
         while await asyncio.to_thread(source.read, 4096):
             pass
+
     volume = AsyncMock()
-    device = SimpleNamespace(features=SimpleNamespace(get_feature=lambda _: SimpleNamespace(state="available")),
-                             audio=SimpleNamespace(set_volume=volume),
-                             stream=SimpleNamespace(stream_file=send), close=lambda: [cleanup()])
-    args = SimpleNamespace(host="192.168.1.2", identifier="SYNTHETIC-JBL", seconds=1,
-                           report=tmp_path / "stream.json", transport="raop")
+    device = SimpleNamespace(
+        features=SimpleNamespace(get_feature=lambda _: SimpleNamespace(state="available")),
+        audio=SimpleNamespace(set_volume=volume),
+        stream=SimpleNamespace(stream_file=send),
+        close=lambda: [cleanup()],
+    )
+    args = SimpleNamespace(
+        host="192.168.1.2",
+        identifier="SYNTHETIC-JBL",
+        seconds=1,
+        report=tmp_path / "stream.json",
+        transport="raop",
+    )
     with os.fdopen(reader, "rb") as pipe:
         monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=pipe))
         if cancelled:
             with pytest.raises(asyncio.CancelledError):
-                await ktv.stream(args, stopped, scan=AsyncMock(return_value=[Config()]),
-                                 connect=AsyncMock(return_value=device), state=lambda: ("idle", .35))
+                await ktv.stream(
+                    args,
+                    stopped,
+                    scan=AsyncMock(return_value=[Config()]),
+                    connect=AsyncMock(return_value=device),
+                    state=AsyncMock(return_value=0.35),
+                )
         else:
-            result = await ktv.stream(args, stopped, scan=AsyncMock(return_value=[Config()]),
-                                      connect=AsyncMock(return_value=device), state=lambda: ("idle", .35))
+            result = await ktv.stream(
+                args,
+                stopped,
+                scan=AsyncMock(return_value=[Config()]),
+                connect=AsyncMock(return_value=device),
+                state=AsyncMock(return_value=0.35),
+            )
             assert result["status"] == "completed" and result["bytes_consumed"] == 8
     volume.assert_awaited_once_with(35.0)
     assert stopped.is_set() and closed == [True]
 
 
-@pytest.mark.parametrize("value,expected", [(None, (0, 99, 200)), ("bytes=0-", (0, 99, 206)),
-                                           ("bytes=20-29", (20, 29, 206)), ("bytes=-10", (90, 99, 206))])
-def test_single_http_ranges(value, expected):
-    assert ktv.byte_range(value, 100) == expected
-
-
-@pytest.mark.parametrize("value", ["bytes=100-", "bytes=30-20", "bytes=-0", "bytes=0-1,3-4", "garbage"])
-def test_invalid_http_range_is_rejected(value):
-    with pytest.raises(ValueError):
-        ktv.byte_range(value, 100)
-
-
-@pytest.mark.parametrize("current_url,expected", [("http://owned.invalid/token.wav", True),
-                                                ("http://another.invalid/music.wav", False)])
-def test_stop_only_exact_current_owned_media(current_url, expected):
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state,mute,current,maximum,error",
+    [
+        ("STOPPED", "0", 36, 72, None),
+        ("PAUSED_PLAYBACK", "0", 0, 72, None),
+        ("PLAYING", "0", 36, 72, "receiver_busy"),
+        ("NO_MEDIA_PRESENT", "1", 36, 72, "receiver_muted"),
+        ("UNKNOWN", "0", 36, 72, "receiver_state_unavailable"),
+        ("STOPPED", "UNKNOWN", 36, 72, "receiver_state_unavailable"),
+        ("STOPPED", "0", 75, 72, "receiver_volume_unavailable"),
+    ],
+)
+async def test_read_native_renderer_state_on_same_selected_host(state, mute, current, maximum, error):
+    host = "192.0.2.32"
+    location = f"http://{host}:8000/renderer/descriptor.xml"
     calls = []
-    def request(path, data=None):
-        calls.append((path, data))
-        return {"state": "playing", "attributes": {"media_content_id": current_url}}
-    assert ktv.stop_owned_media(SimpleNamespace(request=request), "http://owned.invalid/token.wav") is expected
-    assert len(calls) == (2 if expected else 1)
-    if expected:
-        assert calls[-1] == ("services/media_player/media_stop", {"entity_id": "media_player.example_speaker"})
+
+    def reply(req):
+        assert req.url.host == host
+        calls.append((req.method, req.url.path))
+        if req.url.path.endswith("descriptor.xml"):
+            rows = "".join(
+                f"<service><serviceType>{renderer.SERVICE}{s}:1</serviceType>"
+                f"<controlURL>{s}/control</controlURL><SCPDURL>{s}/schema</SCPDURL></service>"
+                for s in ("AVTransport", "RenderingControl")
+            )
+            xml = f"<root><device><deviceType>{renderer.RENDERER}1</deviceType><serviceList>{rows}</serviceList></device></root>"
+        elif req.url.path.endswith("schema"):
+            xml = f"<scpd><serviceStateTable><stateVariable><name>Volume</name><allowedValueRange><minimum>0</minimum><maximum>{maximum}</maximum></allowedValueRange></stateVariable></serviceStateTable></scpd>"
+        else:
+            kind, action = req.headers["soapaction"].strip('"').split("#")
+            assert action in {"GetVolume", "GetMute", "GetTransportInfo"}
+            key, value = {
+                "GetVolume": ("CurrentVolume", current),
+                "GetMute": ("CurrentMute", mute),
+                "GetTransportInfo": ("CurrentTransportState", state),
+            }[action]
+            xml = f'<s:Envelope xmlns:s="{renderer.SOAP}"><s:Body><u:{action}Response xmlns:u="{kind}"><{key}>{value}</{key}></u:{action}Response></s:Body></s:Envelope>'
+        return httpx.Response(200, text=xml)
+
+    opts = {"discover": AsyncMock(return_value=location), "transport": httpx.MockTransport(reply)}
+    if error:
+        with pytest.raises(renderer.ReceiverStateError, match=error):
+            await renderer.read_volume(host, **opts)
+    else:
+        assert await renderer.read_volume(host, **opts) == current / maximum
+    assert len(calls) == 5
 
 
-def test_http_serves_pcm_before_stdin_eof_and_supports_head_range(tmp_path, monkeypatch):
-    # Loopback only for this local test; production private_host rejects loopback.
-    monkeypatch.setattr(ktv, "private_host", lambda host: host)
-    def forbidden_reverse_dns(*_):
-        raise AssertionError('numeric loopback listener must not perform reverse DNS')
-    monkeypatch.setattr(ktv.socket, 'getfqdn', forbidden_reverse_dns)
-    reader, writer = os.pipe()
-    release = threading.Event()
-    stopped = threading.Event()
-    payload = struct.pack("<hh", 100, -100) * 4096
-    def produce():
-        try:
-            data = header(frames=44100) + payload
-            offset = 0
-            while offset < len(data):
-                offset += os.write(writer, data[offset:])
-            release.wait(10)
-        finally:
-            os.close(writer)
-    producer = threading.Thread(target=produce)
-    producer.start()
-    source = ktv.LiveWav(reader, stopped, 1)
-    memory = ktv.MemoryWav(source, stopped)
-    server = thread = client = None
-    try:
-        server, thread, url = ktv.start_http(memory, "127.0.0.1")
-        path = url.split(str(server.server_port), 1)[1]
-        client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=1)
-        client.request("GET", path)
-        response = client.getresponse()
-        first = response.read(44 + 512)
-        assert first == header(frames=44100) + payload[:512]
-        assert memory.eof is False and producer.is_alive()
-        assert len(memory.data) < memory.length
-        client.close()
-        second = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=1)
-        second.request("HEAD", path)
-        assert second.getresponse().getheader("Content-Length") == str(176444)
-        second.close()
-        third = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=1)
-        third.request("GET", path, headers={"Range": "bytes=44-143"})
-        ranged = third.getresponse()
-        assert ranged.status == 206 and ranged.read() == payload[:100]
-        third.close()
-    finally:
-        if client:
-            client.close()
-        memory.close()
-        release.set()
-        producer.join(1)
-        if server:
-            server.shutdown()
-            server.server_close()
-            thread.join(1)
-        os.close(reader)
-    assert not producer.is_alive() and not memory.thread.is_alive() and not thread.is_alive()
+@pytest.mark.asyncio
+async def test_renderer_descriptor_cannot_redirect_or_return_another_device():
+    host = "192.0.2.1"
+
+    async def wrong(_):
+        return "http://192.0.2.2/desc"
+
+    def never(_):
+        pytest.fail("must not contact another host")
+
+    with pytest.raises(renderer.ReceiverStateError):
+        await renderer.read_volume(host, discover=wrong, transport=httpx.MockTransport(never))
+    for url in ["http://u@192.0.2.1/control", "https://outside.invalid/x", "//192.0.2.9/path"]:
+        with pytest.raises(renderer.ReceiverStateError):
+            renderer.endpoint(host, "http://192.0.2.1:60/device.xml", url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,protocol,expected", [(17, "MRP", 0.17), (0, "MRP", None), (33, "RAOP", None)])
+async def test_apple_only_receiver_never_seeds_raop_or_unobserved_default_volume(
+    monkeypatch, value, protocol, expected
+):
+    from homeplane.embodied import airplay
+
+    fake_pyatv(monkeypatch)
+    const = sys.modules["pyatv.const"]
+    const.Protocol.MRP = "MRP"
+    const.FeatureName.Volume = "volume"
+    monkeypatch.setattr(airplay, "_availability", AsyncMock(return_value="ready"))
+    device = SimpleNamespace(
+        audio=SimpleNamespace(main_protocol=protocol, volume=value),
+        features=SimpleNamespace(get_feature=lambda _: SimpleNamespace(state="available")),
+        close=lambda: [],
+    )
+    connect = AsyncMock(return_value=device)
+    if expected is None:
+        with pytest.raises(ktv.Unavailable) as caught:
+            await ktv.apple_volume(Config(), connect)
+        assert caught.value.code == "receiver_volume_unavailable"
+    else:
+        assert await ktv.apple_volume(Config(), connect) == expected

@@ -76,18 +76,24 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             last_success_ts=10,
         )
         with (
-            patch.dict("os.environ", {"FRIDAY_RECOVERY_HA_URL": ""}),
+            patch.dict("os.environ", {
+                "FRIDAY_RECOVERY_HA_URL": "https://retired.invalid",
+                "FRIDAY_RECOVERY_HA_TOKEN_FILE": "/mock/unused",
+            }),
+            patch.object(Path, "read_text", side_effect=AssertionError("提醒读取了凭据文件")),
             patch.object(
                 recovery, "desktop_notice", new=AsyncMock(side_effect=[False, True, True])
             ) as notify,
         ):
             last = await recovery.check_notice(owner, h, 1000, 0)
             self.assertNotIn(recovery.NOTICE_KEY, db)
+            await recovery.check_notice(owner, h, 1100, last)
+            self.assertEqual(notify.await_count, 1)
             await recovery.check_notice(owner, h, 1301, last)
             await recovery.check_notice(owner, h, 1700, 0)
             self.assertEqual(notify.await_count, 2)
             h.is_degraded = False
-            await recovery.check_notice(owner, h, 1800, 0)
+            await recovery.check_notice(owner, h, 1800, 1700)
             self.assertFalse(db)
             h.is_degraded = True
             h.error_code = None
@@ -97,6 +103,25 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             h.since_ts = 2000
             await recovery.check_notice(owner, h, 2100, 0)
             self.assertEqual(notify.await_count, 3)
+
+    async def test_desktop_notice_uses_session_environment_without_household_credentials(self):
+        for platform, program in (("darwin", "/usr/bin/osascript"), ("linux", "/mock/notify-send")):
+            with self.subTest(platform=platform):
+                proc = SimpleNamespace(wait=AsyncMock(return_value=0), returncode=0)
+                launch = AsyncMock(return_value=proc)
+                with (
+                    patch.object(recovery.sys, "platform", platform),
+                    patch.object(recovery.shutil, "which", return_value="/mock/notify-send"),
+                    patch.dict("os.environ", {
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/mock/bus",
+                        "FRIDAY_MILOCO_TOKEN": "synthetic",
+                        "FRIDAY_RECOVERY_HA_TOKEN_FILE": "/mock/unused",
+                    }, clear=True),
+                    patch.object(recovery.asyncio, "create_subprocess_exec", launch),
+                ):
+                    self.assertTrue(await recovery.desktop_notice())
+                self.assertEqual(launch.await_args.args[0], program)
+                self.assertEqual(launch.await_args.kwargs["env"], {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/mock/bus"})
 
     def test_install_and_remove(self):
         with tempfile.TemporaryDirectory() as folder:

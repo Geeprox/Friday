@@ -145,6 +145,57 @@ def test_export_requires_origin_and_current_owner_cache(tmp_path):
         assert policy["collection_basis"] == "cached_local_state_no_upstream_refresh"
 
 
+@pytest.mark.asyncio
+async def test_native_export_uses_only_cached_miloco_health(tmp_path, monkeypatch):
+    from homeplane.miloco_home import MilocoHome
+    from tests.test_miloco_home import Household
+
+    service = Household()
+    service.devices[0]["name"] = SECRET
+    home = MilocoHome(service)
+    app = create_app(home, db_path=tmp_path / "traces.sqlite", settings_path=tmp_path / "settings.json")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            assert (await client.get("/api/snapshot")).status_code == 200
+            home._receive(dict(kind="open", stream_id="synthetic", seq=1, scope=service.scope))
+            reads = list(service.reads)
+
+            async def no_refresh(*args, **kwargs):
+                pytest.fail("诊断导出触发了上游刷新")
+
+            monkeypatch.setattr(service, "catalog", no_refresh)
+            monkeypatch.setattr(service, "read", no_refresh)
+            response = await client.post("/api/diagnostics/export", headers=ORIGIN, json={"redacted": True})
+        assert response.status_code == 200
+        exported = unpack(validate_download(response.content))
+        assert exported["source"]["mode"] == "miloco" and exported["source"]["snapshot_available"]
+        assert exported["miloco"] == {
+            "transport": "online", "continuous_subscription": True, "observation_gap": False,
+            "journal_available": False, "registry_available": True,
+        }
+        assert exported["ha"]["transport"] == "unavailable"
+        assert SECRET.encode() not in response.content and service.reads == reads
+    finally:
+        await home.close()
+        app.state.core.actions.close()
+        app.state.core.store.close()
+
+
+def test_v1_archive_without_miloco_still_validates_and_keeps_historical_evidence():
+    old_report = project(None, "ha-read-only", {"transport": "online", "ha_version": "2025.1"},
+                         {}, JournalSummary(status="missing", sampled_rows={}))
+    body = old_report.model_dump_json(indent=2, exclude={"miloco"}).encode()
+    manifest = {"schema_version": 1, "redacted": True, "files": [
+        {"name": "report.json", "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}]}
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as target:
+        target.writestr("report.json", body)
+        target.writestr("manifest.json", json.dumps(manifest))
+    validated = unpack(validate_download(archive.getvalue()))
+    assert validated["miloco"] is None
+    assert validated["ha"]["transport"] == "online" and validated["ha"]["version"] == "2025.1"
+
+
 def test_unknown_and_malformed_upstream_fields_never_escape():
     data = project(
         None,

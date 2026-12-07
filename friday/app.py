@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import json
-import os
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -13,16 +12,16 @@ from uuid import UUID, uuid4
 import httpx
 import websockets
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .adapters import DemoAdapter, HomeAssistantAdapter, MilocoAdapter
+from .adapters import DemoAdapter, MilocoAdapter
 from .camera import MilocoCapture
 from .config import CONFIG_PATH, Anchor, load_settings
 from .core import Controller, Evidence, Observation
-from .home import Credentials, HAHome
+from .home import PlannerHome, camera_token, device_service
 from .journal import Journal
 from .models import Perception
 from .orchestrator import Orchestrator
@@ -40,19 +39,17 @@ async def lifespan(app):
     )
     app.state.token = secrets.token_urlsafe(32)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
-        adapter = (
-            DemoAdapter(s.devices)
-            if s.mode == "demo"
-            else (MilocoAdapter(s, client) if s.backend == "miloco" else HomeAssistantAdapter(s, client))
-        )
+        service = device_service(s) if s.mode == "live" else None
+        app.state.home = PlannerHome(service)
+        adapter = MilocoAdapter(app.state.home) if service else DemoAdapter(s.devices)
+        if service:
+            s.miloco_url = service.settings.miloco_origin
         app.state.controller = Controller(s, adapter, app.state.journal, allow_simulated_admission=s.mode == 'demo')
         app.state.arl = runtime_for(s)
         if s.mode == 'live':
             await app.state.arl.start_application()
         app.state.perception = Perception(s, runtime=app.state.arl)
         app.state.inference_lock = asyncio.Lock()
-        app.state.credentials = Credentials(s, client)
-        app.state.home = HAHome(s, client, app.state.credentials)
         from homeplane.intelligence.runtime import IntelligenceRuntime
         from homeplane.intelligence.settings import default_directory
         app.state.intelligence = IntelligenceRuntime(app.state.arl,default_directory())
@@ -60,7 +57,6 @@ async def lifespan(app):
         app.state.orchestrator = Orchestrator(
             s, app.state.home, planner, ARLRouteDecision(s, app.state.arl, intelligence=app.state.intelligence), app.state.controller, app.state.journal
         )
-        app.state.oauth_states = {}
         app.state.client = client
 
         async def media(event_id, session, captured_at, wav, frames):
@@ -74,7 +70,7 @@ async def lifespan(app):
         app.state.journal.record("lifecycle", "boot")
 
         async def sync_initial():
-            if s.mode == "live" and app.state.credentials.connected():
+            if s.mode == "live":
                 try:
                     await app.state.home.discover()
                 except Exception as exc:
@@ -157,19 +153,8 @@ async def devices(request: Request):
 
     async def read(d):
         try:
-            if st.settings.mode == "live" and st.settings.whole_home and d.entity_id:
-                if not st.credentials.connected():
-                    return {"id": d.id, "not_connected": True}
-                value = await st.home.read(d.entity_id)
-                return {
-                    "id": d.id,
-                    "on": value["state"] == "on",
-                    "brightness": round(value["attributes"]["brightness"] / 255 * 100)
-                    if value["attributes"].get("brightness") is not None
-                    else None,
-                    "unavailable": value["state"] in ("unknown", "unavailable"),
-                }
-            return {"id": d.id, **await st.controller.adapter.read(d)}
+            values = await st.controller.adapter.read(d)
+            return {"id": d.id, "on": values.get("on"), "brightness": values.get("brightness")}
         except Exception:
             return {"id": d.id, "unavailable": True}
 
@@ -390,7 +375,7 @@ async def camera_socket(socket: WebSocket, kind: str):
         base = st.settings.miloco_url.rstrip("/")
         base = ("wss" if base.startswith("https:") else "ws") + base[base.index(":") :]
         query = urlencode({"camera_id": st.settings.camera_did, "channel": 0})
-        token = os.environ.get(st.settings.miloco_token_env)
+        token = camera_token(st.settings)
         if not token:
             raise ValueError("Miloco token missing")
         url = f"{base}/api/miot/ws/{kind}_stream?{query}"
@@ -491,14 +476,14 @@ async def sync_home(request: Request):
         return {"entities": [e.model_dump() for e in entities]}
     except Exception as exc:
         st.home.error = type(exc).__name__
-        raise HTTPException(502, "HA 同步失败，请先连接账号并检查网络") from None
+        raise HTTPException(502, "米家同步失败，请检查 Miloco 的账号和家庭选择") from None
 
 
 @app.get("/api/home")
 async def home(request: Request):
     st = request.app.state
     return {
-        "connected": st.credentials.connected(),
+        "connected": st.home.connected,
         "last_sync": st.home.last_sync,
         "error": st.home.error,
         "entities": [e.model_dump() for e in st.home.entities.values()],
@@ -508,39 +493,13 @@ async def home(request: Request):
     }
 
 
-@app.post("/api/auth/ha/start")
-async def auth_start(request: Request):
-    st = request.app.state
-    base = str(request.base_url).rstrip("/")
-    nonce = secrets.token_urlsafe(32)
-    st.oauth_states = {nonce: (time.time() + 1800, base)}
-    query = urlencode({"client_id": base, "redirect_uri": base + "/auth/ha/callback", "state": nonce})
-    return {"url": st.settings.ha_url.rstrip("/") + "/auth/authorize?" + query}
-
-
-@app.get("/auth/ha/callback")
-async def auth_callback(request: Request, code: str = "", state: str = ""):
-    st = request.app.state
-    pending = st.oauth_states.pop(state, None)
-    if not pending or pending[0] < time.time() or not code:
-        raise HTTPException(400, "登录会话已过期，请从 Friday 重新连接")
-    try:
-        await st.credentials.exchange(code, pending[1])
-        await st.home.discover()
-        st.journal.record("home", "connected")
-        return RedirectResponse("/?connected=ha", status_code=303)
-    except Exception as exc:
-        st.journal.record("home", "connection_failed", error_type=type(exc).__name__)
-        return RedirectResponse("/?connection=failed", status_code=303)
-
-
 @app.get("/api/system")
 async def system_status(request: Request):
     st = request.app.state
     runtime = await st.arl.status()
     return {
         "runtime": runtime,
-        "ha_connected": st.credentials.connected(),
+        "miloco_connected": st.home.connected,
         "miloco_url": st.settings.miloco_url,
         "camera_id": st.settings.camera_id,
         "camera_configured": bool(st.settings.camera_did),

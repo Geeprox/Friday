@@ -1,89 +1,89 @@
-import json
-import stat
+from uuid import uuid4
 
-import httpx
 import pytest
+from test_miloco_household_controls import House, prop
 
-from friday.config import Settings
-from friday.home import Credentials, HAHome
-
-
-async def test_oauth_refresh_is_private_and_never_in_public_entities(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    requests = []
-
-    def respond(request):
-        requests.append(request)
-        return httpx.Response(
-            200, json={"access_token": "fixture-access", "refresh_token": "fixture-refresh", "expires_in": 0}
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        creds = Credentials(Settings(ha_url="http://ha.local:8123"), client)
-        await creds.exchange("fixture-code", "http://127.0.0.1:8730")
-        assert stat.S_IMODE(creds.path.stat().st_mode) == 0o600
-        assert await creds.token() == "fixture-access"
-        assert len(requests) == 2
-        assert b"grant_type=refresh_token" in requests[1].content
-        creds.settings.ha_url = "http://another-ha.local"
-        with pytest.raises(ValueError):
-            await creds.token()
+from friday.config import Device, Settings
+from friday.home import Action, PlannerHome
 
 
-async def test_live_catalog_joins_real_area_and_removes_sensitive_attributes(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    states = [
+@pytest.fixture
+def lamp(tmp_path):
+    fixture = House(
+        tmp_path,
+        "light",
+        [
+            (prop("on", "bool"), False),
+            (prop("brightness", "uint8", unit="percentage", scale=[1, 100, 1]), 42),
+        ],
+    )
+    yield fixture
+    fixture.close()
+
+
+async def test_planner_requires_exact_miloco_identity_and_grant(lamp):
+    home = PlannerHome(lamp.devices)
+    await home.discover()
+    [target] = home.adapter.household_controls.values()
+    assert home.connected and home.entities[target.id].room == "样例房间"
+    assert not home.entities[target.id].capabilities
+    assert any(e.domain == "sensor" and e.state == "42" for e in home.entities.values())
+    old = Device(id="ceiling", name="样例传感器", room="样例房间", entity_id="light.same_name")
+    assert home.configured_id(old) is None
+    assert (
+        home.configured_id(old.model_copy(update={"did": lamp.did, "power_siid": 7, "power_piid": 1}))
+        == target.id
+    )
+    assert (
+        home.configured_id(old.model_copy(update={"did": lamp.did, "power_siid": 7, "power_piid": 3})) is None
+    )
+    await lamp.grant_all()
+    await home.discover()
+    state = await home.read(target.id)
+    assert state["state"] == "off"
+    action = Action(entity_id=target.id, service="turn_on", parameters={"brightness_pct": 30})
+    await home.execute_current(action, request_id=uuid4(), guard=lambda: True, identity=state["identity"])
+    assert lamp.controls == [
         {
-            "entity_id": "light.living",
-            "state": "on",
-            "attributes": {
-                "friendly_name": "客厅灯",
-                "supported_color_modes": ["brightness"],
-                "brightness": 128,
-                "access_token": "must-not-leak",
-                "entity_picture": "private-url",
-            },
-        },
-        {"entity_id": "light.hidden", "state": "on", "attributes": {}},
-        {"entity_id": "switch.indicator", "state": "off", "attributes": {"friendly_name": "指示灯"}},
+            "type": "set_properties",
+            "properties": [{"iid": "prop.7.1", "value": True}, {"iid": "prop.7.2", "value": 30}],
+        }
     ]
-
-    class Token:
-        async def token(self):
-            return "fixture"
-
-    def respond(request):
-        if request.url.path.endswith("/states"):
-            return httpx.Response(200, json=states)
-        if request.url.path.endswith("/services"):
-            return httpx.Response(
-                200,
-                json=[
-                    {"domain": "light", "services": {"turn_on": {}, "turn_off": {}}},
-                    {"domain": "switch", "services": {"turn_on": {}}},
-                ],
+    assert (await home.read(target.id))["state"] == "on"
+    for fallback in [
+        Action(entity_id=target.id, service="execute_text"),
+        Action(entity_id=target.id, service="turn_on", parameters={"percent": 999}),
+    ]:
+        with pytest.raises(ValueError):
+            await home.execute_current(
+                fallback, request_id=uuid4(), guard=lambda: True, identity=state["identity"]
             )
-        raise AssertionError(request.url.path)
+    catalog = await lamp.devices.catalog()
+    await lamp.grant(catalog, "prop.7.1", False)
+    await lamp.grant(catalog, "prop.7.1")
+    with pytest.raises(ValueError):
+        await home.execute_current(action, request_id=uuid4(), guard=lambda: True, identity=state["identity"])
+    assert len(lamp.controls) == 1
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        home = HAHome(Settings(ha_url="http://ha.local:8123"), client, Token())
 
-        async def registries():
-            return {
-                "area": [{"area_id": "living", "name": "客厅"}],
-                "device": [{"id": "d1", "area_id": "living"}],
-                "entity": [
-                    {"entity_id": "light.living", "device_id": "d1"},
-                    {"entity_id": "light.hidden", "hidden_by": "user"},
-                    {"entity_id": "switch.indicator", "device_id": "d1", "entity_category": "config"},
-                ],
+def test_config_migrates_private_aliases_without_granting_or_replacing_file():
+    config = {
+        "mode": "live",
+        "backend": "home_assistant",
+        "ha_url": "http://fixture.invalid",
+        "ha_token_env": "FIXTURE_SECRET",
+        "devices": [
+            {
+                "id": "old",
+                "name": "灯",
+                "room": "书房",
+                "entity_id": "light.fixture",
+                "did": "native",
+                "aliases": ["阅读灯"],
             }
-
-        home.registries = registries
-        entities = await home.discover()
-        assert len(entities) == 2
-        assert home.entities["light.living"].room == "客厅"
-        assert "brightness_pct" in home.entities["light.living"].capabilities["turn_on"]["parameters"]
-        assert home.entities["switch.indicator"].category == "config"
-        serialized = json.dumps([e.model_dump() for e in entities])
-        assert "must-not-leak" not in serialized and "private-url" not in serialized
+        ],
+    }
+    settings = Settings.model_validate(config)
+    assert config["backend"] == "home_assistant"
+    assert settings.backend == "miloco" and "ha_token_env" not in settings.model_dump()
+    assert settings.devices[0].aliases == ["阅读灯"] and settings.devices[0].did == "native"

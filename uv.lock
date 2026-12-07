@@ -975,7 +975,6 @@ dependencies = [
     { name = "qrcode" },
     { name = "uvicorn" },
     { name = "websockets" },
-    { name = "zeroconf" },
 ]
 
 [package.optional-dependencies]
@@ -1077,7 +1076,6 @@ requires-dist = [
     { name = "trackers", marker = "extra == 'vision'", specifier = "==2.6.1" },
     { name = "uvicorn", specifier = ">=0.34,<1" },
     { name = "websockets", specifier = ">=15,<16" },
-    { name = "zeroconf", specifier = ">=0.147,<1" },
 ]
 provides-extras = ["ktv", "airplay", "nas-connection", "camera-media", "privacy-playback", "privacy-model", "local-asr", "local-runtime", "vision"]
 

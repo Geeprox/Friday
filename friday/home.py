@@ -1,17 +1,21 @@
-"""Home boundary: OAuth, discovery and typed capabilities; no model-generated URLs."""
+"""将旧家庭规划界面的设备和动作映射到 Friday 当前的 Miloco 家庭。"""
 
-import asyncio
+from __future__ import annotations
+
 import json
 import os
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol
-from urllib.parse import quote
+from typing import Any
 
-import httpx
-import websockets
 from pydantic import BaseModel, ConfigDict, Field
+
+from homeplane.miloco_devices import MilocoDevices
+from homeplane.miloco_home import MilocoHome
+from homeplane.miloco_protocol import service_token
+from homeplane.settings import SettingsConfig, SettingsService
 
 
 def private_json(path: Path, value: dict):
@@ -23,64 +27,6 @@ def private_json(path: Path, value: dict):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-class Credentials:
-    def __init__(self, settings, client):
-        self.settings, self.client = settings, client
-        self.path = Path("data/credentials/home-assistant.json")
-        self.lock = asyncio.Lock()
-
-    def connected(self):
-        if os.environ.get(self.settings.ha_token_env):
-            return True
-        try:
-            return json.loads(self.path.read_text()).get("ha_url") == self.settings.ha_url
-        except (OSError, ValueError):
-            return False
-
-    async def exchange(self, code, client_id):
-        response = await self.client.post(
-            self.settings.ha_url.rstrip("/") + "/auth/token",
-            data={"grant_type": "authorization_code", "code": code, "client_id": client_id},
-            timeout=15,
-        )
-        response.raise_for_status()
-        value = response.json()
-        if not value.get("access_token") or not value.get("refresh_token"):
-            raise ValueError("OAuth token response incomplete")
-        private_json(
-            self.path,
-            {
-                **value,
-                "client_id": client_id,
-                "ha_url": self.settings.ha_url,
-                "expires_at": time.time() + value["expires_in"],
-            },
-        )
-
-    async def token(self, *, allow_refresh=True):
-        if token := os.environ.get(self.settings.ha_token_env):
-            return token
-        async with self.lock:
-            value = json.loads(self.path.read_text())
-            if value["ha_url"] != self.settings.ha_url:
-                raise ValueError("Credentials belong to another Home Assistant")
-            if allow_refresh and value["expires_at"] < time.time() + 60:
-                response = await self.client.post(
-                    self.settings.ha_url.rstrip("/") + "/auth/token",
-                    data={
-                        "grant_type": "refresh_token",
-                        "refresh_token": value["refresh_token"],
-                        "client_id": value["client_id"],
-                    },
-                    timeout=15,
-                )
-                response.raise_for_status()
-                value.update(response.json())
-                value["expires_at"] = time.time() + value["expires_in"]
-                private_json(self.path, value)
-            return value["access_token"]
 
 
 class Entity(BaseModel):
@@ -101,249 +47,199 @@ class Action(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
-class HomeGateway(Protocol):
-    entities: dict[str, Entity]
-
-    async def discover(self) -> list[Entity]: ...
-    async def read(self, entity_id: str) -> dict: ...
-    async def execute(self, action: Action) -> None: ...
-
-
-def capabilities(domain, attrs, services):
-    """HA features + registered services form the executable contract."""
-    result = {}
-    supported = int(attrs.get("supported_features", 0))
-
-    def add(service, parameters=None, confirm=False):
-        if service in services.get(domain, {}):
-            result[service] = {"parameters": parameters or {}, "confirm": confirm}
-
-    percent = {"type": "number", "min": 0, "max": 100}
-    if domain == "light":
-        modes = attrs.get("supported_color_modes", [])
-        params = {}
-        if any(m not in ("onoff", "unknown") for m in modes):
-            params["brightness_pct"] = percent
-        if "color_temp" in modes:
-            params["color_temp_kelvin"] = {
-                "type": "number",
-                "min": attrs.get("min_color_temp_kelvin", 2000),
-                "max": attrs.get("max_color_temp_kelvin", 6500),
-            }
-        add("turn_on", params)
-        add("turn_off")
-    elif domain == "switch":
-        add("turn_on", confirm=True)
-        add("turn_off", confirm=True)
-    elif domain == "fan":
-        add("turn_on")
-        add("turn_off")
-        if supported & 1:
-            add("set_percentage", {"percentage": {**percent, "required": True}})
-        if supported & 8 and attrs.get("preset_modes"):
-            add("set_preset_mode", {"preset_mode": {"enum": attrs["preset_modes"], "required": True}})
-    elif domain == "climate":
-        add("set_hvac_mode", {"hvac_mode": {"enum": attrs.get("hvac_modes", []), "required": True}})
-        if supported & 1:
-            add(
-                "set_temperature",
-                {
-                    "temperature": {
-                        "type": "number",
-                        "min": attrs.get("min_temp", 16),
-                        "max": attrs.get("max_temp", 30),
-                        "required": True,
-                    }
-                },
-            )
-        if supported & 8:
-            add("set_fan_mode", {"fan_mode": {"enum": attrs.get("fan_modes", []), "required": True}})
-    elif domain == "cover":
-        risky = attrs.get("device_class") not in ("curtain", "blind", "shade", "shutter")
-        for name, bit in (("open_cover", 1), ("close_cover", 2), ("stop_cover", 8)):
-            if supported & bit:
-                add(name, confirm=risky)
-        if supported & 4:
-            add("set_cover_position", {"position": {**percent, "required": True}}, confirm=risky)
-    elif domain == "media_player":
-        for name, bit in (("turn_on", 128), ("turn_off", 256), ("media_play", 16384), ("media_pause", 1)):
-            if supported & bit:
-                add(name)
-        if supported & 4:
-            add("volume_set", {"volume_level": {"type": "number", "min": 0, "max": 1, "required": True}})
-    elif domain == "vacuum":
-        for name, bit in (("start", 8192), ("pause", 4), ("stop", 8), ("return_to_base", 16)):
-            if supported & bit:
-                add(name)
-    elif domain == "humidifier":
-        add("turn_on")
-        add("turn_off")
-        add(
-            "set_humidity",
-            {
-                "humidity": {
-                    "type": "number",
-                    "min": attrs.get("min_humidity", 30),
-                    "max": attrs.get("max_humidity", 80),
-                    "required": True,
-                }
-            },
-        )
-    elif domain == "lock":
-        add("lock", confirm=True)
-        add("unlock", confirm=True)
-    elif domain in ("scene", "script"):
-        add("turn_on", confirm=True)
-    elif domain in ("button", "input_button"):
-        add("press", confirm=True)
-    elif domain in ("select", "input_select"):
-        add("select_option", {"option": {"enum": attrs.get("options", []), "required": True}}, confirm=True)
-    elif domain in ("number", "input_number"):
-        add(
-            "set_value",
-            {
-                "value": {
-                    "type": "number",
-                    "min": attrs.get("min", 0),
-                    "max": attrs.get("max", 100),
-                    "required": True,
-                }
-            },
-            confirm=True,
-        )
-    elif domain == "water_heater":
-        add(
-            "set_operation_mode",
-            {"operation_mode": {"enum": attrs.get("operation_list", []), "required": True}},
-            confirm=True,
-        )
-    return result
+def device_service(settings=None):
+    base = Path(os.environ.get("FRIDAY_HOME", ".")).expanduser()
+    path = os.environ.get("FRIDAY_SETTINGS", base / "data/homeplane/settings.json")
+    owner = SettingsService(path, token_path=base / "data/miloco/config.json")
+    if settings and not owner.config.miloco_url and not owner.config.camera_service_url:
+        origin = SettingsConfig(miloco_url=settings.miloco_url).miloco_url
+        owner.config = owner.config.model_copy(update={"miloco_url": origin})
+    return MilocoDevices(owner)
 
 
-# Only these state fields enter model context, never entity_picture URLs or tokens.
-ATTRIBUTES = {
-    "brightness",
-    "color_temp_kelvin",
-    "temperature",
-    "current_temperature",
-    "humidity",
-    "current_humidity",
-    "hvac_modes",
-    "hvac_action",
-    "min_temp",
-    "max_temp",
-    "fan_modes",
-    "fan_mode",
-    "supported_features",
-    "supported_color_modes",
-    "min_color_temp_kelvin",
-    "max_color_temp_kelvin",
-    "percentage",
-    "preset_modes",
-    "preset_mode",
-    "device_class",
-    "current_position",
-    "volume_level",
-    "source",
-    "options",
-    "min",
-    "max",
-    "step",
-    "operation_list",
-    "operation_mode",
-    "unit_of_measurement",
-    "min_humidity",
-    "max_humidity",
+def camera_token(settings):
+    owner = device_service(settings).settings
+    if owner.miloco_origin != settings.miloco_url:
+        raise ValueError("miloco_scope_changed")
+    return os.environ.get(settings.miloco_token_env) or service_token(owner.miloco_config_path)
+
+
+# 各行只给规划器已有的服务名；数值范围和枚举在发现时取自实际设备规格。
+PARAMETER_SERVICES = {
+    "light.color_temperature": ("set_color_temperature", "color_temp_kelvin"),
+    "climate.mode": ("set_hvac_mode", "hvac_mode"),
+    "climate.temperature": ("set_temperature", "temperature"),
+    "climate.fan_mode": ("set_fan_mode", "fan_mode"),
+    "fan.percentage": ("set_percentage", "percentage"),
+    "humidifier.humidity": ("set_humidity", "humidity"),
+    "humidifier.mode": ("set_mode", "mode"),
+    "water_heater.mode": ("set_operation_mode", "operation_mode"),
+    "cover.position": ("set_cover_position", "position"),
+    "cover.tilt": ("set_cover_tilt_position", "tilt_position"),
 }
+POWER = {"light.set", "switch.set", "fan.set", "climate.power", "humidifier.power", "water_heater.power"}
+COVERS = {"open": "open_cover", "closed": "close_cover", "stopped": "stop_cover"}
 
 
-class HAHome:
-    def __init__(self, settings, client: httpx.AsyncClient, credentials: Credentials):
-        self.settings, self.client, self.credentials = settings, client, credentials
-        self.entities = {}
-        self.services = {}
-        self.last_sync = None
-        self.error = None
+def _routes(target, grants):
+    entries = {}
 
-    async def request(self, method, path, **kwargs):
-        response = await self.client.request(
-            method,
-            self.settings.ha_url.rstrip("/") + "/api" + path,
-            headers={"Authorization": "Bearer " + await self.credentials.token()},
-            timeout=15,
-            **kwargs,
+    def add(name, operation, defaults=None, params=None):
+        entries[name] = (
+            operation,
+            defaults or {},
+            {
+                "parameters": params or {},
+                "confirm": target.kind == "switch",
+            },
         )
-        response.raise_for_status()
-        return response.json()
 
-    async def registries(self):
-        url = (
-            self.settings.ha_url.rstrip("/").replace("http:", "ws:", 1).replace("https:", "wss:", 1)
-            + "/api/websocket"
-        )
-        result = {}
-        async with websockets.connect(url, proxy=None, open_timeout=8, max_size=8_000_000) as ws:
-            await asyncio.wait_for(ws.recv(), 8)
-            await ws.send(json.dumps({"type": "auth", "access_token": await self.credentials.token()}))
-            if json.loads(await asyncio.wait_for(ws.recv(), 8))["type"] != "auth_ok":
-                raise ValueError("HA authentication rejected")
-            for index, kind in enumerate(("area", "device", "entity"), 1):
-                await ws.send(json.dumps({"id": index, "type": f"config/{kind}_registry/list"}))
-                reply = json.loads(await asyncio.wait_for(ws.recv(), 10))
-                if not reply.get("success"):
-                    raise ValueError("Registry access rejected")
-                result[kind] = reply["result"]
-        return result
+    for cap in target.capabilities(grants):
+        op = cap.name
+        if op in POWER:
+            brightness = (
+                {"brightness_pct": {"type": "number", "min": 1, "max": 100}}
+                if (op == "light.set" and cap.maximum is not None)
+                else {}
+            )
+            add("turn_on", op, {"power": "on"}, brightness)
+            add("turn_off", op, {"power": "off"})
+        elif op in PARAMETER_SERVICES:
+            name, key = PARAMETER_SERVICES[op]
+            rule = (
+                {"enum": cap.choices}
+                if cap.choices
+                else {"type": "number", "min": cap.minimum, "max": cap.maximum}
+            )
+            add(name, op, params={key: {**rule, "required": True}})
+        elif op == "cover.state":
+            for state in cap.choices:
+                if state in COVERS:
+                    add(COVERS[state], op, {"state": state})
+    return entries
+
+
+def _value(value):
+    if value is None:
+        return "unavailable"
+    if type(value) is bool:
+        return "on" if value else "off"
+    return str(value) if isinstance(value, (int, float, str)) else "unknown"
+
+
+class PlannerHome:
+    def __init__(self, service):
+        self.service = service
+        self.adapter = MilocoHome(service) if service is not None else None
+        self.entities, self.bindings = {}, {}
+        self.last_sync = self.error = None
+
+    @property
+    def connected(self):
+        return self.last_sync is not None and self.error is None and bool(self.adapter.scope)
 
     async def discover(self):
-        states, service_list = await asyncio.gather(
-            self.request("GET", "/states"), self.request("GET", "/services")
-        )
-        registries = await self.registries()
-        self.services = {row["domain"]: row["services"] for row in service_list}
-        areas = {row["area_id"]: row["name"] for row in registries["area"]}
-        devices = {row["id"]: row for row in registries["device"]}
-        entries = {row["entity_id"]: row for row in registries["entity"]}
-        entities = {}
-        for state in states:
-            eid = state["entity_id"]
-            entry = entries.get(eid, {})
-            if entry.get("disabled_by") or entry.get("hidden_by"):
-                continue
-            device = devices.get(entry.get("device_id"), {})
-            attrs = state.get("attributes", {})
-            domain = eid.split(".")[0]
-            room = areas.get(entry.get("area_id") or device.get("area_id"), "")
-            entities[eid] = Entity(
-                id=eid,
-                name=attrs.get("friendly_name", eid),
-                room=room,
-                domain=domain,
-                state=state["state"],
-                category=entry.get("entity_category"),
-                attributes={k: v for k, v in attrs.items() if k in ATTRIBUTES},
-                capabilities=capabilities(domain, attrs, self.services),
-            )
-        self.entities, self.last_sync, self.error = entities, time.time(), None
+        if self.adapter is None:
+            return []
+        try:
+            snap = await self.adapter.snapshot()
+        except Exception as exc:
+            self.entities, self.bindings = {}, {}
+            self.error = type(exc).__name__
+            raise
+        entities, bindings = {}, {}
+        observed = {obs.entity_id: obs for obs in snap.observations}
+        targets = self.adapter.household_controls
+        grants = self.service.authorized_operations()
+        for item in snap.entities:
+            if target := targets.get(item.id):
+                entities[item.id] = Entity(
+                    id=item.id,
+                    name=item.name,
+                    room=item.room or "",
+                    domain=target.kind,
+                    state=_value(target.current()) if target.online else "unavailable",
+                    attributes=target.attributes(),
+                    capabilities={k: v[2] for k, v in _routes(target, grants).items()},
+                )
+            elif (obs := observed.get(item.id)) is not None:
+                refs = {b.source: b.external_id for b in item.bindings}
+                if "miloco-iid" not in refs:
+                    continue
+                bindings[item.id] = refs
+                entities[item.id] = Entity(
+                    id=item.id,
+                    name=item.name,
+                    room=item.room or "",
+                    domain="sensor",
+                    state=_value(obs.value),
+                    attributes={"unit_of_measurement": obs.unit} if obs.unit else {},
+                )
+        self.entities, self.bindings, self.last_sync, self.error = entities, bindings, time.time(), None
         return list(entities.values())
 
-    async def read(self, entity_id):
-        if entity_id not in self.entities:
-            raise ValueError("Unknown entity")
-        raw = await self.request("GET", "/states/" + quote(entity_id, safe=""))
-        return {
-            "state": raw["state"],
-            "attributes": {k: v for k, v in raw.get("attributes", {}).items() if k in ATTRIBUTES},
-        }
+    def configured_id(self, device):
+        targets = self.adapter.household_controls if self.adapter else {}
+        if device.entity_id in targets:
+            return device.entity_id
+        hits = [t for t in targets.values() if t.kind == "light" and device.did and t.did == device.did]
+        if device.power_siid or device.power_piid:
+            iid = f"prop.{device.power_siid}.{device.power_piid}"
+            hits = [t for t in hits if t.fields.get("power") and t.fields["power"].iid == iid]
+        return hits[0].id if len(hits) == 1 else None
 
-    async def execute(self, action):
-        validate_action(action, self.entities)
-        domain = self.entities[action.entity_id].domain
-        await self.request(
-            "POST",
-            f"/services/{domain}/{action.service}",
-            json={"entity_id": action.entity_id, **action.parameters},
+    async def read(self, entity_id):
+        target = self.adapter.household_controls.get(entity_id)
+        if target:
+            iids = [iid for iid, spec in target.properties.values() if spec.get("readable")]
+            rows = (
+                await self.service.read(target.did, iids, home_id=target.home_id)
+                if iids and target.online
+                else []
+            )
+            fresh = replace(target, raw={r["iid"]: r["value"] for r in rows if r["code"] == 0})
+            return {
+                "state": _value(fresh.current()),
+                "attributes": fresh.attributes(),
+                "identity": [target.scope, target.device_spec, self.service.grant_state()[0]],
+            }
+        refs = self.bindings.get(entity_id)
+        if not refs:
+            raise ValueError("unknown_device")
+        rows = await self.service.read(
+            refs["miloco-device"], [refs["miloco-iid"]], home_id=refs["miloco-home"]
         )
+        return {"state": _value(rows[0]["value"]), "attributes": self.entities[entity_id].attributes}
+
+    async def execute_current(self, action, *, request_id, guard, identity):
+        target = self.adapter.household_controls.get(action.entity_id)
+        if not target or not guard() or not identity:
+            raise ValueError("device_binding_changed")
+        scope, device_spec, epoch = identity
+        if scope != target.scope or device_spec != target.device_spec:
+            raise ValueError("device_binding_changed")
+        grants = self.service.authorized_operations()
+        validate_action(action, self.entities)
+        route = _routes(target, grants).get(action.service)
+        if not route:
+            raise ValueError("device_authority_required")
+        op, defaults, _ = route
+        desired = {**defaults, **action.parameters}
+        if "brightness_pct" in desired:
+            desired["brightness"] = max(1, round(desired.pop("brightness_pct") * 255 / 100))
+        values, revisions = target.command(op, desired, grants)
+        outcome = await self.service.control(
+            target.did,
+            scope=scope,
+            request_id=request_id,
+            values=values,
+            expected_revisions=revisions,
+            expected_epoch=epoch,
+            expected_device_spec=device_spec,
+            dispatch_guard=guard,
+        )
+        if outcome["status"] != "accepted":
+            raise ValueError("device_write_unconfirmed")
 
 
 def validate_action(action, entities):

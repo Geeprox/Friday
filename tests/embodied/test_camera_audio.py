@@ -429,7 +429,7 @@ def test_audio_reset_fault_discards_the_broken_model_and_keeps_completed_request
 def test_public_audio_input_expires_without_mutating_the_admitted_snapshot(monkeypatch):
     from homeplane.embodied import home_service as module
     clock=[0.0];monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:clock[0]))
-    s=voice_service(module);s.enabled=s.armed=True;s.owner=None;s.curtain=SimpleNamespace(state={})
+    s=voice_service(module);s.enabled=s.armed=True;s.owner=None
     s.attention=SimpleNamespace(public=[]);s.gesture=SimpleNamespace(public={});s.speaker=SimpleNamespace(state={})
     s.runtime_log=SimpleNamespace(export=lambda:[]);s.audio_input_at=0
     s.state['audio_input']={'status':'ready','reason':None,'age_basis':'local_sdk_receive'}

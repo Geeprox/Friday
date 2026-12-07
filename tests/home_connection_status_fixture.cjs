@@ -3,29 +3,29 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(process.argv[2], 'homeplane/static/app.js'), 'utf8');
-const begin = source.indexOf('function showHaStatus(output) {');
+const begin = source.indexOf('function showMilocoStatus(output) {');
 const end = source.indexOf('function renderLocalReadSources', begin);
 assert(begin >= 0 && end > begin);
-const context = vm.createContext({haStatus:null, snapshot:null, location:{search:''},
+const context = vm.createContext({milocoStatus:null, settingsData:null, safeSettingsLink:()=>null,
   settingsMessage:(output,text)=>{output.message=text;}, detail:()=>({}), copyName:value=>value});
 vm.runInContext(source.slice(begin,end),context);
 const cases = [
-  [{configured:true,credential_available:true}, '本机已有登录记录'],
-  [{configured:true,credential_available:true,home_readable:true}, '家庭只读连接正常'],
-  [{configured:true,credential_available:true,server_acceptance:'unavailable'}, '现有登录暂不可用'],
-  [{configured:true,credential_available:false}, '本机登录记录未就绪'],
+  [{credential_available:true,authorization_state:'saved_record_available'}, '本机服务凭据已保存'],
+  [{credential_available:true,home_readable:true}, '已读取米家家庭'],
+  [{credential_available:true,authorization_state:'login_required'}, '完成账号绑定'],
+  [{credential_available:false,authorization_state:'unavailable'}, '检查 Miloco 服务'],
 ];
 for (const [status, expected] of cases) {
   const output = {setAttribute(){},append(){}};
-  context.haStatus=status;
-  context.showHaStatus(output);
+  context.milocoStatus=status;
+  context.showMilocoStatus(output);
   assert(output.message.includes(expected));
   assert.notEqual(output.message,'已授权');
 }
 console.log('PASS actual Settings consumer distinguishes saved record, readable home and unavailable authorization');
 
 const consumerBegin=source.indexOf('function arlRefreshNotice(report) {');
-const consumerEnd=source.indexOf('function showHaStatus(output) {',consumerBegin);
+const consumerEnd=source.indexOf('function showMilocoStatus(output) {',consumerBegin);
 assert(consumerBegin>=0&&consumerEnd>consumerBegin);
 const consumers=vm.createContext({el:(_tag,text)=>({text}),console});
 vm.runInContext(source.slice(consumerBegin,consumerEnd),consumers);
@@ -55,14 +55,20 @@ const statusBegin=source.indexOf('  let arlConsumerSequence = 0;');
 const statusEnd=source.indexOf('  const checkArl = async path',statusBegin);
 assert(statusBegin>=0&&statusEnd>statusBegin);
 const statusOutput={rows:[],isConnected:true,append(row){this.rows.push(row.text);}};
-const statusContext=vm.createContext({arl:{output:statusOutput},document:{body:{dataset:{consoleReadOnly:'false'}}},copyName:value=>value,el:(_tag,text)=>({text}),arlRefreshNotice:consumers.arlRefreshNotice,settingsMessage:(output,text)=>{output.message=text;output.rows=[];}});
-vm.runInContext(source.slice(statusBegin,statusEnd)+'\n globalThis.displayArl=showArl;',statusContext);
-statusContext.displayArl(knownPending);
-assert.equal(statusOutput.message,'ARL 已连接');
-assert(statusOutput.rows.some(text=>text.includes('保留上次服务状态')));
-statusContext.displayArl(unknownPending);
-assert(statusOutput.message.includes('尚无最近连接记录'));
-assert(!statusOutput.message.includes('不可用'));
-statusContext.displayArl({status:'disconnected',metadata_refresh_pending:false});
-assert.equal(statusOutput.message,'共享服务未连接');
-console.log('PASS actual ARL display preserves known state during local busy and keeps unknown distinct from disconnection');
+const arlSource=fs.readFileSync(path.join(process.argv[2],'homeplane/static/arl-status.js'),'utf8');
+const statusContext=vm.createContext({arl:{output:statusOutput},page:'Settings',loadArlStatus:()=>import('data:text/javascript;base64,'+Buffer.from(arlSource).toString('base64')),
+  document:{body:{dataset:{consoleReadOnly:'false'}}},el:(_tag,text)=>({text}),
+  settingsMessage:(output,text)=>{output.message=text;output.rows=[];}});
+const display=source.slice(statusBegin,statusEnd).replace("import('/static/arl-status.js')","loadArlStatus()");
+vm.runInContext(display+'\n globalThis.displayArl=showArl;',statusContext);
+async function checkArlDisplay(){
+  await statusContext.displayArl(knownPending);
+  assert.match(statusOutput.message,/上次健康通信正常.*正在刷新/);
+  assert(statusOutput.rows.some(text=>text.includes('等待本次检查完成')));
+  await statusContext.displayArl(unknownPending);
+  assert.match(statusOutput.message,/尚无最近确认记录/);
+  await statusContext.displayArl({status:'disconnected',metadata_freshness:'current'});
+  assert.match(statusOutput.message,/连接检查失败/);
+  console.log('PASS actual ARL Settings display preserves known and unknown states during refresh');
+}
+checkArlDisplay().catch(error=>{console.error(error);process.exitCode=1;});

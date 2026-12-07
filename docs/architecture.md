@@ -4,11 +4,27 @@ Linux x86_64 CPU 适配的独立环境、ARL 入口、验证范围和平台边�
 
 模块入口、状态所有权、依赖图和治理记录见[架构治理](architecture-governance.md)。
 
-`homeplane/` is the current control plane; `friday/` retains the optional legacy
-camera-oriented API. The default homeplane adapter is the explicit Simulator.
-HA ingress reads states and area/device/entity registries. Action planning and
-execution have separate capability, authority, freshness and idempotency checks.
-Unknown results do not trigger blind retries.
+`homeplane/` 为桌面、容器和 CLI 提供家庭数据，默认使用模拟器。选择米家后，Friday 通过 Miloco 的家庭目录核对当前账号、家庭、设备和 MIoT 规格，按在线设备批量读取属性。每个功能都保留设备标识及服务和属性编号。授权按家庭、设备、能力和规格版本保存。操作回执区分网关接受、属性读回和实物确认。
+
+```mermaid
+flowchart LR
+    F[Friday 桌面与 Console] --> H[Home Core]
+    H --> M[Miloco 家庭目录和批量或逐设备状态接口]
+    M --> D[米家设备]
+    D --> M
+    M --> S[中枢状态变更订阅]
+    S --> H
+    D --> G[支持本地推送的中枢网关]
+    G -->|原始 MIoT 事件与参数| S
+    P[手机点歌] --> N[KTV 房间服务]
+    N --> T[Friday KTV 电视端]
+```
+
+受管订阅组件在 Miloco 的现有进程复用当前家庭连接。订阅启动或重连时只用当前目录登记事件来源，重连后的首份属性上报建立新的基线。HTTP 读数缺采样时间时保留未知，属性推送可携带中枢记录时间。网关支持本地推送时，原始事件按设备规格进入家庭事件记录和 RuleIR 事件触发器。设备详情分别显示声明、订阅请求和实际接收记录。[设备与订阅说明](miloco-device-changes.md)
+
+按房间或实体调用 `/api/query` 时，Friday 先用当前家庭目录核对范围，状态查询若指定温度等能力，只采样匹配的可读属性及其依赖。派生测量保留登记的来源，服务状态保留同服务的读数，开关授权保留所需的通道模式。仅上报变化的属性取自已收到的推送。设备读回后再次核对目录，移房、换家庭或变更规格的在途结果会作废。局部查询的 `snapshot_ref` 标识本次实际采样，覆盖全屋时沿用完整快照的版本。翻页重新核验当前权限与实体绑定，并沿用首屏的版本和取值时刻。首次进入首页、设备列表或摄像头列表只读取家庭总览，基础控制台和自动化按需读取完整快照。
+
+在已有家庭会话里问「客厅温度多少」时，问答先用当前米家目录匹配获准的房间、设备和状态名称，再由家庭查询读取目标房间的状态。目录匹配和需要补选房间的回合都可以在零设备采样下完成。解释期间若家庭或来源改变，原问题会在下一次设备采样前失效。
 
 The browser renders source-backed state and optional imported geometry.
 `home_layout.py` validates and privately persists Mi Home imports.
@@ -21,9 +37,7 @@ are derived from the current user; it does not embed an author's repository path
 login session or signing identity. NAS and People content stay local. Optional
 ARL provides the model-runtime boundary and is not a prerequisite for simulation.
 
-HA REST 与 WebSocket 共用 `ha_protocol.py` 的有界消息解析与状态校验。
-HA 和 Simulator 各自核对登记、房间和当前身份材料，再用 `event_provenance.py`
-生成稳定来源摘要。历史事件查验继续比较原摘要、来源和当前权限。
+各家庭来源通过 `event_provenance.py` 核对登记实体及房间。米家事件携带当前家庭和实体的稳定来源摘要，切换账号或家庭后按新来源查询。
 
 CLI 与 HTTP 的 doctor 报告由 `diagnostics.py` 生成，使用实际跟踪存储的默认保留值。
 Geek 会话、清单与后台服务共用 `geek_contracts.py`，数据模型无需加载 Worker 生命周期。

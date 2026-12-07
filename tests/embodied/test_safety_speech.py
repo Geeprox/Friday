@@ -64,26 +64,46 @@ async def revoke(incident, change, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transport", ["notify", "media_player", "homepod"])
+@pytest.mark.parametrize("transport", ["panel", "local", "homepod"])
 @pytest.mark.parametrize("change", [None, "false_alarm", "restored", "policy", "removed", "storage"])
 async def test_incident_scope_is_rechecked_after_audio_preparation(
     incident, rig, monkeypatch, transport, change
 ):
     entered, release = asyncio.Event(), asyncio.Event()
     stream = AsyncMock()
-    if transport == "notify":
-        session = json.loads(rig.session.read_text())
-        rig.session.write_text(json.dumps({**session, "expires_at": 0}))
+    if transport == "panel":
+        original = rig.fixture.devices.catalog
+        calls = 0
 
-        async def hook(request):
-            if request.url.path == "/auth/token":
+        async def catalog():
+            nonlocal calls
+            result = await original()
+            calls += 1
+            if calls == 2:
                 entered.set()
                 await release.wait()
+            return result
 
-        rig.hook = hook
+        monkeypatch.setattr(rig.fixture.devices, "catalog", catalog)
     else:
         rig.config["speech_output"] = transport
-        rig.states.extend(["idle", "idle", "playing", "idle"])
+        if transport == "local":
+            monkeypatch.setattr(synthesis, "SPEECH_PLATFORM", "darwin")
+
+            class Child:
+                reaper = None
+
+                def __init__(self, *args):
+                    pass
+
+                async def start(self):
+                    await stream()
+                    return SimpleNamespace(wait=AsyncMock(return_value=0))
+
+                async def close(self):
+                    pass
+
+            monkeypatch.setattr(synthesis, "LocalChild", Child)
 
         async def synth(text, **options):
             entered.set()
@@ -109,10 +129,10 @@ async def test_incident_scope_is_rechecked_after_audio_preparation(
         await revoke(incident, change, monkeypatch)
         release.set()
         await asyncio.wait_for(work, 3)
-        writes = sum(request.url.path.startswith("/api/services/") for request in rig.calls)
+        writes = len(rig.calls)
         if change is None:
-            assert writes == (0 if transport == "homepod" else 1)
-            assert stream.await_count == (1 if transport == "homepod" else 0)
+            assert writes == (1 if transport == "panel" else 0)
+            assert stream.await_count == (0 if transport == "panel" else 1)
             assert incident.store.event(incident.event["id"])["announcement"] == dict(
                 status="accepted", physical_audio_confirmed=False
             )
@@ -132,7 +152,7 @@ async def test_withdrawal_after_external_dispatch_remains_unconfirmed(incident, 
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def hook(request):
-        if request.url.path == "/api/services/notify/send_message":
+        if request.url.path.endswith("/control"):
             entered.set()
             await release.wait()
 
@@ -148,7 +168,7 @@ async def test_withdrawal_after_external_dispatch_remains_unconfirmed(incident, 
         await asyncio.wait_for(work, 3)
         saved = incident.store.event(incident.event["id"])
         assert saved["announcement"] == dict(status="unconfirmed", physical_audio_confirmed=False)
-        assert sum(request.url.path.startswith("/api/services/") for request in rig.calls) == 1
+        assert len(rig.calls) == 1
     finally:
         release.set()
         await asyncio.gather(work, return_exceptions=True)

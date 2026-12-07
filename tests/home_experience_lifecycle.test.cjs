@@ -80,3 +80,19 @@ test('an initial outage has a usable retry and a failed refresh retains the last
  assert.equal(f.context.data.generated_at,2);assert.equal(f.view.children[0].text,'家庭空间');
  assert.equal(f.toasts.length,1);assert.equal(f.toasts[0][0],'家庭状态同步暂时中断');
 });
+
+test('居民首页只请求总览，基础控制台和自动化保留完整快照入口',()=>{
+ const shell=fs.readFileSync('homeplane/static/app.js','utf8');
+ const route=shell.slice(shell.indexOf('function startsWithOverview()'),shell.indexOf('function renderSourceStatus()'));
+ const begin=shell.indexOf('render();',shell.indexOf('const initial=pageLocation()'));
+ const boot=shell.slice(begin,shell.indexOf('globalThis.addEventListener',begin));
+ for(const [page,surface,expected] of [
+  ['Home','product',0],['Devices','product',0],['Cameras','product',0],
+  ['Home','legacy',1],['Automations','product',1],['Settings','product',1],
+ ]){
+  let renders=0,reads=0;
+  vm.runInNewContext(route+boot,{page,basicExperiencePage:null,document:{body:{dataset:{consoleSurface:surface}}},
+   render:()=>renders++,refresh:()=>reads++});
+  assert.equal(renders,1);assert.equal(reads,expected,page+' '+surface);
+ }
+});

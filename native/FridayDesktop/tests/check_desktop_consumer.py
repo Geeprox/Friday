@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -15,8 +16,7 @@ backend = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = backend
 spec.loader.exec_module(backend)
 import httpx
-from homeplane import api, ha_setup
-from homeplane.settings import SettingsConfig
+from homeplane import api
 from homeplane.simulator import Simulator
 
 ORIGIN = 'http://127.0.0.1:8740'
@@ -30,14 +30,13 @@ class ConsumerChecks(unittest.IsolatedAsyncioTestCase):
         self.data = Path(self.directory.name).resolve()
         self.patches = [patch.object(backend, name, value) for name, value in {
             'BASE': self.data, 'CONFIG': self.data / 'settings.json',
-            'CREDENTIAL': self.data / 'absent-credential.json',
-            'NEW_CREDENTIAL': self.data / 'new-credential.json',
-            'STATE': self.data / 'desktop', 'config': lambda: SettingsConfig(),
+            'STATE': self.data / 'desktop',
         }.items()]
+        self.patches.append(patch.dict(os.environ, {'MILOCO_HOME': str(self.data / 'miloco'),
+                                                   'FRIDAY_EMBODIED_DATA': str(self.data / 'embodied')}))
         self.patches += [patch.object(socket.socket, name, blocked) for name in ('connect', 'connect_ex', 'bind', 'listen')]
         self.patches += [patch.object(socket, name, blocked) for name in ('getaddrinfo', 'create_connection')]
-        self.patches += [patch.object(api, 'DEFAULT_HOME', self.data / 'absent-arl'),
-                         patch.object(ha_setup, 'CREDENTIAL_PATH', self.data / 'new-credential.json')]
+        self.patches.append(patch.object(api, 'DEFAULT_HOME', self.data / 'absent-arl'))
         for p in self.patches:
             p.start()
         self.wrapper = backend.DesktopService()
@@ -111,7 +110,7 @@ class ConsumerChecks(unittest.IsolatedAsyncioTestCase):
         r = await self.client.post('/api/home-flow/turn', json=self.request(session, text='以后我回家不要自动开空调'))
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIn(r.json()['phase'], ['preview', 'select', 'refused', 'unavailable', 'result'])
-        self.assertFalse((self.data / 'new-credential.json').exists())
+        self.assertFalse((self.data / 'miloco/config.json').exists())
 
     async def test_effects_mode_and_playback_remain_closed(self):
         session = await self.ready()

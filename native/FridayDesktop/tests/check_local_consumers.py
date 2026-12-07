@@ -24,7 +24,7 @@ backend = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = backend
 spec.loader.exec_module(backend)
 import httpx
-from homeplane import api, ha_setup
+from homeplane import api
 from homeplane.arl import ARLRuntime
 from homeplane.contracts import Snapshot
 from homeplane.nas_connection.contracts import NASConnectionConfig, NASCredentials
@@ -40,11 +40,12 @@ def blocked(*_args, **_kwargs):
 
 
 class SyntheticReadOnlyAdapter:
-    """Protocol stub, deliberately not a Simulator or a live HA adapter."""
+    """仅提供合成家庭的米家读取协议。"""
+    url = "http://127.0.0.1:1810"
     def __init__(self):
         self.closed = False
         self.snapshot_value = Snapshot(
-            mode="ha-read-only", version="SYNTHETIC:local-consumers",
+            mode="miloco", version="SYNTHETIC:local-consumers",
             generated_at=datetime.now(timezone.utc), entities=[], observations=[],
             states=[], rules=[], events=[],
             limitations=["Explicit synthetic contract fixture; no real household qualification"],
@@ -55,8 +56,11 @@ class SyntheticReadOnlyAdapter:
             raise AssertionError("Snapshot after adapter close")
         return self.snapshot_value
 
+    def grants(self):
+        return {}
+
     def health(self):
-        return {'mode': 'ha-read-only', 'transport': 'offline' if self.closed else 'online',
+        return {'mode': 'miloco', 'transport': 'offline' if self.closed else 'online',
                 'authentication_available': True, 'observation_gap': self.closed}
 
     async def close(self):
@@ -75,27 +79,26 @@ class LocalConsumerChecks(unittest.IsolatedAsyncioTestCase):
         self.data = Path(self.directory.name).resolve()
         self.adapters = []
 
-        async def synthetic_real_adapter(_renewal):
+        async def synthetic_real_adapter():
             adapter = SyntheticReadOnlyAdapter()
             self.adapters.append(adapter)
-            return SettingsConfig(ha_url="http://synthetic.invalid:8123"), adapter, await adapter.snapshot()
+            return SettingsConfig(miloco_url=adapter.url), adapter, await adapter.snapshot()
 
         self.patches = [patch.object(backend, name, value) for name, value in {
             "BASE": self.data, "CONFIG": self.data / "absent-config.json",
-            "CREDENTIAL": self.data / "absent-ha-credential.json",
-            "NEW_CREDENTIAL": self.data / "absent-new-ha-credential.json",
-            "STATE": self.data / "desktop", "config": lambda: SettingsConfig(),
+            "STATE": self.data / "desktop",
             "arl_runtime": lambda: ARLRuntime(lambda: self.data / "absent-arl"),
             "real_adapter": synthetic_real_adapter,
         }.items()]
+        self.patches.append(patch.dict(os.environ, {"MILOCO_HOME": str(self.data / "miloco"),
+                                                   "FRIDAY_EMBODIED_DATA": str(self.data / "embodied")}))
         self.patches += [patch.object(socket.socket, name, blocked)
                          for name in ("connect", "connect_ex", "bind", "listen")]
         self.patches += [patch.object(socket, name, blocked)
                          for name in ("getaddrinfo", "create_connection")]
         self.patches += [patch.object(asyncio, "create_subprocess_exec", blocked),
                          patch.object(asyncio, "create_subprocess_shell", blocked),
-                         patch.object(api, "DEFAULT_HOME", self.data / "absent-arl"),
-                         patch.object(ha_setup, "CREDENTIAL_PATH", self.data / "absent-oauth.json")]
+                         patch.object(api, "DEFAULT_HOME", self.data / "absent-arl")]
         for p in self.patches:
             p.start()
         self.wrapper = backend.DesktopService()
@@ -142,7 +145,7 @@ class LocalConsumerChecks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(p["enabled"] for p in value["providers"]))
         self.assertFalse((backend.STATE / "nas-connection.json").exists())
         settings = await self.client.get("/api/settings")
-        self.assertEqual(settings.json()["credentials"]["nas"], "private_resolver_not_configured")
+        self.assertEqual(settings.json()["credentials"]["nas"], "local_endpoint_bound_private_store")
 
     async def test_two_typed_reads_reach_original_domain_and_context_fence(self):
         await self.connect()
@@ -180,7 +183,8 @@ class LocalConsumerChecks(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post(path, json={})
             self.assertEqual(response.status_code, 409, (path, response.text))
             self.assertEqual(response.json()["code"], "desktop_read_only")
-        for path in ("/api/settings/ha/discover", "/api/settings/miloco/models",
+        self.assertEqual((await self.client.get("/api/settings/ha/discover")).status_code, 404)
+        for path in ("/api/settings/miloco/models",
                      "/api/archive/media/a", "/api/family-media/originals/a"):
             self.assertEqual((await self.client.get(path)).status_code, 409, path)
 

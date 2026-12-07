@@ -52,5 +52,10 @@ class Element{
  hooks.onDevice(panel);assert.equal(writes.length,2,'multi-circuit panel click must open controls without actuating both');
  const inspector=root.querySelector('.spatial-panel');assert.equal(inspector.hidden,false);assert.equal(inspector.querySelectorAll('.type-control').length,2);
  hooks.onRoomDevices('客厅');assert.equal(inspector.querySelectorAll('.spatial-device-row').length,2);
+ overview.layout_scope='other-home';
+ overview.devices=[{...lamp,id:'other-device',layout_ids:[],room_id:null,controls:[{...lamp.controls[0],id:'other-control'}]}];
+ await owner.refresh();hooks.onRoomDevices('客厅','room');
+ assert.equal(root.querySelector('.spatial-panel').querySelectorAll('.spatial-device-row').length,0);
+ await hooks.onQuick({control:'lamp'});assert.equal(writes.length,2);
  owner.dispose();console.log('spatial controls: single command, fresh state, synchronized readback, unknown target, multi-circuit selection OK');
 })().catch(e=>{console.error(e);process.exitCode=1;});

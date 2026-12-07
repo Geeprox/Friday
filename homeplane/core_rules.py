@@ -1,9 +1,4 @@
-"""Project-owned S1-B rules on Core; no HA YAML/Geek/foreign-rule mutation.
-
-Reviewed local configuration uses atomic SQLite CAS. Only live HA ingress can
-schedule work, with leases, source bindings and the existing Action Gateway.
-Native/core-independent deployment is a separate, still unqualified backend.
-"""
+"""Friday 家庭规则通过当前家庭来源的实时订阅、授权和动作记录执行。"""
 
 import asyncio
 import json
@@ -18,8 +13,8 @@ from .automation_attention import AutomationAttention
 from .contracts import Event
 from .core_rule_contracts import CoreRulePlan, CoreRuleRecord, CoreRuleRun, core_record
 from .core_schedule import CoreSchedule
-from .ha import HAReadOnlyAdapter
-from .ha_control import bindings
+from .miloco_home import MilocoHome
+from .miloco_protocol import MilocoError
 from .rule_compiler import compile_rule, evaluate_rule
 from .rule_contracts import (
     CLOCK_TRIGGERS,
@@ -72,23 +67,18 @@ class CoreRules:
 
     def available(self):
         adapter = self.core.adapter
-        authority, _ = self.core.actions.authority() if self.core.actions else (None, None)
-        return bool(
-            self.owner.owned
-            and isinstance(adapter, HAReadOnlyAdapter)
-            and authority
-            and authority.ha_url.rstrip("/") == adapter.url
-            and authority.ha_instance == adapter.instance_id
-            and adapter.health().get("continuous_subscription")
-            and adapter.health().get("registry_available")
-            and adapter.health().get("transport") == "online"
-            and adapter.health().get("diagnostic_journal_available")
-            and not adapter.health().get("observation_gap")
-        )
+        if not self.owner.owned or self.core.actions is None:
+            return False
+        if not isinstance(adapter, MilocoHome) or not self.core.actions.authority_revision():
+            return False
+        health = adapter.health()
+        return bool(health.get("continuous_subscription") and health.get("registry_available")
+                    and health.get("transport") == "online" and health.get("diagnostic_journal_available")
+                    and not health.get("observation_gap"))
 
     def context(self):
         a = self.core.adapter
-        _, revision = self.core.actions.authority() if self.core.actions else (None, None)
+        revision = self.core.actions.authority_revision() if self.core.actions else None
         return {
             "available": self.available(),
             "owner_available": self.owner.owned,
@@ -172,9 +162,9 @@ class CoreRules:
             raise ValueError("unsupported_core_compilation")
         if rule.execution.allow_partial_lighting:
             targets = {action.target for action in rule.actions}
-            mapped = [bindings(entity) for entity in snapshot.entities if entity.id in targets]
-            if (len(mapped) != len(targets) or any(bound is None for bound in mapped)
-                    or len({bound[1] for bound in mapped if bound}) != len(targets)):
+            controls = self.core.adapter.household_controls if isinstance(self.core.adapter, MilocoHome) else {}
+            devices = {controls[target].did for target in targets if target in controls}
+            if len(devices) != len(targets):
                 raise ValueError("partial_lighting_requires_distinct_registered_devices")
         return compilation
 
@@ -184,9 +174,22 @@ class CoreRules:
         for item in rules:
             if isinstance(item.trigger, CLOCK_TRIGGERS):
                 continue
-            edges.setdefault(item.trigger.entity, set()).update(
-                a.target for a in item.actions if hasattr(a, "target")
-            )
+            affected = edges.setdefault(item.trigger.entity, set())
+            for action in item.actions:
+                if not hasattr(action, "target"):
+                    continue
+                affected.add(action.target)
+                controls = getattr(self.core.adapter, "household_controls", {})
+                target = controls.get(action.target)
+                if target is None:
+                    continue
+                keys = action.desired if isinstance(action, DeviceInstruction) else ["power"]
+                if getattr(action, "brightness", None) is not None:
+                    keys = [*keys, "brightness"]
+                for key in keys:
+                    if field := target.fields.get(key):
+                        # 服务动作实际改变这个原始属性，属性推送可能再次触发规则。
+                        affected.add(target.entity.physical_source_id + ":" + field.iid)
         done, visiting = set(), set()
 
         def visit(node):
@@ -282,7 +285,7 @@ class CoreRules:
             if request.catalog_selection:
                 origin = self._catalog_origin(request.catalog_selection)
             start_paused = request.start_paused or request.catalog_selection is not None
-            _, authority = self.core.actions.authority()
+            authority = self.core.actions.authority_revision()
             identifier = str(uuid4())
             new = core_record(
                 "core:version:" + identifier,
@@ -329,7 +332,7 @@ class CoreRules:
         snapshot = await self.core.snapshot()
         self._live(plan)
         require_future_once(plan.new.rule.trigger, datetime.now(UTC))
-        _, revision = self.core.actions.authority()
+        revision = self.core.actions.authority_revision()
         if (
             adapter is not self.core.adapter
             or plan.context_fingerprint != self.context()["fingerprint"]
@@ -558,7 +561,7 @@ class CoreRuleRuntime:
         records = [r for r in self.manager.records() if r.enabled]
         for event in events:
             if (
-                event.kind == "state-transition"
+                self._live_trigger(event)
                 and event.payload.get("trigger_eligible") is True
                 and any(not isinstance(r.rule.trigger, CLOCK_TRIGGERS)
                         and r.rule.trigger.entity == event.payload.get("entity_id") for r in records)
@@ -684,7 +687,7 @@ class CoreRuleRuntime:
         try:
             async with asyncio.timeout(2):
                 return await self.core.snapshot()
-        except (TimeoutError, ConnectionError, httpx.TransportError):
+        except (TimeoutError, ConnectionError, httpx.TransportError, MilocoError):
             # 只自动恢复读快照中断。清除旧事件和模式租约，等待重新核对后的新事件。
             self._recover_live_gap("snapshot_interrupted_no_replay")
             return None
@@ -887,7 +890,7 @@ class CoreRuleRuntime:
             or (item["event"].received_at or item["event"].wall_time) < self.modes["home.sleep"].issued_at
         ):
             return "event_precedes_current_mode_window"
-        _, revision = self.core.actions.authority()
+        revision = self.core.actions.authority_revision()
         if revision != record.authority_revision:
             return "authority_changed_requires_review"
         if self.manager.read(record.id) != record or not record.enabled:
@@ -895,9 +898,14 @@ class CoreRuleRuntime:
         return None
 
     @staticmethod
+    def _live_trigger(event):
+        return (event.kind == "state-transition" or event.kind == "source-report" and event.source == "miloco"
+                and bool(event.source_context) and event.payload.get("live_packet") is True
+                and event.payload.get("ingest_source") == "local_central" and bool(event.payload.get("event_iid")))
+
+    @staticmethod
     def _current_connection(adapter, event):
-        stream = getattr(adapter, "_stream", None)
-        connection = getattr(stream, "connection_id", None)
+        connection = getattr(adapter, "connection_id", None)
         return bool(connection and event.source_seq and event.source_seq.startswith(connection + ":"))
 
     async def ingest(self, adapter, event):
@@ -908,7 +916,7 @@ class CoreRuleRuntime:
                 or not self.manager.available()
                 or adapter is not self.core.adapter
                 or event.simulated
-                or event.kind != "state-transition"
+                or not self._live_trigger(event)
                 or event.payload.get("trigger_eligible") is not True
                 or event.boot_id != adapter._boot
                 or not self._current_connection(adapter, event)

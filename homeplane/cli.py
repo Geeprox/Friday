@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import json
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -13,16 +12,15 @@ from .simulator import Simulator
 def adapter_from_env(args):
     if args.mode == "simulator":
         return Simulator(Path(args.fixture)) if args.fixture else Simulator()
-    from .ha import HAReadOnlyAdapter
-    url, token, instance = os.getenv("HOME_HA_URL"), os.getenv("HOME_HA_TOKEN"), os.getenv("HOME_HA_INSTANCE")
-    if not all((url, token, instance)):
-        raise SystemExit("Set HOME_HA_URL, HOME_HA_TOKEN and HOME_HA_INSTANCE locally; never paste credentials in chat.")
-    return HAReadOnlyAdapter(url, token, instance)
+    from .miloco_devices import MilocoDevices
+    from .miloco_home import MilocoHome
+    from .settings import SettingsService
+    return MilocoHome(MilocoDevices(SettingsService()))
 
 
 def main():
     parser = argparse.ArgumentParser(prog="home", description="Home control plane; default simulated, live actions require a scoped local authority and explicit execution")
-    parser.add_argument("--mode", choices=["simulator", "ha-read-only"], default="simulator")
+    parser.add_argument("--mode", choices=["simulator", "miloco"], default="simulator")
     parser.add_argument("--fixture")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor")

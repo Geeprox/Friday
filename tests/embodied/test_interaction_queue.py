@@ -4,31 +4,48 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
+from tests.miloco_household_fixture import written
 from homeplane.embodied.household import DeviceCommands
 
 @pytest.mark.asyncio
-async def test_gesture_expiring_behind_another_command_never_reaches_miot():
-    lock=asyncio.Lock();service=SimpleNamespace(miot_cover=AsyncMock(return_value=dict(acknowledged=True,reached_target=False)))
-    commands=DeviceCommands(None,lock,service)
-    commands.inventory=AsyncMock(return_value=[dict(id='curtain',kind='cover',source_kind='miot',controllable=True,capabilities=['cover.position'],binding_revision='synthetic-binding')])
-    admitted=[True]
-    await lock.acquire()
-    task=asyncio.create_task(commands.command(None,'open','synthetic-gesture',target='curtain',dispatch_guard=lambda:admitted[0]))
-    await asyncio.sleep(0)
-    admitted[0]=False;lock.release()
-    result=await task
-    assert result['outcomes'][0]['code']=='stale_interaction' and not result['write_attempted'] and not result['acknowledged']
-    service.miot_cover.assert_not_called()
-    # 手动界面命令不受摄像头事件短有效期的约束。
-    manual=await commands.command(None,'open','synthetic-manual',target='curtain')
-    assert manual['acknowledged']
-    service.miot_cover.assert_awaited_once_with('open','synthetic-manual',expected_revision='synthetic-binding')
+async def test_gesture_expiring_behind_another_command_never_reaches_miloco(tmp_path):
+    from tests.test_miloco_household_controls import House, prop
+
+    house = House(tmp_path, "curtain", [(prop("target-position", "uint8", unit="percentage", scale=[0, 100, 1]), 0)])
+    lock = asyncio.Lock()
+    commands = DeviceCommands(house.core, lock)
+    selected = asyncio.Event()
+    inventory = commands.inventory
+
+    async def discovered():
+        items = await inventory()
+        selected.set()
+        return items
+
+    commands.inventory = discovered
+    try:
+        await house.grant_all()
+        admitted = [True]
+        async with lock:
+            task = asyncio.create_task(commands.command("窗帘", "open", "gesture", room="样例房间",
+                                                        dispatch_guard=lambda: admitted[0]))
+            await asyncio.wait_for(selected.wait(), 2)
+            admitted[0] = False
+        result = await task
+        assert result["outcomes"][0]["code"] == "stale_interaction" and not house.controls
+        manual = await commands.command("窗帘", "open", "manual", room="样例房间")
+        assert manual["acknowledged"] and len(house.controls) == 1
+        assert await commands.command("窗帘", "open", "manual", room="样例房间") == manual
+        assert len(house.controls) == 1
+    finally:
+        await house.home_adapter.close()
+        house.close()
 
 @pytest.mark.asyncio
-async def test_actual_ha_send_boundary_rechecks_event_after_plan(tmp_path):
+async def test_native_send_boundary_rechecks_event_after_plan(tmp_path):
     from tests.test_homeplane_device_controls import rig,plan
     from tests.test_homeplane_actions import close
-    core,rows,calls,fault,path,authority=rig(tmp_path)
+    core,rows,calls,fault,path,authority=await rig(tmp_path)
     try:
         trace=await plan(core,'light.set',{'power':'on'})
         assert trace.status=='planned'
@@ -44,8 +61,8 @@ async def test_actual_ha_send_boundary_rechecks_event_after_plan(tmp_path):
     ('ha:SIMULATED:lamp', 'unknown'),
     ('SIMULATED-legacy-lamp', 'light'),
 ])
-async def test_unconfirmed_ha_source_keeps_shared_queue_freshness_check(target, source_kind):
-    """缺少 HA 来源证据时不进入快速通道，排队过期后不能进入计划阶段。"""
+async def test_unregistered_source_keeps_shared_queue_freshness_check(target, source_kind):
+    """缺少原生来源证据时不进入快速通道，排队过期后不能进入计划阶段。"""
     lock = asyncio.Lock()
     core = SimpleNamespace(snapshot=AsyncMock(), actions=SimpleNamespace(plan=AsyncMock()))
     commands = DeviceCommands(core, lock)
@@ -72,12 +89,12 @@ async def test_unconfirmed_ha_source_keeps_shared_queue_freshness_check(target, 
 
 
 @pytest.mark.asyncio
-async def test_fresh_ha_gesture_dispatches_while_previous_readback_is_pending(tmp_path, monkeypatch):
+async def test_fresh_native_gesture_dispatches_while_previous_readback_is_pending(tmp_path, monkeypatch):
     """等待窗帘到位不能耗尽下一次手势的有效期。"""
     from tests.test_homeplane_device_controls import rig
     from tests.test_homeplane_actions import close
 
-    core, _, calls, *_ = rig(tmp_path)
+    core, _, calls, *_ = await rig(tmp_path)
     commands = DeviceCommands(core, asyncio.Lock())
     reading, release = asyncio.Event(), asyncio.Event()
     settle = core.actions._settle
@@ -101,7 +118,7 @@ async def test_fresh_ha_gesture_dispatches_while_previous_readback_is_pending(tm
         tasks.append(second)
         result = await asyncio.wait_for(asyncio.shield(second), 1)
         assert not first.done()
-        assert [json.loads(c.content)['position'] for c in calls] == [100, 0]
+        assert [written(c, "prop.7.1") for c in calls] == [100, 0]
         assert result['reached_target'] and not result['physical_confirmation']
     finally:
         release.set()
@@ -111,11 +128,11 @@ async def test_fresh_ha_gesture_dispatches_while_previous_readback_is_pending(tm
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('cancel_readback', [False, True])
-async def test_duplicate_ha_gesture_waits_for_own_readback_without_resend(tmp_path, monkeypatch, cancel_readback):
+async def test_duplicate_native_gesture_waits_for_own_readback_without_resend(tmp_path, monkeypatch, cancel_readback):
     from tests.test_homeplane_device_controls import rig
     from tests.test_homeplane_actions import close
 
-    core, _, calls, *_ = rig(tmp_path)
+    core, _, calls, *_ = await rig(tmp_path)
     commands = DeviceCommands(core, asyncio.Lock())
     reading, release = asyncio.Event(), asyncio.Event()
     settle = core.actions._settle
@@ -157,17 +174,17 @@ async def test_duplicate_ha_gesture_waits_for_own_readback_without_resend(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_ha_send_still_serializes_and_rejects_gesture_expiring_during_transport(tmp_path, monkeypatch):
-    from homeplane.ha_control import HADeviceWriter
+async def test_native_send_still_serializes_and_rejects_gesture_expiring_during_transport(tmp_path, monkeypatch):
+    from homeplane.miloco_household import Writer
     from tests.test_homeplane_device_controls import rig
     from tests.test_homeplane_actions import close
 
-    core, _, calls, fault, *_ = rig(tmp_path)
+    core, _, calls, fault, *_ = await rig(tmp_path)
     fault['mismatch'] = True  # 保持状态不变，单独检验发送前的最终时效检查。
     monkeypatch.setattr(core.actions, '_settle', AsyncMock(return_value={'position': 0}))
     commands = DeviceCommands(core, asyncio.Lock())
     sending, release, checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    send = HADeviceWriter.send
+    send = Writer.send
     admitted = [True]
     tasks = []
 
@@ -180,7 +197,7 @@ async def test_ha_send_still_serializes_and_rejects_gesture_expiring_during_tran
         checked.set()
         return admitted[0]
 
-    monkeypatch.setattr(HADeviceWriter, 'send', delayed_send)
+    monkeypatch.setattr(Writer, 'send', delayed_send)
     try:
         target = next(i['id'] for i in await commands.inventory() if i['kind'] == 'cover')
         first = asyncio.create_task(commands.command(
@@ -195,7 +212,7 @@ async def test_ha_send_still_serializes_and_rejects_gesture_expiring_during_tran
         admitted[0] = False
         release.set()
         results = await asyncio.wait_for(asyncio.gather(*tasks), 1)
-        assert len(calls) == 1 and json.loads(calls[0].content)['position'] == 100
+        assert len(calls) == 1 and written(calls[0], "prop.7.1") == 100
         assert not results[1]['write_attempted']
         assert results[1]['outcomes'][0]['code'] == 'stale_interaction'
     finally:

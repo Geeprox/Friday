@@ -176,7 +176,7 @@ def catalogue(snapshot):
                 capabilities=[
                     c.model_dump(
                         include={"name", "access", "unit", "minimum", "maximum", "step", "choices"},
-                        exclude_none=True,
+                        exclude_none=True, exclude_defaults=True,
                     )
                     for c in caps
                 ],
@@ -379,7 +379,7 @@ class CoreTaskText:
             + json.dumps(
                 dict(task=request.text, catalogue=public, timezone=context.household_timezone,
                      reference_time=local_reference),
-                ensure_ascii=False,
+                ensure_ascii=False, separators=(",", ":"),
             )
         )
         if len(prompt.encode()) > 12000:

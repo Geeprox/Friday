@@ -1,66 +1,18 @@
-"""Task-private HA transport and the explicitly selected living-room speaker."""
+"""使用住户选择的当前家庭屏、本机或独立 AirPlay 输出播报。"""
 
 import asyncio
-import json
-import re
-import threading
-import time
-import urllib.parse
-import urllib.request
+from uuid import uuid4
 
+from homeplane.embodied import panel_speech
 from homeplane.embodied.paths import PRIVATE, configuration
-from homeplane.embodied.speech_http import AsyncHA
 from homeplane.embodied.speech_lifecycle import SpeechExpired, output_lock, run_output
 
 VOICE_PAUSED = PRIVATE / "voice-paused"
 
 
-class HA:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.asynchronous = AsyncHA(lambda: PRIVATE)
-
-    def request(self, path, data=None):
-        with self.lock:
-            file = PRIVATE / "ha-session.json"
-            c = json.loads(file.read_text())
-            base = c["ha_url"].rstrip("/")
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if c["expires_at"] < time.time() + 60:
-                fresh = json.load(
-                    opener.open(
-                        urllib.request.Request(
-                            base + "/auth/token",
-                            data=urllib.parse.urlencode(
-                                {
-                                    "grant_type": "refresh_token",
-                                    "refresh_token": c["refresh_token"],
-                                    "client_id": c["client_id"],
-                                }
-                            ).encode(),
-                        ),
-                        timeout=10,
-                    )
-                )
-                c.update(fresh)
-                c["expires_at"] = time.time() + c.get("expires_in", 1800)
-                file.write_text(json.dumps(c))
-                file.chmod(0o600)
-            req = urllib.request.Request(
-                base + "/api/" + path,
-                headers={"Authorization": "Bearer " + c["access_token"], "Content-Type": "application/json"},
-                data=None if data is None else json.dumps(data, ensure_ascii=False).encode(),
-            )
-            with opener.open(req, timeout=20) as response:
-                return json.load(response)
-
-    async def arequest(self, path, data=None, *, guard):
-        return await self.asynchronous.request(path, data, guard=guard)
-
-
 class Speaker:
-    def __init__(self):
-        self.ha = HA()
+    def __init__(self, get_service=None):
+        self.get_service = get_service
         self.state = dict(status="idle", physical_audio_verified=False)
 
     async def say(self, text, *, current=None, revalidate=None):
@@ -71,7 +23,7 @@ class Speaker:
             return dict(self.state)
         try:
             config = configuration()
-            keys = ("speech_output", "speaker_entity", "speaker_notify", "viewer_host", "viewer_port")
+            keys = ("speech_output", "speaker_miloco", "main_origin")
             selection = {k: config.get(k) for k in keys}
             homepod = None
             if config.get("speech_output") == "homepod":
@@ -98,23 +50,20 @@ class Speaker:
                     if config.get("speech_output") == "homepod":
                         from .airplay import play
 
-                        return await play(self.ha, text, guard=guard)
-                    if config.get("speech_output") in {"media_player", "jbl"}:
-                        from .synthesis import play_media_player
+                        return await play(text, guard=guard)
+                    if config.get("speech_output") == "local":
+                        from .synthesis import play_local
 
-                        return await play_media_player(self.ha, text, config=config, guard=guard)
-                    entity = config.get("speaker_notify")
-                    if not isinstance(entity, str) or not re.fullmatch(r"notify\.[a-z0-9_]+", entity):
-                        raise ValueError("speech_output_unavailable")
-                    await self.ha.arequest(
-                        "services/notify/send_message",
-                        {
-                            "entity_id": entity,
-                            "message": json.dumps([text], ensure_ascii=False),
-                        },
-                        guard=guard,
-                    )
-                    return dict(status="accepted", requested_at=time.time(), physical_audio_verified=False)
+                        return await play_local(text, guard)
+                    if config.get("speech_output", "panel") != "panel":
+                        return {"status": "unavailable", "reason": "speech_output_selection_required"}
+                    panel = panel_speech.selected(config)
+                    if not panel:
+                        return {"status": "unavailable", "reason": "miloco_panel_required"}
+                    if self.get_service is None:
+                        return await panel_speech.worker_announce(config, panel, text, guard)
+                    body = panel_speech.Announcement(panel=panel, text=text, request_id=uuid4())
+                    return await panel_speech.announce(self.get_service, body, guard)
                 except SpeechExpired:
                     return guard.receipt()
                 except Exception as error:
@@ -130,7 +79,10 @@ class Speaker:
                         return dict(status="busy", physical_audio_verified=False)
                     return await perform(guard)
 
-            self.state = {**await run_output(exclusive, valid, revalidate=revalidate), "physical_audio_verified": False}
+            self.state = {
+                **await run_output(exclusive, valid, revalidate=revalidate),
+                "physical_audio_verified": False,
+            }
             if self.state["status"] == "expired" and VOICE_PAUSED.exists():
                 self.state["status"] = "paused"
         except asyncio.CancelledError:

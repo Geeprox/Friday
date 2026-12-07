@@ -166,12 +166,10 @@ async def test_permanent_exact_entity_scope_rechecked_before_send(tmp_path):
     from tests.test_homeplane_actions import close
     from tests.test_homeplane_device_controls import plan, rig
 
-    core, rows, calls, fault, path, authority = rig(tmp_path)
+    core, rows, calls, fault, path, authority = await rig(tmp_path)
     try:
-        permanent = authority.model_copy(
-            update={"expires_at": None, "external_entity_ids": ["light.simulated"]}
-        )
-        path.write_text(permanent.model_dump_json())
+        await authority.grants(False)
+        await authority.grants(did="light")
         snapshot = await core.snapshot()
         targets = core.actions.targets(snapshot)
         assert len(targets) == 1
@@ -180,9 +178,8 @@ async def test_permanent_exact_entity_scope_rechecked_before_send(tmp_path):
         denied = await plan(core, "climate.mode", {"hvac_mode": "cool"})
         assert allowed.status == "planned" and denied.status == "rejected" and not calls
         # A plan cannot survive a subsequent narrowing of the permanent grant.
-        path.write_text(
-            permanent.model_copy(update={"external_entity_ids": ["cover.simulated"]}).model_dump_json()
-        )
+        await authority.grants(False, did="light")
+        await authority.grants(did="cover")
         result = await core.actions.execute(allowed.action_id)
         assert result.status == "rejected" and not calls
     finally:

@@ -337,16 +337,16 @@ async def test_approved_daily_task_runs_on_real_clock_after_console_disposal(tmp
         selected = False
         while datetime.now(UTC) < due + timedelta(seconds=10) and (len(calls) < 2 or runtime.pending):
             now = datetime.now(UTC)
-            stream = app.state.core.adapter._stream
-            stream.receipts = {key: now for key in stream.rows}
-            stream.published_receipts = dict(stream.receipts)
+            for row in app.state.core.adapter.fixture.rows:
+                for iid, value in row["values"].items():
+                    app.state.core.adapter.fixture.push(row["did"], iid, value)
             if not selected and (due - now).total_seconds() < 1:
                 await app.state.home_experience.household_mode.select("awake")
                 selected = True
             await asyncio.sleep(0.02 if selected else min(0.5, max(0.02, (due - now).total_seconds() - 1)))
         assert [c.url.path for c in calls] == [
-            "/api/services/light/turn_on",
-            "/api/services/switch/turn_on",
+            "/api/miot/devices/light/control",
+            "/api/miot/devices/switch/control",
         ], runtime.status()
         assert runtime.status()["runs"][0]["status"] == "completed"
         await runtime.tick()

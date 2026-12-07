@@ -158,10 +158,11 @@ async def test_relative_task_uses_the_unmodified_background_clock_after_console_
         runtime=app.state.core_rule_runtime
         await app.state.home_experience.household_mode.select('awake')
         while datetime.now(UTC)<due+timedelta(seconds=6)and(len(calls)<2 or runtime.pending):
-            now=datetime.now(UTC);stream=app.state.core.adapter._stream
-            stream.receipts={key:now for key in stream.rows};stream.published_receipts=dict(stream.receipts)
+            for row in app.state.core.adapter.fixture.rows:
+                for iid, value in row["values"].items():
+                    app.state.core.adapter.fixture.push(row["did"], iid, value)
             await asyncio.sleep(.03)
-        assert [c.url.path for c in calls]==['/api/services/light/turn_on','/api/services/switch/turn_on'],runtime.status()
+        assert [c.url.path for c in calls]==['/api/miot/devices/light/control','/api/miot/devices/switch/control'],runtime.status()
         assert runtime.status()['clock']['one_off_tasks'][saved['id']]['state']=='completed'
         await runtime.tick();assert len(calls)==2 and len(model.calls)==1
 

@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Container
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Literal
@@ -18,6 +19,15 @@ from pydantic import (
 
 from .contracts import Contract
 from .family_media.contracts import FamilyMediaOriginalRef
+
+
+def state_entity_id(state_id: str, registered: Container[str]) -> str | None:
+    """状态标识和能力都可以包含冒号，取已登记实体中最长的匹配前缀。"""
+    prefix, separator, _ = state_id.rpartition(":")
+    while separator and prefix not in registered:
+        prefix, separator, _ = prefix.rpartition(":")
+    return prefix if separator else None
+
 
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")]
 Label = Annotated[str, Field(max_length=256, pattern=r"^[^\x00-\x1f\x7f]*$")]

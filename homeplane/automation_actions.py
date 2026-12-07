@@ -47,7 +47,7 @@ class AutomationActions:
 
     async def qualify(self,record):
         self.manager._allowed();snapshot=await self.core.snapshot()
-        _,revision=self.core.actions.authority()
+        revision=self.core.actions.authority_revision()
         if record.authority_revision!=revision or self.manager.scope(record.rule,snapshot)!=record.source_scope:
             raise ValueError('rule_needs_review')
         rule=record.rule

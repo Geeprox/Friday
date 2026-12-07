@@ -134,14 +134,18 @@ class ModelIntent(BaseModel):
     voice_revision:int|None=Field(default=None,ge=0,strict=True)
 
 
-def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None, archive=None, home_flow=None):
+def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None, archive=None, home_flow=None, miloco_read_only=False):
     router = APIRouter()
     from .voice_preferences import install as install_voice_preferences
     voice_preferences=install_voice_preferences(router,private=PRIVATE)
     from .audio_output import install as install_speech_output
-    install_speech_output(router)
+    from .panel_speech import source as panel_source
+    from .speech import Speaker
+    def get_speech_service():
+        return panel_source(core)
+    install_speech_output(router,get_service=get_speech_service)
     from .safety_api import install as install_safety
-    service.safety_output = install_safety(router, service, archive=archive,infrastructure=infrastructure)
+    service.safety_output = install_safety(router, service, archive=archive,infrastructure=infrastructure, speaker=Speaker(get_speech_service))
     devices = DeviceCommands(core, lock, service)
     if home_flow is not None:
         from .voice_questions import install as install_voice_questions
@@ -190,15 +194,35 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
                     ski_trails=ski_trail_options(preview=True), quest_routes=quest_route_options(teaching=True),
                     service=await service.status())
 
+    from ..simulator import Simulator
+
+    def current_miloco(request, write=False):
+        from ..miloco_device_api import local_service
+        from ..miloco_home import MilocoHome
+        from ..miloco_scenes import MilocoScenes
+
+        adapter = getattr(core, "adapter", None)
+        if not isinstance(adapter, MilocoHome):
+            return None
+        selected = adapter.service if adapter.url == adapter.service.settings.miloco_origin else None
+        return MilocoScenes(local_service(request, selected, write=write, read_only=miloco_read_only))
+
     @router.get('/api/embodied/scenes')
-    async def scenes():
-        try:return await service.scenes()
-        except (ValueError,OSError,TimeoutError):raise HTTPException(409,detail='mijia_scenes_unavailable')from None
+    async def scenes(request: Request):
+        if isinstance(getattr(core, "adapter", None), Simulator):
+            return {"source": "simulator", "simulated": True, "scenes": [], "can_grant": False}
+        if current := current_miloco(request):
+            from ..miloco_device_api import call
+            report = await call(current.listing())
+            return {**report, "can_grant": not miloco_read_only and not report["paused"]}
+        raise HTTPException(409, "miloco_source_inactive")
 
     @router.post('/api/embodied/scenes/run')
-    async def run_scene(request:SceneRun):
-        try:return await service.scenes(scene=request.scene,revision=request.revision,event_id=request.event_id)
-        except (ValueError,OSError,TimeoutError):raise HTTPException(409,detail='mijia_scene_not_confirmed')from None
+    async def run_scene(body: SceneRun, request: Request):
+        if current := current_miloco(request, write=True):
+            from ..miloco_device_api import call
+            return await call(current.legacy_trigger(body.scene, body.revision, body.event_id))
+        raise HTTPException(409, "miloco_source_inactive")
 
     @router.get("/api/embodied/status")
     async def status():
@@ -275,6 +299,30 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
     @router.get("/api/embodied/devices")
     async def inventory():
         return dict(devices=await devices.inventory(), authority=core.actions.policy_report())
+
+    @router.get("/api/embodied/cameras/{camera_id}/cover-status")
+    async def room_cover(camera_id: str, request: Request):
+        from ..miloco_device_api import call, local_service
+        from ..miloco_home import MilocoHome
+        from .paths import camera
+
+        adapter = getattr(core, "adapter", None)
+        if not isinstance(adapter, MilocoHome):
+            return {"status": "unavailable", "position": None}
+        local_service(request, adapter.service if adapter.url == adapter.service.settings.miloco_origin else None)
+        try:
+            selected = camera(camera_id)
+        except (OSError, ValueError, KeyError):
+            raise HTTPException(404, "camera_not_registered") from None
+        did = selected.get("device", {}).get("did")
+        state = await call(adapter.room_cover_status(str(did) if did is not None else None))
+        try:
+            still_selected = camera(camera_id) == selected
+        except (OSError, ValueError, KeyError):
+            still_selected = False
+        if core.adapter is not adapter or not still_selected:
+            return {"status": "unavailable", "position": None}
+        return state
 
     @router.post("/api/embodied/control/pause")
     async def pause_controls():

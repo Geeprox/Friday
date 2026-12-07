@@ -63,7 +63,7 @@ def forbid_network(monkeypatch):
 @pytest.mark.asyncio
 async def test_production_plan_approval_dispatch_readback_share_cross_request_correlation(tmp_path):
     journal = RuntimeLog(tmp_path.resolve() / 'logs', session='1' * 32)
-    core, _, _, calls, _, _, _ = rig(tmp_path.resolve())
+    core, _, _, calls, _, _, _ = await rig(tmp_path.resolve())
     try:
         with binding(journal):
             trace = await plan(core)
@@ -83,10 +83,10 @@ async def test_production_plan_approval_dispatch_readback_share_cross_request_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault_name, result_kind', [('deny','unavailable'),('timeout','timeout'),('cancel','cancelled')])
+@pytest.mark.parametrize('fault_name, result_kind', [('deny','unavailable'),('timeout','unavailable'),('cancel','cancelled')])
 async def test_production_dispatch_failure_cancel_and_timeout_keep_business_outcome(tmp_path, fault_name, result_kind):
     journal = RuntimeLog(tmp_path.resolve() / 'logs')
-    core, _, _, calls, fault, _, _ = rig(tmp_path.resolve())
+    core, _, _, calls, fault, _, _ = await rig(tmp_path.resolve())
     try:
         with binding(journal):
             trace = await plan(core)
@@ -105,18 +105,19 @@ async def test_production_dispatch_failure_cancel_and_timeout_keep_business_outc
 
 
 @pytest.mark.asyncio
-async def test_production_ha_auth_rejection_uses_fixed_code_not_provider_body(tmp_path):
+async def test_production_miloco_rejection_uses_fixed_code_without_provider_body(tmp_path):
     journal = RuntimeLog(tmp_path.resolve() / 'logs')
-    core, _, _, _, fault, _, _ = rig(tmp_path.resolve())
+    core, _, _, _, fault, _, _ = await rig(tmp_path.resolve())
     try:
         with binding(journal):
-            fault['offline'] = True
-            with pytest.raises(httpx.HTTPStatusError):
-                await core.adapter._get('/PRIVATE-URL')
-        assert any(r['stage'] == 'ha.read' and r['code'] == 'ha_http_error' for r in journal.rows)
+            trace = await plan(core)
+            fault["send"] = "deny"
+            await core.actions.execute(trace.action_id)
+        assert any(r['stage'] == 'device.call' and r['code'] == 'rejected_by_miloco' for r in journal.rows)
         check_private(journal)
     finally:
         await close(core)
+
 
 
 @pytest.mark.asyncio
@@ -223,13 +224,13 @@ async def test_production_desktop_diagnostics_before_connection_and_failure_life
     journal = RuntimeLog(root / 'logs')
     for name in ('BASE','STATE'):
         monkeypatch.setattr(backend, name, root)
-    for name in ('CONFIG','CREDENTIAL','NEW_CREDENTIAL'):
-        monkeypatch.setattr(backend, name, root / (name + '.absent'))
+    monkeypatch.setattr(backend, 'CONFIG', root / 'settings.json')
+    monkeypatch.setenv('MILOCO_HOME', str(root / 'miloco'))
     monkeypatch.setattr(backend, 'connection_configuration', lambda: {'configured':False})
     runtime, session_counts = isolated_runtime(root / 'missing-runtime')
     monkeypatch.setattr(backend, 'arl_runtime', lambda: runtime)
-    async def failed_adapter(_renewal):
-        raise backend.RealHomeFailure('ha_authorization_rejected', [{'private':'PRIVATE-GRANT PRIVATE-URL'}])
+    async def failed_adapter():
+        raise backend.RealHomeFailure('miloco_authorization_required', 'saved_login') from ValueError('PRIVATE-GRANT PRIVATE-URL')
     monkeypatch.setattr(backend, 'real_adapter', failed_adapter)
     service = backend.DesktopService(runtime_log=journal)
     events = iter([{'type':'lifespan.startup'}, {'type':'lifespan.shutdown'}])
@@ -249,7 +250,7 @@ async def test_production_desktop_diagnostics_before_connection_and_failure_life
         assert refused.status_code == 409
         diagnostic = await client.get('/api/diagnostics/runtime')
         assert 'PRIVATE-GRANT' not in diagnostic.text and 'PRIVATE-URL' not in diagnostic.text
-    assert any(r['stage'] == 'desktop.connect' and r['code'] == 'ha_authorization_rejected' for r in journal.rows)
+    assert any(r['stage'] == 'desktop.connect' and r['code'] == 'miloco_authorization_required' for r in journal.rows)
     assert any(r['stage'] == 'http.request' and r['http_status'] == 409 and r['code'] == 'desktop_read_only'
                for r in journal.rows if 'http_status' in r)
     assert {'service.start','service.stop'} <= {r['stage'] for r in journal.rows}
@@ -264,12 +265,12 @@ async def test_production_desktop_busy_gate_refusal_keeps_HTTP_and_function_log_
     journal = RuntimeLog(root / 'logs')
     for name in ('BASE','STATE'):
         monkeypatch.setattr(backend, name, root)
-    for name in ('CONFIG','CREDENTIAL','NEW_CREDENTIAL'):
-        monkeypatch.setattr(backend, name, root / (name + '.absent'))
+    monkeypatch.setattr(backend, 'CONFIG', root / 'settings.json')
+    monkeypatch.setenv('MILOCO_HOME', str(root / 'miloco'))
     monkeypatch.setattr(backend, 'connection_configuration', lambda: {'configured':False})
     monkeypatch.setattr(backend, 'arl_runtime', lambda: ARLRuntime(lambda: root / 'missing-runtime'))
     reads = []
-    async def forbidden_adapter(_renewal):
+    async def forbidden_adapter():
         reads.append('forbidden')
         raise AssertionError('Busy refusal must never reach an adapter/credential/provider')
     monkeypatch.setattr(backend, 'real_adapter', forbidden_adapter)

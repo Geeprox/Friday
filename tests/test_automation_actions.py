@@ -35,8 +35,8 @@ async def test_manual_independent_lighting_uses_the_same_offline_policy_and_rece
     core, rows, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path, second_light=True)
     try:
         record = (await enable(manager, await independent_lighting(core, manager))).new
-        primary = next(row for row in rows if row["entity_id"] == "light.simulated")
-        primary.update(state="unavailable", attributes={})
+        primary = core.adapter.fixture.row("light")
+        primary["online"] = False
         actions = AutomationActions(manager, runtime, asyncio.Lock())
         for enabled in (False, True):
             changed = await actions.set_enabled(record.id, RecordEdit(expected_fingerprint=record.fingerprint,
@@ -49,7 +49,7 @@ async def test_manual_independent_lighting_uses_the_same_offline_policy_and_rece
         assert result["status"] == "partial" and result["physically_confirmed"] is False
         assert [effect["status"] for effect in result["effects"]] == ["skipped_unavailable", "reported_match"]
         assert await actions.run(record.id, request) == result
-        assert [json.loads(call.content)["entity_id"] for call in calls] == ["light.simulated_second"]
+        assert [call.url.path.split("/")[-2] for call in calls] == ["light-second"]
         assert manager.read(record.id) == record
     finally:
         await cleanup(core, owner, runtime)

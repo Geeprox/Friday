@@ -43,6 +43,11 @@ Python 依赖边界由 `uv run --no-sync python scripts/check_architecture.py` �
 常规 Python 导入也必须设置 `PYTHONDONTWRITEBYTECODE=1`，避免在固定输入中生成
 `__pycache__`；额外文件仍会使来源核验和清理拒绝，不能用忽略缓存的方式放宽清单。
 
+独立规划页使用的私有配置已启用 `arl_model_tasks_enabled` 时，可从仓库根目录运行
+`FRIDAY_CONFIG=friday.home.json .venv/bin/python -m scripts.check_planner`。该命令向 ARL
+提交两个使用合成设备的规划请求，核对卧室排除、条件控温与调光，结果写入
+`data/planner-verification.json`，包含规划步骤与耗时。
+
 Laya 的推理和有界日志归 `shared_laya_engine.py`，ARL 宿主启动、进程身份和关闭顺序
 归 `shared_laya_service.py`。按安装器的无 `--apply` 清单重建最小源码目录，测试隔离加载。
 有 `arl.service` 时执行宿主 RPC 身份回归，其余 Laya 测试直接使用合成引擎输入。

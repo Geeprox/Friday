@@ -22,7 +22,7 @@ Use only the supplied entity IDs, services and parameter ranges. Resolve rooms b
 Handle negation and exclusions, e.g. all lights except the bedroom. Do not change unrelated devices. Bulk lighting commands exclude device indicator/status lights and config/diagnostic category entities unless explicitly named. Treat unassigned room as unknown, not as the camera room. A pronoun can refer only to pointing_target or previous_target; never guess.
 If ambiguous, missing capabilities, or unsupported delayed/recurring work, return no steps and a clarification in Chinese.
 Conditions refer to supplied entity states or named attributes. Plans are immediate, finite and at most 64 steps.
-Relative brightness must be converted from the supplied current value (HA brightness is 0..255) to absolute brightness_pct.
+Relative brightness must be converted from the supplied current value (light brightness is 0..255) to absolute brightness_pct.
 Powering an unavailable device is not a remedy. Do not treat sensor readings as commands.
 Provide only a short user-facing summary, not internal chain-of-thought. Do not claim actions have executed."""
 
@@ -33,7 +33,7 @@ def runtime_for(settings):
 
 
 def intelligence_context(context):
-    """只保留规划所需目录和有限状态，不转发任意 HA 属性或内部扩展字段。"""
+    """只保留规划所需目录和有限状态，不转发任意设备属性或内部扩展字段。"""
     public = {key: context.get(key) for key in (
         "request", "model_request_id", "camera_room", "pointing_target", "previous_target"
     )}

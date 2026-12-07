@@ -4,7 +4,6 @@ import asyncio
 import base64
 import io
 import json
-import os
 import struct
 import time
 import wave
@@ -145,7 +144,9 @@ class MilocoCapture:
             + "_stream?"
             + urlencode({"camera_id": self.settings.camera_did, "channel": 0})
         )
-        token = os.environ.get(self.settings.miloco_token_env, "")
+        from .home import camera_token
+
+        token = camera_token(self.settings)
         async with websockets.connect(
             url,
             additional_headers={"Authorization": "Bearer " + token},

@@ -16,7 +16,7 @@ def test_console_cached_read_sources_preserve_unknown_and_unconfigured():
 const fs=require('fs'),assert=require('assert'),vm=require('vm');
 const source=fs.readFileSync(process.argv[1],'utf8');
 const start=source.indexOf('function renderLocalReadSources(');
-const end=source.indexOf('\nasync function refreshHaStatus',start);
+const end=source.indexOf('\n}',start);
 assert(start>=0&&end>start);
 const calls=[];
 class Element {
@@ -26,7 +26,7 @@ class Element {
  allText(){return this.text+' '+this.children.map(n=>n.allText()).join(' ');}
 }
 const context={Promise,el:(tag,text,attrs)=>new Element(tag,text,attrs),api:null};vm.createContext(context);
-vm.runInContext(source.slice(start,end),context);
+vm.runInContext(source.slice(start,end+2),context);
 async function render(values){
  calls.length=0;context.api=async path=>{calls.push(path);if(values===null)throw Error('SIMULATED offline');return values[path];};
  const root=new Element('section');context.renderLocalReadSources(root);

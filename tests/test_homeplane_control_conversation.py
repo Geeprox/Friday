@@ -10,7 +10,7 @@ from homeplane.control_conversation import FencedAwait, InteractionInvalidated
 
 
 async def test_original_console_snapshot_await_is_fenced_before_send_claim(tmp_path):
-    core, _, _, posts, _, _, _ = rig(tmp_path)
+    core, _, _, posts, _, _, _ = await rig(tmp_path)
     trace = await plan(core)
     entered, resume = asyncio.Event(), asyncio.Event()
     original = core.snapshot
@@ -42,7 +42,7 @@ async def test_original_console_snapshot_await_is_fenced_before_send_claim(tmp_p
 
 
 async def test_cancel_after_original_sent_claim_keeps_unknown_and_does_not_resend(tmp_path):
-    core, _, _, posts, fault, _, _ = rig(tmp_path)
+    core, _, _, posts, fault, _, _ = await rig(tmp_path)
     trace = await plan(core)
     fault["send"] = "cancel"
     with pytest.raises(asyncio.CancelledError):
@@ -62,17 +62,16 @@ def request(*, session="server-console-A", operation="command-1", turn="turn-1",
     return FlowRequest(**values)
 
 
-def flow_rig(tmp_path):
+async def flow_rig(tmp_path):
     from datetime import UTC, datetime, timedelta
 
-    from homeplane.actions import HADeviceWriter
     from homeplane.control_conversation import ControlConversation
     from homeplane.home_flow_contracts import FlowAbort, TrustedFlowContext
     from homeplane.home_flow_ports import ActionPorts, bind_guarded_action_executor
     from homeplane.query_contracts import ReadScope
 
-    core, row, rows, posts, fault, path, authority = rig(tmp_path)
-    row["attributes"]["friendly_name"] = "客厅灯"
+    core, row, rows, posts, fault, path, authority = await rig(tmp_path)
+    row["name"] = "客厅灯"
     scope = ReadScope(subject="synthetic-console-boundary", revision="scope-1",
                       expires_at=datetime.now(UTC) + timedelta(minutes=2), boundary="loopback_console",
                       all_home=True, permitted=True)
@@ -107,7 +106,7 @@ def flow_rig(tmp_path):
         if entity is None or entity.state_version != expected:
             raise FlowAbort("flow_context_changed")
         binding = core.actions.binding_fingerprint(entity)
-        reported = await HADeviceWriter(core.adapter, entity, "light.set").readback()
+        reported = await core.actions.read_light(entity)
         later = await snapshot(ctx)
         current_entity = next((e for e in later.entities if e.id == target), None)
         if current_entity is None or current_entity.state_version != expected:
@@ -136,7 +135,7 @@ def flow_rig(tmp_path):
 async def test_missing_guarded_execute_port_holds_without_consuming_approval(tmp_path):
     from homeplane.home_flow_ports import ActionPorts
 
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     preview = await flow.plan(request(text="打开客厅灯"), ctx)
     qualified = flow.ports
@@ -161,7 +160,7 @@ async def test_missing_guarded_execute_port_holds_without_consuming_approval(tmp
 async def test_immediate_execute_snapshot_operation_guard_blocks_dispatch(tmp_path, change):
     from dataclasses import replace
 
-    flow, context, state, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, state, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     preview = await flow.plan(request(text="打开客厅灯", ttl_seconds=10), ctx)
     operation = flow._operations[(ctx.session_id, "command-1")]
@@ -194,7 +193,7 @@ async def test_immediate_execute_snapshot_operation_guard_blocks_dispatch(tmp_pa
 
 
 async def test_real_domain_console_choice_preview_approval_then_brightness_followup(tmp_path):
-    flow, context, _, core, row, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, row, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     selected = await flow.plan(request(text="灯打开"), ctx)
     # A uniquely registered lamp can be named; explicit device selection is also verified.
@@ -206,20 +205,20 @@ async def test_real_domain_console_choice_preview_approval_then_brightness_follo
     assert approved.domain["physically_confirmed"] is False and len(posts) == 1
     assert approved.input_kind == "console_text" and approved.asr_admission == "unavailable"
     # Change the actual controlled current report after execution: followup must read it now.
-    row["attributes"]["brightness"] = 80
+    row["values"]["prop.7.2"] = 32
     follow = await flow.plan(request(operation="command-2", turn="turn-2", text="亮一点"), ctx)
-    assert follow.phase == "preview" and follow.domain["request"]["desired"]["brightness"] == 131
+    assert follow.phase == "preview" and follow.domain["request"]["desired"]["brightness"] == 132
     assert len(posts) == 1  # Followup remains a fresh explicit preview.
     await flow.approve(request(operation="command-2", turn="turn-3", kind="approve",
                                plan_id=follow.plan_id, approval_digest=follow.approval_digest), ctx)
-    assert len(posts) == 2 and row["attributes"]["brightness"] == 131
+    assert len(posts) == 2 and row["values"]["prop.7.2"] == 52
     assert follow.native_graph == "unavailable" and follow.nas_lease == "closed"
     await flow.close()
     await close(core)
 
 
 async def test_console_second_session_cannot_inherit_focus_or_use_other_plan(tmp_path):
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     a, b = context(), context("server-console-B")
     preview = await flow.plan(request(text="打开客厅灯"), a)
     await flow.approve(request(kind="approve", plan_id=preview.plan_id,
@@ -234,7 +233,7 @@ async def test_console_second_session_cannot_inherit_focus_or_use_other_plan(tmp
 
 
 async def test_selection_is_not_execution_and_exact_approval_cannot_change_target(tmp_path):
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     choice = await flow.plan(request(text="亮一点"), ctx)
     assert choice.phase == "select" and choice.choices and not posts and flow.sessions.latest is None
@@ -250,7 +249,7 @@ async def test_selection_is_not_execution_and_exact_approval_cannot_change_targe
 @pytest.mark.parametrize("change", ["source", "authority", "map", "cancelled", "scope", "deadline"])
 async def test_every_domain_await_stale_context_blocks_send_and_late_focus(tmp_path, stage, change):
     from dataclasses import replace
-    flow, context, state, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, state, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     original = core.snapshot
     entered, resume = asyncio.Event(), asyncio.Event()
@@ -291,7 +290,7 @@ async def test_every_domain_await_stale_context_blocks_send_and_late_focus(tmp_p
 
 
 async def test_cancelled_unknown_keeps_original_trace_and_explicit_reconcile_is_read_only(tmp_path):
-    flow, context, _, core, row, posts, fault, _ = flow_rig(tmp_path)
+    flow, context, _, core, row, posts, fault, _ = await flow_rig(tmp_path)
     ctx = context()
     preview = await flow.plan(request(text="打开客厅灯"), ctx)
     fault["send"] = "cancel"
@@ -302,7 +301,7 @@ async def test_cancelled_unknown_keeps_original_trace_and_explicit_reconcile_is_
     assert cancelled.domain["status"] == "unknown_outcome" and cancelled.code == "control_cancelled_after_send"
     assert cancelled.domain["physically_confirmed"] is False and flow.sessions.latest is None
     fault["send"] = None
-    row["state"] = "on"
+    row["values"]["prop.7.1"] = True
     reconciled = await flow.approve(request(kind="reconcile", plan_id=preview.plan_id), ctx)
     assert reconciled.domain["status"] == "reported_match" and len(posts) == 1
     assert "causality" in reconciled.domain["reported"] and flow.sessions.latest is None
@@ -312,9 +311,9 @@ async def test_cancelled_unknown_keeps_original_trace_and_explicit_reconcile_is_
 
 async def test_original_authority_refusal_and_unknown_never_become_focus(tmp_path):
     from pathlib import Path
-    flow, context, _, core, _, posts, _, authority_path = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, authority_path = await flow_rig(tmp_path)
     ctx = context()
-    Path(authority_path).unlink()  # Synthetic private fixture grant only.
+    await core.adapter.fixture.grants(False)
     result = await flow.plan(request(text="打开客厅灯"), ctx)
     assert result.domain["status"] == "rejected" and result.domain["code"] == "unauthorized"
     assert result.phase == "result" and not posts and flow.sessions.latest is None
@@ -324,14 +323,14 @@ async def test_original_authority_refusal_and_unknown_never_become_focus(tmp_pat
 
 async def test_duplicate_or_stale_approval_and_restart_never_reexecute(tmp_path):
     from homeplane.control_conversation import ControlConversation
-    flow, context, _, core, row, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, row, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     preview = await flow.plan(request(text="打开客厅灯"), ctx)
     wrong = await flow.approve(request(kind="approve", plan_id=preview.plan_id, approval_digest="0" * 64), ctx)
     assert wrong.code == "control_approval_mismatch" and not posts
     replay = await flow.plan(request(text="打开客厅灯", turn="turn-2", ttl_seconds=60), ctx)
     assert replay.expires_at == preview.expires_at and replay.domain == preview.domain
-    row["attributes"]["brightness"] = 50  # Domain CAS changes, original approval may not refresh it.
+    row["values"]["prop.7.2"] = 50  # Domain CAS changes, original approval may not refresh it.
     approved = await flow.approve(request(kind="approve", plan_id=preview.plan_id,
                                         approval_digest=preview.approval_digest), ctx)
     assert approved.domain["code"] == "source_conflict" and not posts
@@ -349,7 +348,7 @@ async def test_duplicate_or_stale_approval_and_restart_never_reexecute(tmp_path)
 
 @pytest.mark.parametrize("text", ["不要打开客厅灯", "他说打开客厅灯", "打开客厅灯然后开门", "有点暗"])
 async def test_unsupported_chat_or_mixed_intent_never_calls_domain(tmp_path, text):
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     result = await flow.plan(request(text=text), context())
     assert result.phase == "refused" and result.code == "unsupported_command"
     assert not posts and core._diagnostic_snapshot is None
@@ -363,7 +362,7 @@ async def test_public_request_cannot_mint_trust_and_missing_private_port_stays_u
     for extra in ("subject_ref", "track_ref", "trusted", "producer_ref", "authority", "scope"):
         with pytest.raises(ValueError):
             FlowRequest(**request(text="打开客厅灯").model_dump(), **{extra: True})
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     held = await ControlConversation().plan(request(text="打开客厅灯"), context())
     assert held.phase == "unavailable" and held.code == "control_port_unavailable" and not posts
     await flow.close()
@@ -372,7 +371,7 @@ async def test_public_request_cannot_mint_trust_and_missing_private_port_stays_u
 
 async def test_first_session_deadline_cannot_be_extended_by_new_context_or_retry(tmp_path):
     from dataclasses import replace
-    flow, context, state, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, state, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     assert (await flow.plan(request(text="打开客厅灯"), ctx)).phase == "preview"
     old_deadline = flow._session_deadlines[ctx.session_id]
@@ -385,7 +384,7 @@ async def test_first_session_deadline_cannot_be_extended_by_new_context_or_retry
 
 
 async def test_focus_expiry_during_followup_snapshot_does_not_become_fresh_named_plan(tmp_path):
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     preview = await flow.plan(request(text="打开客厅灯"), ctx)
     await flow.approve(request(kind="approve", plan_id=preview.plan_id,
@@ -406,7 +405,7 @@ async def test_focus_expiry_during_followup_snapshot_does_not_become_fresh_named
 
 async def test_missing_current_reader_holds_brightness_instead_of_reusing_old_trace(tmp_path):
     from dataclasses import replace
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     preview = await flow.plan(request(text="打开客厅灯"), ctx)
     await flow.approve(request(kind="approve", plan_id=preview.plan_id,
@@ -422,8 +421,8 @@ async def test_trusted_fixture_ambient_can_preview_soft_gaze_but_does_not_inheri
     from test_homeplane_interaction_sessions import admitted, bound
 
     from homeplane.control_conversation import ControlConversation
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
-    binding = bound(session_id="server-console-A", room_id="Simulated Room", camera_id="fixture-camera",
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
+    binding = bound(session_id="server-console-A", room_id="SIMULATED room", camera_id="fixture-camera",
                     boot_id="fixture-boot")
     admission = admitted(binding, pointing_admitted=False, gaze="not_looking")
     ctx = context(input_kind="simulated_fixture", room_id=binding.room_id, camera_id=binding.camera_id,
@@ -442,7 +441,7 @@ async def test_trusted_fixture_ambient_can_preview_soft_gaze_but_does_not_inheri
 
 
 async def test_same_operation_concurrency_is_refused_and_cancel_cleans_its_single_owned_task(tmp_path):
-    flow, context, _, core, _, posts, _, _ = flow_rig(tmp_path)
+    flow, context, _, core, _, posts, _, _ = await flow_rig(tmp_path)
     ctx = context()
     entered, resume = asyncio.Event(), asyncio.Event()
     original = core.snapshot
@@ -468,15 +467,16 @@ async def test_same_operation_concurrency_is_refused_and_cancel_cleans_its_singl
 
 async def test_ambiguous_registry_device_selection_continues_original_domain_preview(tmp_path):
     import copy
-    flow, context, state, core, row, posts, _, _ = flow_rig(tmp_path)
+    flow, context, state, core, row, posts, _, _ = await flow_rig(tmp_path)
     other = copy.deepcopy(row)
-    other["entity_id"] = "light.simulated_other"
-    other["attributes"]["friendly_name"] = "落地灯"
+    other["did"] = "other"
+    other["name"] = "落地灯"
     state["rows"].append(other)
+    await core.adapter.fixture.grants()
     ctx = context()
     choice = await flow.plan(request(text="灯打开"), ctx)
     assert choice.phase == "select" and len(choice.choices) == 2 and not posts
-    selected = next(c.id for c in choice.choices if c.id.endswith(":stable-registry-id"))
+    selected = next(c.id for c in choice.choices if c.id in core.adapter.household_controls and core.adapter.household_controls[c.id].did == "light")
     preview = await flow.plan(request(turn="turn-2", text="", candidate_id=selected), ctx)
     assert preview.phase == "preview" and preview.domain["request"]["target"] == selected
     assert not posts and flow.sessions.latest is None

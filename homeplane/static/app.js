@@ -18,7 +18,7 @@ const note = (text, error = false) => el('div', text, {class:'notice' + (error ?
 const time = value => value ? new Date(value).toLocaleString('zh-CN') : '时间未知';
 const shortTime = value => value ? new Date(value).toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit'}) : '时间未知';
 const display = value => value === null || value === undefined ? '未知' : typeof value === 'object' ? JSON.stringify(value) : String(value);
-const qualityNames = {healthy:'有效',stale:'读数已过期',suspect:'需要核对',unknown:'暂不可确认',faulty:'无法读取',planned:'已生成预览',rejected:'无法生成预览',expired:'预览已过期',sent:'发送已记录',accepted:'HA 已接受',reported_match:copyName('Friday-0968'),unknown_outcome:'操作结果待核对',failed:'操作未完成'};
+const qualityNames = {healthy:'有效',stale:'读数已过期',suspect:'需要核对',unknown:'暂不可确认',faulty:'无法读取',planned:'已生成预览',rejected:'无法生成预览',expired:'预览已过期',sent:'发送已记录',accepted:'中枢已接受',reported_match:copyName('Friday-0968'),unknown_outcome:'操作结果待核对',failed:'操作未完成'};
 const qualityExplanation = reason => ({
   transport_gap:'连接中断，状态需要重新确认。', source_unavailable:'数据来源不可用。', upstream_unavailable:'上游数据来源不可用。',
   latched_state_observed_not_new_transition:'这是已有状态，未记录新的变化。', latched_state_transport_unknown:'尚未确认最近的连接状态。',
@@ -53,6 +53,7 @@ let filesView = null, filesViewVersion = 0, filesStylesheet = null;
 const filesState = {tab:'Files',query:'',selected:new Set(),destinations:new Map()};
 let peopleView = null, peopleViewVersion = 0, peopleStylesheet = null;
 let experienceView=null, experiencePage=null, experienceVersion=0;
+let basicExperiencePage=null, overviewStatus=null;
 let snapshot = null, page = 'Home', lastTrace = null, loading = false, connected = false;
 let pageRefresh = null;
 let lastRulePlan = null;
@@ -60,9 +61,9 @@ let homeQueryDraft = {room:null,kind:'state'}, homeQueryResult = null, homeQuery
 let homeConversationView=null, homeConversationSlot=null, homeConversationSession=null;
 let homeConversationVersion=0, homeConversationBoot=null, homeConversationCheck=null;
 let homeConversationDraft = '';
-let selectedScenario = 'baseline', loadedScenario = null, settingsData = null, settingsRequest = null, haStatus = null, geekCredentialAvailable = null;
+let selectedScenario = 'baseline', loadedScenario = null, settingsData = null, settingsRequest = null, milocoStatus = null, geekCredentialAvailable = null;
 let nasConnectionDraft = null, nasConnectionDraftGeneration = null, nasConnectionRefresh = null;
-let haRefreshRequest = null;
+let milocoRefreshRequest = null;
 const actionDrafts = new Map();
 const deviceActionDrafts = new Map();
 let ruleTextDraft = '', ruleTextSession = 0, lastRuleTextResult = null;
@@ -71,9 +72,19 @@ let coreRuleSession = 0, lastCoreRulePlan = null, coreRuleBusy = false;
 let coreRuleWindowEndsAt = null;
 let geekInventorySession = 0, geekInventoryRequest = null;
 const coreRuleDraft = {name:'',triggerDevice:'',trigger:'',edge:'off:on',device:'',target:'',operation:'',values:{},brightness:''};
-const deviceOperationLabels = {'light.set':'开关亮度','switch.set':'电源','fan.set':'风扇电源','fan.percentage':'风速比例','climate.mode':'空调模式','climate.temperature':'目标温度','cover.position':copyName('Friday-1017'),'lock.set':'门锁状态','number.value':'设定值','select.option':'功能选项'};
+const deviceOperations = {
+  'light.set':['开关亮度','power'], 'light.color_temperature':['色温','color_temp_kelvin'],
+  'switch.set':['电源','power'], 'fan.set':['风扇电源','power'], 'fan.percentage':['风速比例','percentage'],
+  'climate.power':['空调电源','power'], 'climate.mode':['空调模式','hvac_mode'],
+  'climate.temperature':['目标温度','temperature'], 'climate.fan_mode':['空调风速','fan_mode'],
+  'cover.position':[copyName('Friday-1017'),'position'], 'cover.tilt':['叶片角度','tilt_position'], 'cover.state':['窗帘开合','state'],
+  'humidifier.power':['加湿电源','power'], 'humidifier.humidity':['目标湿度','humidity'], 'humidifier.mode':['湿度模式','mode'],
+  'water_heater.power':['热水器电源','power'], 'water_heater.mode':['热水器模式','operation_mode'],
+  'lock.set':['门锁状态','lock'], 'number.value':['设定值','value'], 'select.option':['功能选项','option'],
+};
+const numericActionFields = new Set(['percentage','position','tilt_position','color_temp_kelvin','humidity','temperature','value']);
 let selectedActionFunctionId = null;
-let selectedConnection = 'settings-ha';
+let selectedConnection = 'settings-miloco';
 let requestArchiveSettings = false;
 let requestedSafetyEvent = null;
 let showAllStates = false;
@@ -85,8 +96,9 @@ let archivePrepareController=null,archiveExpiryTimer=null,archiveContextTimer=nu
 let archiveSetupSession=0,archiveSetupVersion=0,archiveSetupRefresh=null;
 const archiveSetupDraft={camera:'',capture:'',folder:'',name:'',room:'',timezone:'Asia/Shanghai',offset:'',uncertainty:'',arrival:'',retention:'',timing:false,completion:false};
 let selectedRoom = '*', selectedEntityId = null, deviceQuery = '', deviceLimit = 24, activityLimit = 30;
-const pages = ['Home','Devices','Cameras','Safety','Interaction','Automations','Activity','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'System','Ask Home','Settings'];
+const pages = ['Home','Devices','Mijia','Cameras','Safety','Interaction','Automations','Activity','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'System','Ask Home','Settings'];
 const pageInfo = {
+  Mijia:['米家设备','查看米家设备上报的属性和可执行动作。','devices'],
   Cameras:['摄像头','实时查看家中画面与录像。','video'],
   Safety:['家中提醒','查看需要关注的事件。','eye'],
   Interaction:['互动控制','语音、手势与动作。','hand'],
@@ -158,7 +170,7 @@ function go(name,{eventId=null,review=null,attentionId=null,recordingCamera=null
     const heading=$('page-title');heading?.setAttribute('tabindex','-1');heading?.focus?.({preventScroll:true});
     globalThis.scrollTo?.({top:0,left:0,behavior:'instant'});
   }
-  if(page==='Settings')void refreshHaStatus();
+  if(page==='Settings')void refreshMilocoStatus();
 }
 function button(text, action, attrs = {}) { const b = el('button',text,{type:'button',...attrs}); b.addEventListener('click',action); return b; }
 function navigation() {
@@ -166,12 +178,12 @@ function navigation() {
   const utility = $('utility-navigation'); if (utility) utility.replaceChildren();
   const compact=globalThis.matchMedia?.('(max-width:760px)').matches===true;
   nav.setAttribute('data-compact',String(compact));
-  const secondaryNames=['Cameras','Automations','Activity','Safety','People','Files'];
+  const secondaryNames=['Mijia','Cameras','Automations','Activity','Safety','People','Files'];
   const more=add(el('summary',null,{'aria-label':secondaryNames.includes(page)?'更多页面，当前：'+pageInfo[page][0]:'更多页面',...(secondaryNames.includes(page)?{'aria-current':'page','data-page':page}:{})}),icon('chevron-down'),el('span','更多'));
   const secondary=add(el('details',null,{class:'navigation-secondary',...(!compact||wasCompact&&previousPage===page&&wasOpen?{open:''}:{})}),more);
   const secondaryNav=el('div',null,{class:'navigation-secondary-items'});secondary.append(secondaryNav);
   secondary.addEventListener('keydown',event=>{if(nav.getAttribute('data-compact')==='true'&&event.key==='Escape'){secondary.open=false;secondary.querySelector('summary')?.focus();}});
-  for (const name of ['Home','Devices','Cameras','Automations','Activity','Safety','Interaction','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'Settings',...($('developer-mode').checked ? ['System','Developer'] : [])]) {
+  for (const name of ['Home','Devices','Mijia','Cameras','Automations','Activity','Safety','Interaction','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'Settings',...($('developer-mode').checked ? ['System','Developer'] : [])]) {
     const [label,,mark] = pageInfo[name];
     const b = add(button(null,() => go(name), {'data-page':name,'aria-label':label,...(page === name ? {'aria-current':'page'} : {})}),icon(mark),el('span',label));
     (secondaryNames.includes(name)?secondaryNav:['Ask Home','Settings','System','Developer'].includes(name)&&utility?utility:nav).append(b);
@@ -209,21 +221,34 @@ function expireHomeQueryStates() {
 }
 document.addEventListener('Friday.homeStatus',event=>{
  const status=event.detail;if(!status||!status.generated_at||!Number.isFinite(Date.parse(status.generated_at)))return;
- $('mode').textContent=status.simulated?'示例家庭 · simulated':status.connected?(status.control_count?'家庭已连接':'家庭已连接 · 只读'):'连接中断';
+ overviewStatus=status;
+ showOverviewStatus(status);
+});
+function showOverviewStatus(status){
+ $('mode').textContent=status.simulated?'示例家庭 · simulated':status.connected?(status.control_count?'家庭已连接':'家庭已连接 · 设备只读'):'连接中断';
  $('mode').setAttribute('data-state',status.simulated?'simulated':status.connected?'connected':'offline');
  $('snapshot-time').textContent='更新于'+shortTime(status.generated_at);
-});
+}
+function startsWithOverview(){
+  return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras'].includes(page);
+}
 function renderSourceStatus() {
-  $('mode').textContent = !snapshot ? '未连接' : !connected ? '连接中断' : snapshot.mode === 'simulator' ? '示例家庭 · simulated' : snapshot.action_targets?.length ? '家庭已连接' : '家庭已连接 · 只读';
+  if (overviewStatus && startsWithOverview() && (!snapshot || Date.parse(overviewStatus.generated_at)>=Date.parse(snapshot.generated_at))){
+    showOverviewStatus(overviewStatus);return;
+  }
+  $('mode').textContent = !snapshot ? '未连接' : !connected ? '连接中断' : snapshot.mode === 'simulator' ? '示例家庭 · simulated' : snapshot.action_targets?.length ? '家庭已连接' : '家庭已连接 · 设备只读';
   $('mode').setAttribute('data-state',snapshot?.mode==='simulator'?'simulated':connected?'connected':'offline');
   $('snapshot-time').textContent = snapshot ? '更新于' + shortTime(snapshot.generated_at) : '';
   const source = $('settings-source-result');
   if (page === 'Settings' && source && source.getAttribute?.('aria-busy') !== 'true') settingsMessage(source,
-    !snapshot ? '未连接家庭数据' : !connected ? '连接中断 · 显示上次记录' : snapshot.mode === 'simulator' ? '当前使用：示例家庭' : snapshot.action_targets?.length ? '通过Home Assistant操作设备。当前使用：Home Assistant · 设备受控' : '通过Home Assistant只读状态。当前使用：Home Assistant · 只读');
+    !snapshot ? '未连接家庭数据' : !connected ? '连接中断 · 显示上次记录' : snapshot.mode === 'simulator' ? '当前使用：示例家庭' : snapshot.action_targets?.length ? '当前使用：Miloco · 设备受控' : '当前使用：Miloco · 设备只读');
   const pause = $('settings-actions-pause');
-  if (page === 'Settings' && pause) pause.disabled = !snapshot?.action_targets?.length;
-  const ha = $('settings-ha-result');
-  if (page === 'Settings' && ha && ha.getAttribute?.('aria-busy') !== 'true') showHaStatus(ha);
+  if (page === 'Settings' && pause) {
+    const known=pause.getAttribute?.('data-can-pause');
+    pause.disabled=snapshot?.mode==='miloco'&&(known==='true'||known==='false')?known!=='true':!snapshot?.action_targets?.length;
+  }
+  const miloco = $('settings-miloco-result');
+  if (page === 'Settings' && miloco && miloco.getAttribute?.('aria-busy') !== 'true') showMilocoStatus(miloco);
 }
 function loadPeopleStyles() {
   const link = el('link', null, {rel:'stylesheet', href:'/people-static/people.css', id:'friday-people-styles'});
@@ -338,6 +363,8 @@ function mountHomeConversation(content) {
 }
 let gamesView = null, gamesViewVersion=0;
 function render() {
+  if(basicExperiencePage!==page)basicExperiencePage=null;
+  if(experiencePage!==page)overviewStatus=null;
   if(experienceView&&experiencePage===page){renderSourceStatus();return;}
   experienceView?.dispose();experienceView=null;experiencePage=null;const experienceCurrent=++experienceVersion;
   if(page==='Games'&&gamesView)return;
@@ -368,6 +395,15 @@ function render() {
   clearPeopleView();
   content.replaceChildren();
   renderSourceStatus();
+  if(page==='Mijia'){
+    experiencePage=page;
+    import('/static/miloco-devices.js').then(({mountMilocoDevices})=>{
+      if(experienceCurrent===experienceVersion&&experiencePage===page){
+        experienceView=mountMilocoDevices(content,{go,readOnly:document.body.dataset.consoleReadOnly==='true'});
+      }
+    }).catch(()=>{if(experienceCurrent===experienceVersion)content.append(note('米家设备界面暂不可用，请刷新。',true));});
+    return;
+  }
   if(page==='Safety'){
     experiencePage=page;
     import('/static/safety.js').then(({mountSafety})=>{if(experienceCurrent===experienceVersion&&experiencePage===page)experienceView=mountSafety(content,{go,initialEventId:requestedSafetyEvent,initialReview:requestedSafetyReview,onEventSelected:rememberSafetyEvent,onOpenRecording:openEventRecording,onArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');}});}).catch(()=>{if(page==='Safety')content.append(note('预警页面暂不可用，请刷新。',true));});return;
@@ -394,19 +430,22 @@ function render() {
     });
     return;
   }
-  if(document.body.dataset.consoleSurface!=='legacy'&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings')){
+  if(page==='Settings'&&!snapshot&&!loading)void refresh();
+  if(document.body.dataset.consoleSurface!=='legacy'&&basicExperiencePage!==page&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings'||startsWithOverview())){
     experiencePage=page;
     import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:renderCoreRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
       if(experienceCurrent!==experienceVersion||experiencePage!==page)return;
       experiencePage=null;
-      // A missing optional view must not remove the basic Console's controls.
       const fallback={Home:renderHome,Devices:renderDevices,Activity:renderActivity,Automations:renderAutomations,Settings:renderSettings}[page];
+      // 基础控制台依赖完整快照，只在进入该后备界面时读取。
+      if(fallback&&!snapshot&&page!=='Settings'){basicExperiencePage=page;render();return;}
       content.replaceChildren();
       if(fallback)fallback(content);else content.append(note('家庭界面暂不可用，请刷新。',true));
     });return;
   }
   if (!snapshot) {
     if (page === 'Settings') return renderSettings(content);
+    if(!loading)void refresh();
     return content.append(el('p', '正在读取家庭状态…',{class:'loading-state',role:'status'}));
   }
   if (!connected) content.append(note('连接中断，显示上次记录。请刷新后重试。',true));
@@ -432,7 +471,12 @@ function actionEntity(entity) {
   const functions = controllableFunctions(entity);
   return functions.find(e=>e.id===selectedActionFunctionId)??functions[0]??null;
 }
-function controllableFunctions(entity){return (entity.function_ids?snapshot.entities.filter(e=>entity.function_ids.includes(e.id)):[entity]).filter(e=>e.capabilities.some(c=>deviceOperationLabels[c.name]&&c.access==='write'&&c.support==='supported'));}
+const liveHomeSource = mode => ({miloco:'Miloco','ha-read-only':'Home Assistant'})[mode];
+function controllableFunctions(entity) {
+  const functions = entity.function_ids ? snapshot.entities.filter(e => entity.function_ids.includes(e.id)) : [entity];
+  return functions.filter(e => (snapshot.mode !== 'miloco' || (snapshot.action_targets ?? []).includes(e.id))
+    && e.capabilities.some(c => deviceOperations[c.name] && c.access === 'write' && c.support === 'supported'));
+}
 function entityName(state) { return entityLabel(snapshot.entities.find(e => state.id === e.id || state.id.startsWith(e.id + ':')) ?? {name:state.id}); }
 function entityLabel(entity) { return ({'Hall light':'玄关灯','Living thermometer':'客厅温度计','Living air conditioner':'客厅空调','Front door':'入户门'})[entity.name] ?? entity.name; }
 function roomKey(entity) { return entity.room ?? ''; }
@@ -575,7 +619,7 @@ function renderInspector(content,entity) {
   add(content,add(el('div',null,{class:'inspector-heading'}),add(el('span',null,{class:'device-mark'}),icon(deviceIcon(entity))),add(el('div'),el('h2',entityLabel(entity)),el('p',roomName(roomKey(entity)),{class:'muted'}))));
   const states = statesFor(entity);
   const functionEntity = actionEntity(entity);
-  const cap = functionEntity?.capabilities.find(c => deviceOperationLabels[c.name] && c.access === 'write' && c.support === 'supported');
+  const cap = functionEntity?.capabilities.find(c => deviceOperations[c.name] && c.access === 'write' && c.support === 'supported');
   if (cap && connected) {
     const functions=controllableFunctions(entity);
     if(functions.length>1){
@@ -585,7 +629,9 @@ function renderInspector(content,entity) {
       select.addEventListener('change',()=>{selectedActionFunctionId=select.value;lastTrace=null;render();});
       content.append(select);
     }
-    if(cap.name==='light.set')renderActionForm(content,functionEntity);else renderDeviceActionForm(content,functionEntity);
+    if(functionEntity.capabilities.some(c=>c.name==='light.set'&&c.access==='write'&&c.support==='supported'))renderActionForm(content,functionEntity);
+    renderDeviceActionForm(content,functionEntity);
+    if(lastTrace)renderTrace(content,lastTrace);
   }
   else {
     if (!states.length) content.append(el('p','暂无状态记录',{class:'empty'}));
@@ -620,8 +666,8 @@ function renderActionForm(content,entity = null) {
   const form = el('form',null,{id:'action-form',class:'action-form'});
   const target = el('select',null,{id:'action-target',required:true});targets.forEach(e => target.append(el('option',entityLabel(e),{value:e.id})));
   const power = el('select',null,{id:'action-power'});add(power,el('option','打开',{value:'on'}),el('option','关闭',{value:'off'}));
-  power.value = 'off'; const current = statesFor(targets[0]).find(s => s.quality === 'healthy' && s.value && typeof s.value === 'object' && 'power' in s.value);
-  if (current && connected) power.value = current.value.power;
+  const current = statesFor(targets[0]).find(s => s.quality === 'healthy' && ['on','off'].includes(s.value?.power ?? s.value));
+  power.value = current && connected ? (current.value?.power ?? current.value) : 'off';
   const savedDraft = actionDrafts.get(targets[0].id);
   if (savedDraft?.version === snapshot.version) power.value = savedDraft.power;
   const brightness = el('input',null,{id:'action-brightness',type:'number',step:'1',placeholder:'保持档位'});
@@ -649,18 +695,18 @@ function renderActionForm(content,entity = null) {
   brightness.setAttribute('aria-label','亮度档位');
   form.append(add(el('div',null,{class:'control-field'}),el('span','亮度档位',{class:'control-label'}),brightnessGroup));
   const cap = targets[0].capabilities.find(c => c.name === 'light.set');
-  const controlled = snapshot.mode === 'ha-read-only' && (snapshot.action_targets ?? []).includes(targets[0].id);
+  const controlled = Boolean(liveHomeSource(snapshot.mode)) && (snapshot.action_targets ?? []).includes(targets[0].id);
   if(controlled&&cap.minimum==null){brightness.disabled=true;brightnessGroup.hidden=true;}
   if (cap.minimum !== null && cap.minimum !== undefined) brightness.setAttribute('min',cap.minimum);
   if (cap.maximum !== null && cap.maximum !== undefined) brightness.setAttribute('max',cap.maximum);
-  const hint = el('p',`范围 ${cap.minimum ?? '未知'}–${cap.maximum ?? '未知'}${controlled ? ' · HA 参数范围，真实最低档与无闪烁尚未核验' : ''}`,{class:'meta',id:'brightness-hint'});form.append(hint);
+  if (!brightness.disabled) form.append(el('p',`范围 ${cap.minimum ?? '未知'}–${cap.maximum ?? '未知'}${controlled ? ' · 真实最低档与无闪烁尚未核验' : ''}`,{class:'meta',id:'brightness-hint'}));
   ttl.hidden = true; form.append(ttl);
   const boundVersion = snapshot.version;
   const boundStateVersion = targets[0].state_version;
   const submit = add(el('button',null,{type:'submit',class:'primary',id:'dry-run-submit'}),icon('eye'),el('span','预览调整'));form.append(submit);
   form.addEventListener('submit',async event => {
     event.preventDefault();rememberDraft();submit.disabled = true;$('notification').textContent = '';
-    const desired = {power:power.value}; if (brightness.value !== '' && power.value === 'on') desired.brightness = Number(brightness.value);
+    const desired = {power:power.value}; if (!brightness.disabled && brightness.value !== '' && power.value === 'on') desired.brightness = Number(brightness.value);
     const request = controlled ? {schema_version:1,target:target.value,desired,actor:'console',expires_at:new Date(Date.now()+Number(ttl.value)*1000).toISOString(),expected_state_version:boundStateVersion,idempotency_key:crypto.randomUUID()} : {schema_version:1,target:target.value,capability:'light.set',desired,actor:'console',origin:'dry-run',expires_at:new Date(Date.now()+Number(ttl.value)*1000).toISOString(),expected_version:boundVersion,idempotency_key:crypto.randomUUID()};
     try {
       lastTrace = await api(controlled ? '/api/actions/plan' : '/api/actions/dry-run',{method:'POST',body:JSON.stringify(request)});
@@ -668,14 +714,14 @@ function renderActionForm(content,entity = null) {
       snapshot.events = [...snapshot.events,...(lastTrace.events ?? []).filter(event => !known.has(event.event_id))].slice(-1000);
       render();$('trace-result')?.scrollIntoView({block:'nearest'});
     } catch (error) {$('notification').textContent = error.message;submit.disabled = false;}
-  });content.append(form);if (lastTrace) renderTrace(content,lastTrace);
+  });content.append(form);
 }
 function renderDeviceActionForm(content,entity) {
-  const caps=entity.capabilities.filter(c=>deviceOperationLabels[c.name]&&c.access==='write'&&c.support==='supported');
-  if(snapshot.mode!=='ha-read-only'||!(snapshot.action_targets??[]).includes(entity.id)||!caps.length)return;
+  const caps=entity.capabilities.filter(c=>c.name!=='light.set'&&deviceOperations[c.name]&&c.access==='write'&&c.support==='supported');
+  if(!liveHomeSource(snapshot.mode)||!(snapshot.action_targets??[]).includes(entity.id)||!caps.length)return;
   const form=el('form',null,{id:'device-action-form',class:'action-form'});
   const operation=el('select',null,{id:'device-action-operation','aria-label':'调整功能'});
-  for(const c of caps)operation.append(el('option',deviceOperationLabels[c.name],{value:c.name}));
+  for(const c of caps)operation.append(el('option',deviceOperations[c.name][0],{value:c.name}));
   const fields=el('div',null,{class:'control-field'}),submit=el('button','预览调整',{type:'submit',class:'primary',id:'device-action-preview'});
   const stamp=entity.state_version;
   const saved=deviceActionDrafts.get(entity.id);
@@ -689,40 +735,44 @@ function renderDeviceActionForm(content,entity) {
   };
   const draw=()=>{
     const cap=caps.find(c=>c.name===operation.value);fields.replaceChildren();
-    key={'switch.set':'power','fan.set':'power','fan.percentage':'percentage','climate.mode':'hvac_mode','climate.temperature':'temperature','cover.position':'position','lock.set':'lock','number.value':'value','select.option':'option'}[cap.name];
+    key=deviceOperations[cap.name][1];
     const choices=key==='power'?['on','off']:cap.choices??[];
     if(choices.length){
-      parameter=el('select',null,{id:'device-action-value',required:true,'aria-label':deviceOperationLabels[cap.name]});
+      parameter=el('select',null,{id:'device-action-value',required:true,'aria-label':deviceOperations[cap.name][0]});
       parameter.append(el('option','目标状态',{value:''}));
       const names={on:'打开',off:'关闭',locked:'锁定',unlocked:'解锁',cool:'制冷',heat:'制热',heat_cool:'自动冷暖',auto:'自动',dry:'除湿',fan_only:'送风'};
       for(const value of choices)parameter.append(el('option',names[value]??value,{value}));
       parameter.value='';
     }else{
-      parameter=el('input',null,{id:'device-action-value',type:'number',required:true,min:cap.minimum,max:cap.maximum,step:cap.step??'any','aria-label':deviceOperationLabels[cap.name],placeholder:'目标数值'});
+      parameter=el('input',null,{id:'device-action-value',type:'number',required:true,min:cap.minimum,max:cap.maximum,step:cap.step??'any','aria-label':deviceOperations[cap.name][0],placeholder:'目标数值'});
     }
     const value=draft.values[operation.value]??'';
     parameter.value=choices.length&&!choices.includes(value)?'':value;
     parameter.addEventListener('input',remember);parameter.addEventListener('change',remember);
     fields.append(parameter);
-    if(cap.minimum!=null)fields.append(el('p',`按设备允许范围调整，再读取核对。HA 范围 ${cap.minimum}–${cap.maximum} ${cap.unit??(key==='temperature'?'HA 温度单位':'')}；以设备返回状态核对结果。`,{class:'meta'}));
+    if(cap.minimum!=null)fields.append(el('p',`设备范围 ${cap.minimum}–${cap.maximum} ${cap.unit??''}`,{class:'meta'}));
   };
   operation.addEventListener('change',()=>{draw();remember();});draw();
   add(form,add(el('label','调整功能'),operation),fields,submit);
   form.addEventListener('submit',async event=>{
     event.preventDefault();if(!parameter.value)return;remember();submit.disabled=true;
-    const numeric=['percentage','position','temperature','value'].includes(key);
+    const numeric=numericActionFields.has(key);
     const request={schema_version:1,target:entity.id,operation:operation.value,desired:{[key]:numeric?Number(parameter.value):parameter.value},actor:'console',expected_state_version:stamp,expires_at:new Date(Date.now()+30000).toISOString(),idempotency_key:crypto.randomUUID()};
     try{lastTrace=await api('/api/actions/plan',{method:'POST',body:JSON.stringify(request)});render();$('trace-result')?.scrollIntoView({block:'nearest'});}
     catch(_){$('notification').textContent='预览未完成，请重新读取设备状态。';submit.disabled=false;}
   });
-  content.append(form);if(lastTrace)renderTrace(content,lastTrace);
+  content.append(form);
 }
 function renderTrace(content,trace) {
   const block = el('section',null,{class:'trace',id:'trace-result','aria-label':'调整预览'});
   add(block,el('h3',qualityNames[trace.status] ?? trace.status),el('p',trace.status === 'rejected' ? ({source_conflict:'家庭状态已更新，请刷新后重试。',ambiguous_target:'设备目标需要重新确认。',unsupported:'设备不支持这项调整。',unsupported_parameters:'调整超出设备支持范围。',stale_input:'设备状态需要更新，请刷新后重试。',unsupported_ttl:'预览时间设置无效，请重试。'}[trace.code] ?? '暂时无法预览，请检查设备状态。') : trace.real_write_attempted ? '设备操作已提交' : '预览已记录，设备未改变。',{class:'muted'}),detail('操作记录',trace));
   block.append(button('刷新记录',async () => {try {lastTrace = await api('/api/traces/'+encodeURIComponent(trace.action_id));render();}catch(error){$('notification').textContent = error.message;}},{class:'text-button'}));content.append(block);
-  if (['ha-scoped-light','ha-scoped-device'].includes(trace.route)) {
-    block.append(el('p',trace.status === 'planned' ? '点击执行才会操作这台设备；计划有时限。' : 'HA返回未确认实物效果，结果未知不重试。返回状态来自 HA，尚未独立确认物理效果。结果未知时不会自动重试。',{class:'muted'}));
+  const mode = {'miloco-scoped-device':'miloco','ha-scoped-light':'ha-read-only','ha-scoped-device':'ha-read-only'}[trace.route];
+  if (mode) {
+    const source = liveHomeSource(mode);
+    const message = {planned:'点击执行才会操作这台设备。预览有时限。', accepted:`${source} 已接受指令，等待设备回报。`,
+      reported_match:`${source} 已读回匹配状态，尚未独立确认物理效果。`, unknown_outcome:'执行结果待核对，可重新读取设备状态。'}[trace.status];
+    if (message) block.append(el('p',message,{class:'muted'}));
     const submit = async (endpoint, control) => {
       control.disabled = true;
       try {
@@ -731,10 +781,13 @@ function renderTrace(content,trace) {
         render();
       } catch (_) {$('notification').textContent = '结果未知，请刷新记录，勿重复发送。未取得操作结果。请重新读取记录，不要重复发送。';}
     };
-    if (trace.status === 'planned' && Date.parse(trace.request.expires_at) > Date.now()) {
+    const target = snapshot?.entities.find(e => e.id === trace.request.target);
+    const cap = target?.capabilities.find(c => c.name === (trace.request.operation ?? 'light.set') && c.access === 'write' && c.support === 'supported');
+    if (trace.status === 'planned' && connected && snapshot?.mode === mode && (snapshot.action_targets ?? []).includes(trace.request.target)
+        && cap && (trace.request.desired?.brightness == null || cap.minimum != null) && Date.parse(trace.request.expires_at) > Date.now()) {
       const execute = button(copyName('Friday-1168'),() => submit('/api/actions/execute',execute),{class:'primary',id:'execute-plan'});block.append(execute);
     }
-    if (trace.status === 'unknown_outcome') {
+    if (trace.status === 'unknown_outcome' && connected && snapshot?.mode === mode) {
       const reconcile = button(copyName('Friday-1169'),() => submit('/api/actions/reconcile',reconcile),{class:'secondary',id:'reconcile-plan'});block.append(reconcile);
     }
   }
@@ -755,7 +808,8 @@ function renderEventList(content,limit) {
     }
     if (event.kind === 'state-transition' && event.payload.entity_id) {
       entry.append(el('p',entityName({id:event.payload.entity_id}) + ' · ' + String(event.payload.from ?? '未知') + ' → ' + String(event.payload.to ?? '未知'),{class:'muted'}));
-      if (event.source === 'ha') entry.append(el('p','HA报告状态变化，实物效果尚未确认',{class:'meta'}));
+      const source = {ha:'Home Assistant',miloco:'Miloco'}[event.source];
+      if (source) entry.append(el('p',`${source} 报告状态变化，实物效果尚未确认。`,{class:'meta'}));
     }
     if (event.kind === 'state-snapshot' && event.payload.reconciled_after_gap) entry.append(el('p','已核对当前状态，不补发断连期间动作。重新读取了当前状态；不会补触发断连期间的动作。',{class:'muted'}));
     if (event.kind === 'observation-gap') entry.append(el('p','断连期间情况未知，恢复只核对当前状态。缺口期间发生了什么仍未知；恢复后只核对当前状态。',{class:'muted'}));
@@ -1038,7 +1092,8 @@ function renderCoreRules(content) {
   add(block,el('h2','本机习惯'),el('p','确认后由此Mac响应新状态变化。由这台 Mac 执行。确认安装后，只响应动作窗口内的新状态变化；外部习惯仍在原平台管理。',{class:'muted'}));
   const list=el('div','正在读取…',{id:'core-rule-list'}),editor=el('div'),runtime=el('div',null,{id:'core-rule-runtime'});
   add(block,list,editor,runtime);content.append(block);
-  const current=()=>session===coreRuleSession&&page==='Automations'&&snapshot?.mode==='ha-read-only'&&block.isConnected;
+  const mode=snapshot?.mode;
+  const current=()=>session===coreRuleSession&&page==='Automations'&&liveHomeSource(mode)&&snapshot?.mode===mode&&block.isConnected;
   const update=async(path,body,control)=>{
     if(coreRuleBusy||!current())return;coreRuleBusy=true;control.disabled=true;
     try{
@@ -1062,7 +1117,7 @@ function renderCoreRules(content) {
     for(const plan of report.plans??[])history.append(button(`${plan.new.rule.intent} · ${corePlanStatus(plan.status)}`,()=>{lastCoreRulePlan=plan;render();},{class:'text-button','data-core-plan':plan.id}));
     list.append(history);
     if(report.available&&connected)renderCoreRuleEditor(editor,report,current);
-    else editor.append(note('预览需HA持续连接及设备控制授权。需要可用的 HA 连续连接与设备控制授权，才能预览新习惯。'));
+    else editor.append(note('预览新习惯需要在线的家庭连接和对应设备的控制授权。'));
     if(lastCoreRulePlan)renderCoreRulePlan(editor,lastCoreRulePlan,update,report.available&&connected&&lastCoreRulePlan.boot_id===report.boot_id&&lastCoreRulePlan.context_fingerprint===report.fingerprint,report.owner_available);
     renderCoreRuleRuntime(runtime,state,update);
   }).catch(()=>{if(current())list.replaceChildren(note('暂时无法读取本机习惯。',true));});
@@ -1078,7 +1133,7 @@ function renderCoreRulePlan(content,plan,update,available,ownerAvailable){
   if(plan.trial){
     preview.append(el('p',plan.trial.outcome==='matched'?'仅供模拟，不能证明实际效果。simulated · 假设清醒窗口的模拟通过，未发送设备动作。':'仅供模拟，不能证明实际效果。simulated · 模拟被条件或质量检查抑制，不能安装。'));
     for(const reason of plan.trial.reasons??[]){
-      if(reason.startsWith('unknown_target_state:'))preview.append(el('p',`请核对连接状态与使用范围。HA 未提供 ${entityName({id:reason.slice(21)})} 的可用状态。请先核对连接与原平台状态。`));
+      if(reason.startsWith('unknown_target_state:'))preview.append(el('p',`未取得 ${entityName({id:reason.slice(21)})} 的当前状态。`));
       if(reason.startsWith('unknown_numeric_quality:'))preview.append(el('p',`此设备没有有效读数，不能用于判断。${entityName({id:reason.slice(24)})} 没有有效的测量证据，不能用于这次条件判断。`));
     }
     preview.append(detail('模拟结果',plan.trial));
@@ -1121,7 +1176,7 @@ function renderCoreRuleEditor(content,report,current){
     fields.replaceChildren();parameter=null;brightness=null;
     const entity=snapshot.entities.find(e=>e.id===target.value),cap=entity?.capabilities.find(c=>c.name===operation.value);
     if(!cap)return;
-    key={'light.set':'power','switch.set':'power','fan.set':'power','fan.percentage':'percentage','climate.mode':'hvac_mode','climate.temperature':'temperature','cover.position':'position','lock.set':'lock','number.value':'value','select.option':'option'}[cap.name];
+    key=deviceOperations[cap.name][1];
     const choices=key==='power'?['on','off']:cap.choices??[];
     if(choices.length){
       parameter=el('select',null,{id:'core-rule-value',required:true});parameter.append(el('option','目标状态',{value:''}));
@@ -1130,7 +1185,7 @@ function renderCoreRuleEditor(content,report,current){
     parameter.value=coreRuleDraft.values[cap.name]??'';
     if(choices.length&&!choices.includes(parameter.value))parameter.value='';
     parameter.addEventListener('input',remember);parameter.addEventListener('change',remember);fields.append(add(el('label','目标状态'),parameter));
-    if(cap.minimum!=null)fields.append(el('p',`HA 范围 ${cap.minimum}–${cap.maximum} ${cap.unit??''}`,{class:'meta'}));
+    if(cap.minimum!=null)fields.append(el('p',`设备范围 ${cap.minimum}–${cap.maximum} ${cap.unit??''}`,{class:'meta'}));
     if(cap.name==='light.set'&&cap.minimum!=null){
       brightness=el('input',null,{id:'core-rule-brightness',type:'number',min:cap.minimum,max:cap.maximum,step:1,placeholder:copyName('Friday-1349')});brightness.value=coreRuleDraft.brightness;brightness.addEventListener('input',remember);
       fields.append(add(el('label',copyName('Friday-1350')),brightness),el('p','真实最低档和无高亮闪烁尚未核验。',{class:'meta'}));
@@ -1138,8 +1193,8 @@ function renderCoreRuleEditor(content,report,current){
   };
   const drawOperations=()=>{
     operation.replaceChildren();const entity=snapshot.entities.find(e=>e.id===target.value);
-    const caps=entity?.capabilities.filter(c=>deviceOperationLabels[c.name]&&c.access==='write'&&c.support==='supported')??[];
-    for(const c of caps)operation.append(el('option',deviceOperationLabels[c.name],{value:c.name}));
+    const caps=entity?.capabilities.filter(c=>deviceOperations[c.name]&&c.access==='write'&&c.support==='supported')??[];
+    for(const c of caps)operation.append(el('option',deviceOperations[c.name][0],{value:c.name}));
     operation.value=caps.some(c=>c.name===coreRuleDraft.operation)?coreRuleDraft.operation:caps[0]?.name??'';drawValue();
   };
   const drawTargets=()=>{
@@ -1158,7 +1213,7 @@ function renderCoreRuleEditor(content,report,current){
   form.addEventListener('submit',async event=>{
     event.preventDefault();if(!current()||coreRuleBusy||!parameter?.value||!trigger.value||!target.value||!name.value.trim())return;
     remember();const submitted=JSON.stringify(coreRuleDraft),entity=triggers.find(e=>e.id===trigger.value),cap=entity.capabilities.find(c=>c.access==='event'&&c.name.endsWith('.transition'));
-    const [from,to]=edge.value.split(':'),numeric=['percentage','position','temperature','value'].includes(key);
+    const [from,to]=edge.value.split(':'),numeric=numericActionFields.has(key);
     const desired={[key]:numeric?Number(parameter.value):parameter.value};
     if(brightness?.value&&desired.power==='on')desired.brightness=Number(brightness.value);
     const rule={id:'owned:'+crypto.randomUUID(),revision:1,intent:name.value.trim(),trigger:{type:'state_transition',entity:trigger.value,capability:cap.name.slice(0,-11),from_value:from,to_value:to},conditions:[],actions:[{id:'effect:1',type:'device.set',target:target.value,operation:operation.value,desired}],execution:{preferred_backend:'home_core',max_event_age_ms:3000},simulated:false};
@@ -1182,7 +1237,7 @@ function renderCoreRuleRuntime(content,state,update){
   content.append(el('p',`${state.pending_count??0} 项等待中 · 恢复后不补发`,{class:'meta'}));
   for(const run of state.runs??[]){
     const row=el('article',null,{class:'automation-row','data-core-run':run.id});
-    add(row,badge({completed:'HA 报告执行完成',cancelled:'已停止',suppressed:'已抑制',unknown_outcome:'结果待核对',waiting:'等待中',running:'执行中'}[run.status]??'需要核对'),el('p',run.real_write_attempted?'已尝试设备操作；物理效果未独立确认。':'没有发出设备动作。'),detail('执行记录',run));
+    add(row,badge({completed:'执行流程已完成',cancelled:'已停止',suppressed:'已抑制',unknown_outcome:'结果待核对',waiting:'等待中',running:'执行中'}[run.status]??'需要核对'),el('p',run.real_write_attempted?'已尝试设备操作；物理效果未独立确认。':'没有发出设备动作。'),detail('执行记录',run));
     for(const effect of run.effects??[])if(effect.action_id)row.append(button('核对操作',async()=>{try{lastTrace=await api('/api/traces/'+encodeURIComponent(effect.action_id));go('Activity');}catch(_){$('notification').textContent='暂时无法读取操作记录。';}},{class:'text-button'}));content.append(row);
   }
 }
@@ -1321,7 +1376,7 @@ const ruleStatus = {
 function ruleHeading(rule) { return rule.id === 'managed.sim.arrival' ? '进门示例' : rule.intent; }
 function ruleActionLabel(action) {
   if (action.type === 'light.set' || action.type === 'climate.set') return `${action.power === 'on' ? '打开' : '关闭'} ${entityName({id:action.target})}`;
-  if(action.type==='device.set')return `${entityName({id:action.target})} · ${deviceOperationLabels[action.operation]??action.operation} → ${Object.entries(action.desired).map(([k,v])=>`${k}: ${display(v)}`).join('，')}`;
+  if(action.type==='device.set')return `${entityName({id:action.target})} · ${deviceOperations[action.operation]?.[0]??action.operation} → ${Object.entries(action.desired).map(([k,v])=>`${k}: ${display(v)}`).join('，')}`;
   return {delay:'等待',cancel_pending:'取消本习惯的待执行动作','feedback.speak':'语音反馈'}[action.type] ?? '动作';
 }
 async function ruleOperation(path, body, control) {
@@ -1449,10 +1504,10 @@ function renderSystem(content) {
   api('/api/doctor').then(report => {
     const block = $('doctor-report'); if (page !== 'System' || !block?.isConnected) return;
     block.replaceChildren();
-    const labels = {ha:'Home Assistant',geek:'米家极客版',camera:'Miloco · 房间感知',nas:copyName('Friday-1505'),arl:copyName('Friday-1506'),laya:'ARL · Laya',codex:copyName('Friday-1507'),rules:'规则运行',room_output:'房间语音'};
-    const statuses = {available:'可用',settings_oauth_readonly_activation:'可连接',requires_local_pairing_passcode:'需要配对',account_unbound_license_unresolved:'尚未就绪',readonly_metadata_verified_media_timeline_pending:'可读取目录',audibility_and_offline_test_pending:'尚未就绪',arl_task_contract_pending:'任务决策接口待补齐',arl_provider_required:'等待共享 Provider',shared_sdk:'共享连接组件已接入',not_in_control_path:'尚未接入',simulated_compile_deploy_only:copyName('Friday-1519'),simulated_compile_deploy_execute_only:copyName('Friday-1520')};
-    if (report.ha_ingress) {
-      const ingress = report.ha_ingress;
+    const ingress = report.miloco_ingress ?? report.ha_ingress;
+    const labels = {...(report.ha_ingress && !report.miloco_ingress ? {ha:'Home Assistant'} : {miloco:'Miloco · 家庭设备'}),geek:'米家极客版',camera:'Miloco · 房间感知',nas:copyName('Friday-1505'),arl:copyName('Friday-1506'),laya:'ARL · Laya',codex:copyName('Friday-1507'),rules:'规则运行',room_output:'房间语音'};
+    const statuses = {available:'可用',authorized_device_properties_and_actions:'按属性和动作授权',settings_oauth_readonly_activation:'可连接',requires_local_pairing_passcode:'需要配对',account_unbound_license_unresolved:'尚未就绪',readonly_metadata_verified_media_timeline_pending:'可读取目录',audibility_and_offline_test_pending:'尚未就绪',arl_task_contract_pending:'任务决策接口待补齐',arl_provider_required:'等待共享 Provider',shared_sdk:'共享连接组件已接入',not_in_control_path:'尚未接入',simulated_compile_deploy_only:copyName('Friday-1519'),simulated_compile_deploy_execute_only:copyName('Friday-1520')};
+    if (ingress) {
       const label = ingress.observation_gap ? '连接缺口' : ingress.continuous_subscription ? copyName('Friday-1522') : copyName('Friday-1523');
       block.append(add(el('div',null,{class:'health-row'}),el('span','家庭状态'),el('span',label,{class:'muted'})));
       block.append(el('p','连接恢复只核对当前状态，不补触发旧动作。',{class:'muted'}));
@@ -1565,7 +1620,7 @@ function settingsButton(block, label, id, action) {
     settingsMessage(block.output, '处理中');
     try { await action(); }
     catch (_) {
-      const message = id === 'settings-ha-activate'
+      const message = id === 'settings-miloco-activate'
         ? '连接失败，请检查授权和网络。'
         : '请求失败，请检查连接后重试。';
       settingsMessage(block.output, message, true);
@@ -1582,8 +1637,13 @@ function settingsSave(block, id, patch) {
     if (id === 'settings-geek') geekSessionRevision++;
     if (id === 'settings-camera') {cameraMediaRevision++;cameraMediaReport=null;}
     try {
-      settingsData = await api('/api/settings', {method: 'PUT', body: JSON.stringify(patch())});
-      if (id === 'settings-ha') haStatus = null;
+      if (id === 'settings-miloco') {
+        const saved = await api('/api/settings/setup', {method:'POST', body:JSON.stringify(patch())});
+        settingsData = {...settingsData, config:{...settingsData.config, miloco_url:saved.miloco_url}};
+        milocoStatus = null;
+      } else {
+        settingsData = await api('/api/settings', {method:'PUT', body:JSON.stringify(patch())});
+      }
       // Only the server's public config is retained. Blank replacement fields preserve stored identifiers.
       const cameraId = $('settings-camera-id'); if (cameraId) cameraId.value = '';
       const login = $('settings-camera-login');
@@ -1594,11 +1654,11 @@ function settingsSave(block, id, patch) {
         archiveResult=null;archiveVersion++;archiveSetupVersion++;
         if(archiveSetupRefresh) void archiveSetupRefresh();
       }
-      for (const name of ['ha', 'nas', 'camera', 'geek']) {
+      for (const name of ['miloco', 'nas', 'camera', 'geek']) {
         const other = $('settings-' + name + '-result');
         if (other && other !== block.output) settingsMessage(other, '配置已更新，请重新检查。');
       }
-      if (id === 'settings-ha') await refreshHaStatus(false);
+      if (id === 'settings-miloco') await refreshMilocoStatus(false);
       if (id === 'settings-camera') await refreshCameraMedia();
     } catch (_) { settingsMessage(block.output, '保存失败，请检查地址或路径。', true); }
     finally { submit.disabled = false; block.output.setAttribute('aria-busy', 'false'); }
@@ -1618,11 +1678,12 @@ function safeSettingsLink(value, schemes) {
 }
 async function loadSettings(content) {
   const waiting = note('正在读取连接设置…'); content.append(waiting);
-  if (!settingsRequest) settingsRequest = Promise.allSettled([api('/api/settings'), api('/api/settings/ha/status')]);
+  if (!settingsRequest) settingsRequest = Promise.allSettled([api('/api/settings'), api('/api/settings/miloco/status'), api('/api/settings/setup')]);
   const results = await settingsRequest; settingsRequest = null;
   if (results[0].status === 'fulfilled') settingsData = results[0].value;
   if (results[0].status === 'fulfilled') geekCredentialAvailable = settingsData.credentials?.geek?.credential_available ?? null;
-  if (results[1].status === 'fulfilled') haStatus = results[1].value;
+  if (results[1].status === 'fulfilled') milocoStatus = results[1].value;
+  if (settingsData && results[2].status === 'fulfilled') settingsData.config.miloco_url = results[2].value.miloco_url;
   if (page !== 'Settings') return;
   if (settingsData) { content.replaceChildren(); renderSettings(content); return; }
   waiting.replaceChildren(el('p', '暂时无法读取设置，请重试。'));
@@ -1643,12 +1704,15 @@ function showArlConsumers(output, report) {
   const states = {policy_not_configured:'规则分析的执行许可尚未配置。', codex_unavailable:'Codex 尚未可用于规则分析。', planning_contract_unavailable:'规则分析接口尚未接通。', owned_source_unavailable:'当前没有可分析的本机习惯来源。', review_required:'规则分析需先核对发送内容，再明确批准。'};
   output.append(el('p', states[report.planning?.status] ?? '规则分析的可用状态尚未确认。', {class:'meta'}));
 }
-function showHaStatus(output) {
-  const available = haStatus?.credential_available;
-  output.setAttribute('data-credential-state', available === true ? 'available' : available === false ? 'missing' : 'unknown');
-  settingsMessage(output, haStatus?.home_readable === true ? '家庭只读连接正常。' : haStatus?.server_acceptance === 'unavailable' ? '现有登录暂不可用，请核对连接授权。' : available === true ? '本机已有登录记录；仍需实际连接确认。' : haStatus?.configured === false ? '请先保存内网地址。' : available === false ? '本机登录记录未就绪，请登录家庭网关。' : '授权状态暂不可确认，请重试。');
-  output.append(detail('授权范围', {credential_available: available ?? null, discovery:'局域网 mDNS；发现不等于授权', ingress:copyName('Friday-1607'), hardware:copyName('Friday-1608'), offline:'未验证断网运行', device_writes:snapshot?.action_targets?.length ? '已授权设备能力；预览后显式执行' : 'disabled'}));
-  if (location.search?.includes('ha=failed')) output.append(el('p', '登录未完成，先核对已有授权再重登。本次登录未完成。先检查已保存的授权；若登录信息不可用，再重新登录。', {class:'settings-error'}));
+function showMilocoStatus(output) {
+  const state = milocoStatus;
+  const text = state?.home_readable ? '已读取米家家庭。'
+    : state?.authorization_state === 'login_required' ? '请在 Miloco 控制台完成账号绑定。'
+    : state?.credential_available ? '本机服务凭据已保存，连接后可核对家庭授权。'
+    : '暂时无法核对本机凭据，请检查 Miloco 服务。';
+  settingsMessage(output, text);
+  const href = safeSettingsLink(settingsData?.config?.miloco_url, ['http:', 'https:']);
+  if (href) output.append(el('a', '打开 Miloco 控制台', {id:'settings-miloco-login',href,target:'_blank',rel:'noopener noreferrer'}));
 }
 function renderLocalReadSources(section) {
   const output=el('div',null,{id:'settings-local-read-sources',role:'status','aria-live':'polite'});
@@ -1861,36 +1925,34 @@ function renderNASConnection(section, onStatusChanged=()=>{}) {
   if(nasConnectionDraft)fill(nasConnectionDraft);mode();controls();
   nasConnectionRefresh=()=>load(false);void load(false);
 }
-async function refreshHaStatus(reloadConfiguration = true) {
+async function refreshMilocoStatus(reloadConfiguration = true) {
   if (!settingsData) return;
-  if (haRefreshRequest) {
-    await haRefreshRequest;
-    if (!reloadConfiguration) return refreshHaStatus(false);
+  if (milocoRefreshRequest) {
+    await milocoRefreshRequest;
+    if (!reloadConfiguration) return refreshMilocoStatus(false);
     return;
   }
   const previous = settingsData;
-  haRefreshRequest = (async () => {
+  milocoRefreshRequest = (async () => {
     try {
-      // Browser back/BFCache can restore old fields and old credential state after OAuth.
-      // Update saved HA fields only when the user has not edited them; never clear drafts.
+      // 从官方控制台返回时，刷新已保存的地址并保留正在编辑的草稿。
       if (reloadConfiguration) {
-        const received = await api('/api/settings');
+        const [received, setup] = await Promise.all([api('/api/settings'), api('/api/settings/setup')]);
         if (settingsData !== previous) return;
-        for (const [id, key] of [['settings-ha-url', 'ha_url'], ['settings-ha-instance', 'ha_instance']]) {
-          const input = $(id);
-          if (input && input.value === (previous.config[key] ?? '')) input.value = received.config[key] ?? '';
-        }
+        received.config.miloco_url = setup.miloco_url;
+        const input = $('settings-miloco-url');
+        if (input && input.value === (previous.config.miloco_url ?? '')) input.value = received.config.miloco_url ?? '';
         settingsData = received;
         geekCredentialAvailable = received.credentials?.geek?.credential_available ?? geekCredentialAvailable;
       }
       const selected = settingsData;
-      const received = await api('/api/settings/ha/status');
+      const received = await api('/api/settings/miloco/status');
       if (settingsData !== selected) return;
-      haStatus = received;
-    } catch (_) { haStatus = null; }
-    if (page === 'Settings' && $('settings-ha-result')) showHaStatus($('settings-ha-result'));
+      milocoStatus = received;
+    } catch (_) { milocoStatus = null; }
+    if (page === 'Settings' && $('settings-miloco-result')) showMilocoStatus($('settings-miloco-result'));
   })();
-  try { await haRefreshRequest; } finally { haRefreshRequest = null; }
+  try { await milocoRefreshRequest; } finally { milocoRefreshRequest = null; }
 }
 function showNasCheck(output, report) {
   output.replaceChildren(el('p', settingsStatus(report)));
@@ -2140,19 +2202,25 @@ function renderSettings(content) {
   const config = settingsData.config;
   const source = settingsSection(content, '家庭数据', '', 'settings-source');
   source.form.setAttribute('hidden', '');
-  source.output.append(el('p', snapshot ? (snapshot.mode === 'simulator' ? '当前使用：示例家庭' : '当前使用：Home Assistant') : '未连接家庭数据'));
+  source.output.append(el('p', snapshot ? (snapshot.mode === 'simulator' ? '当前使用：示例家庭' : '当前使用：Miloco') : '未连接家庭数据'));
   const activate = async (path) => {
     snapshot = await api(path, {method: 'POST', body: '{}'}); connected = true; lastTrace = null; loadedScenario = null; render();
   };
   settingsButton(source, '示例家庭', 'settings-simulator', () => activate('/api/settings/source/simulator'));
-  settingsButton(source, '使用 Home Assistant', 'settings-ha-activate', () => activate('/api/settings/ha/activate'));
+  settingsButton(source, '使用 Miloco', 'settings-miloco-activate', async () => {
+    const setup = await api('/api/settings/setup');
+    if (!setup.desktop) return activate('/api/settings/miloco/activate');
+    const result = await api('/desktop/connect', {method:'POST', body:'{}'});
+    if (!result.homeReadable) throw Error(result.failure || 'miloco_unavailable');
+    snapshot = await api('/api/snapshot'); connected = true; lastTrace = null; loadedScenario = null; render();
+  });
   source.section.append(el('p','请核对权限与本次操作范围。真实操作按当前授权范围和设备能力执行。暂停会阻止后续操作，已经发送的操作无法撤回。',{class:'muted'}));
   const pause = settingsButton(source, '暂停后续真实操作', 'settings-actions-pause', async () => {
       await api('/api/settings/actions/pause',{method:'POST',body:'{}'});
       snapshot = await api('/api/snapshot');lastTrace = null;render();
   });
   pause.disabled = !snapshot?.action_targets?.length;
-  const resume=settingsButton(source,'恢复已授权设备操作','settings-actions-resume',async()=>{
+  const resume=settingsButton(source,'恢复家庭控制','settings-actions-resume',async()=>{
     const report=await api('/api/settings/actions/status');
     if(!report.configured){settingsMessage(source.output,'设备操作授权需要在本机重新设置。',true);return;}
     snapshot=await api('/api/settings/actions/resume',{method:'POST',body:JSON.stringify({expected_revision:report.revision})});connected=true;lastTrace=null;render();
@@ -2160,11 +2228,15 @@ function renderSettings(content) {
   resume.disabled=true;
   api('/api/settings/actions/status').then(report=>{
     if(!source.output.isConnected)return;
-    resume.disabled=!report.configured||report.enabled||snapshot?.mode!=='ha-read-only';
-    if(report.scope==='all_registered_devices')source.section.append(el('p','全家设备已授权，操作仍按HA能力开放。已授权本家庭全部设备；实际控制项按当前 HA 能力开放。',{class:'meta'}));
+    if(snapshot?.mode==='miloco'){
+      if(typeof report.can_pause==='boolean'){pause.setAttribute('data-can-pause',String(report.can_pause));pause.disabled=!report.can_pause;}
+      resume.disabled=!(report.can_resume??(report.configured&&!report.enabled));
+    }
+    const counts=report.grant_counts;if(counts&&(counts.scenes||counts.native_requests))source.section.append(el('p',`已保存 ${counts.scenes} 个场景授权，${counts.native_requests} 个 Miloco 管理请求待执行。`,{class:'meta'}));
+    if(report.scope==='all_registered_devices')source.section.append(el('p','已授权本家庭全部设备，可用操作由各设备的 MIoT 规格决定。',{class:'meta'}));
   }).catch(()=>{});
 
-  const connections = [['settings-ha','Home Assistant'],['settings-geek','米家极客版'],['settings-nas','NAS'],['settings-camera','Miloco'],['settings-arl','智能服务'],['settings-measurements','测量来源']];
+  const connections = [['settings-miloco','米家家庭'],['settings-geek','米家极客版'],['settings-nas','NAS'],['settings-camera','摄像头'],['settings-arl','智能服务'],['settings-measurements','测量来源']];
   const tabs = el('div',null,{class:'room-tabs connection-tabs',role:'group','aria-label':'家庭连接'});
   const connectionButtons = [];
   for (const [id,label] of connections) {
@@ -2181,62 +2253,12 @@ function renderSettings(content) {
     tabs.append(tabButton); connectionButtons.push([id,tabButton]);
   }
   content.append(tabs);
-  const ha = settingsSection(content, 'Home Assistant', '登录Home Assistant读取家庭。登录你的 Home Assistant，读取家里的设备与房间。', 'settings-ha');
-  const haUrl = settingsField(ha.form, '服务地址', 'settings-ha-url', config.ha_url, {type: 'url', placeholder: 'http://homeassistant.local:8123', maxlength: 512});
-  const haInstance = settingsField(ha.form, '名称', 'settings-ha-instance', config.ha_instance, {maxlength: 96}, '');
-  const haPatch = () => ({ha_url: settingValue(haUrl), ha_instance: settingValue(haInstance)});
-  let discoveredChoice = null;
-  const discoveryOutput = el('div', '', {id:'settings-ha-discovery', role:'status', 'aria-live':'polite'});
-  ha.section.append(discoveryOutput);
-  const chooseDiscovered = instance => {
-    haUrl.value = instance.url;
-    if (!haInstance.value.trim()) haInstance.value = instance.instance_id;
-    discoveredChoice = instance.url;
-  };
-  const findHa = async () => {
-    settingsMessage(discoveryOutput, '正在查找同一网络的家庭网关。正在查找局域网 Home Assistant…');
-    const before = haUrl.value;
-    try {
-      const report = await api('/api/settings/ha/discover');
-      if (!discoveryOutput.isConnected) return;
-      const instances = report.instances ?? [];
-      if (!instances.length) {
-        settingsMessage(discoveryOutput, '未找到家庭网关，可手动填写地址。未发现 Home Assistant。检查同网段与 mDNS；也可手动填写地址。'); return;
-      }
-      settingsMessage(discoveryOutput, `请核对权限与本次操作范围。发现 ${instances.length} 个 Home Assistant。发现仅提供地址，仍需授权。`);
-      if (instances.length === 1 && !before && !haUrl.value) {
-        chooseDiscovered(instances[0]);
-        discoveryOutput.append(el('p', '已自动填入内网地址，点击登录并授权即可。'));
-      } else {
-        const choices = el('select', null, {id:'settings-ha-discovered-instance', 'aria-label':'选择 Home Assistant 实例'});
-        choices.append(el('option', '选择网关', {value:''}));
-        instances.forEach((item,index) => choices.append(el('option', item.name + ' · ' + item.url, {value:String(index)})));
-        choices.addEventListener('change', () => { if (choices.value !== '') chooseDiscovered(instances[Number(choices.value)]); });
-        discoveryOutput.append(choices);
-      }
-    } catch (_) { settingsMessage(discoveryOutput, '局域网发现暂不可用；可手动配置地址。', true); }
-  };
-  settingsSave(ha, 'settings-ha', haPatch);
-  const showHa = () => showHaStatus(ha.output);
-  showHa();
-  settingsButton(ha, '查找局域网 Home Assistant', 'settings-ha-discover', async () => { await findHa(); showHa(); });
-  if (!config.ha_url) void findHa();
-  settingsButton(ha, '登录授权', 'settings-ha-connect', async () => {
-    // Explicit authorization also saves the selected advertised address. This removes
-    // manual address entry/Save from the normal discovery path without auto-login.
-    if (discoveredChoice && settingValue(haUrl) === discoveredChoice) {
-      settingsData = await api('/api/settings', {method:'PUT', body:JSON.stringify(haPatch())});
-      discoveredChoice = null;
-    }
-    if (!savedSettings(ha, haPatch)) return;
-    const result = await api('/api/settings/ha/connect', {method: 'POST', body: '{}'});
-    const href = safeSettingsLink(result.authorization_url, ['http:', 'https:']);
-    if (!href) throw new Error('Invalid authorization address');
-    location.assign(href);
-  });
-  settingsButton(ha, '检查授权', 'settings-ha-status', async () => {
-    haStatus = await api('/api/settings/ha/status'); showHa();
-  });
+  const miloco = settingsSection(content,'米家家庭','保存本机 Miloco 服务地址，在控制台绑定小米账号。','settings-miloco');
+  const milocoUrl = settingsField(miloco.form,'服务地址','settings-miloco-url',config.miloco_url,
+    {type:'url',placeholder:'http://127.0.0.1:1810',maxlength:512});
+  settingsSave(miloco,'settings-miloco',()=>({miloco_url:settingValue(milocoUrl)}));
+  showMilocoStatus(miloco.output);
+  settingsButton(miloco,'检查连接','settings-miloco-status',()=>refreshMilocoStatus(false));
 
   const nas = settingsSection(content, copyName('Friday-1881'), '直读NAS照片视频，登录信息本机存。直连 NAS 读取已有照片与视频；登录信息保留在原有本机服务。', 'settings-nas');
   const locationType = el('select', null, {id: 'settings-nas-kind'});
@@ -2450,7 +2472,7 @@ async function loadMeasurementSettings() {
 function renderMeasurementSettings(output,report,sequence) {
   measurementCalibrationPending = null;
   const session = {busy:false};
-  output.replaceChildren(el('p',report.simulated ? '示例测量来源 · simulated' : 'Home Assistant温度来源。Home Assistant · 温度来源',{class:'meta'}));
+  output.replaceChildren(el('p',report.simulated ? '示例测量来源 · simulated' : `${liveHomeSource(snapshot?.mode) ?? '家庭设备'} · 温度来源`,{class:'meta'}));
   if (!report.sources.length) {output.append(el('p','当前没有可配置的摄氏温度来源。')); return;}
   const sourceSelect = el('select',null,{id:'settings-measurement-source','aria-label':'测量来源'});
   for (const source of report.sources) sourceSelect.append(el('option',roomName(source.room)+' · '+entityLabel({name:source.name}),{value:source.source_key}));
@@ -2516,7 +2538,7 @@ function renderMeasurementSettings(output,report,sequence) {
     const exclude = button(copyName('Friday-2026'),()=>mutate('exclude',{duration_seconds:3600}),{id:'settings-measurement-exclude'});
     const resume = button('解除排除',()=>mutate('resume'),{id:'settings-measurement-resume'});resume.disabled=!source.excluded;
     actions.push(save,exclude,resume);add(controls,...actions);
-    add(editor,form,controls,status,el('p','改设置不等于测量，更新时间不替代。位置与模式配置不代表新测量；HA 的更新时间仍不能替代设备测量时间。',{class:'meta'}),
+    add(editor,form,controls,status,el('p','设备采样时间由测量来源提供。位置与模式配置只用于解释读数。',{class:'meta'}),
         el('p','位置或模式改变后，需重新校准。改变位置或模式会使旧校准失效。空调回风温度需经过相对校准才能作为室温备用来源。',{class:'meta'}),
         button('刷新来源',()=>loadMeasurementSettings(),{id:'settings-measurement-reload',class:'text-button'}));
   };
@@ -2719,6 +2741,7 @@ function showRefresh(pending){
   if(label)label.textContent=pending?'正在刷新':'刷新状态';
 }
 async function refresh() {
+  if(!experienceView&&experiencePage===page&&startsWithOverview())return;
   const view=experienceView||(page==='Files'&&filesView);
   if(view?.refresh){
     if(pageRefresh?.view===view)return;
@@ -2733,7 +2756,7 @@ async function refresh() {
   loading=true;showRefresh(true);
   $('notification').textContent='';
   try {
-    if(page==='Settings'){await refreshHaStatus();await refreshGeekSession();await refreshCameraMedia();if(selectedConnection==='settings-nas')await nasConnectionRefresh?.();}
+    if(page==='Settings'){await refreshMilocoStatus();await refreshGeekSession();await refreshCameraMedia();if(selectedConnection==='settings-nas')await nasConnectionRefresh?.();}
     try {snapshot=await api('/api/snapshot');loadedScenario=null;connected=true;}
     catch(error){connected=false;$('notification').textContent=error.message;}
     if(page!=='Settings')render();
@@ -2746,7 +2769,7 @@ async function refresh() {
 let passiveLoading = false;
 async function refreshPassive() {
   // Read only on viewing pages; drafts, approvals and source switches retain ownership.
-  if (experienceView || loading || passiveLoading || snapshot?.mode !== 'ha-read-only' || !['Home','Activity'].includes(page) || document.hidden === true) return;
+  if (experienceView || loading || passiveLoading || !liveHomeSource(snapshot?.mode) || !['Home','Activity'].includes(page) || document.hidden === true) return;
   const before = snapshot, viewing = page;
   passiveLoading = true;
   try {
@@ -2774,11 +2797,12 @@ $('developer-mode').addEventListener('change',()=>{
 });
 const initial=pageLocation();if(initial.name){page=initial.name;requestedSafetyEvent=initial.eventId;requestedSafetyReview=initial.review;requestedTaskAttention=initial.attentionId;requestedRecordingCamera=initial.recordingCamera;}
 globalThis.addEventListener?.('hashchange',()=>{const next=pageLocation();if(next.name&&(next.name!==page||next.eventId!==requestedSafetyEvent||next.review!==requestedSafetyReview||next.attentionId!==requestedTaskAttention||next.recordingCamera!==requestedRecordingCamera))go(next.name,{...next,fromLocation:true});});
-render(); refresh();
-// OAuth return and browser restoration must refresh authorization independently of HA polling.
-globalThis.addEventListener?.('pageshow', () => { if (page === 'Settings') void refreshHaStatus(); });
+render();
+if(!startsWithOverview())void refresh();
+// 从 Miloco 控制台返回后重新读取授权状态。
+globalThis.addEventListener?.('pageshow', () => { if (page === 'Settings') void refreshMilocoStatus(); });
 globalThis.addEventListener?.('pagehide',clearHomeConversation);
-globalThis.addEventListener?.('focus', () => { if (page === 'Settings') void refreshHaStatus(); });
+globalThis.addEventListener?.('focus', () => { if (page === 'Settings') void refreshMilocoStatus(); });
 
 // Age cached evidence locally; never extend timestamps, poll actions or replay plans.
 setInterval(() => {

@@ -36,7 +36,7 @@ class CleanupChecks(fixture.LocalConsumerChecks):
             calls.append('store')
             raise error
         try:
-            with patch.object(store, 'close', fail_last), patch.object(self.wrapper.adapter, 'health', return_value={'mode':'ha-read-only'}):
+            with patch.object(store, 'close', fail_last), patch.object(self.wrapper.adapter, 'health', return_value={'mode':'miloco', 'transport':'offline'}):
                 first = asyncio.create_task(self.wrapper.connect())
                 if isinstance(error, asyncio.CancelledError):
                     with self.assertRaises(asyncio.CancelledError):
@@ -88,7 +88,7 @@ class CleanupChecks(fixture.LocalConsumerChecks):
             await real_close()
         task = None
         try:
-            with patch.object(old.state.home_flow, 'close', pause_real_close), patch.object(adapter, 'health', return_value={'mode':'ha-read-only'}):
+            with patch.object(old.state.home_flow, 'close', pause_real_close), patch.object(adapter, 'health', return_value={'mode':'miloco', 'transport':'offline'}):
                 task = asyncio.create_task(self.wrapper.connect())
                 await asyncio.wait_for(entered.wait(),2)
                 for _ in range(2):

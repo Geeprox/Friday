@@ -69,9 +69,10 @@ class CameraView(BaseModel):
 def create_router(core, lock, embodied, directory, *, owner=None):
     if owner is None:
         from .embodied.audio_output import report
+        from .embodied.panel_speech import source as panel_source
         from .embodied.speech import Speaker
         effects = HostEffects(SceneLights(core, lock, Path(directory) / "werewolf-light-recovery.json"),
-                              speak=Speaker().say, speech_status=report)
+                              speak=Speaker(lambda: panel_source(core)).say, speech_status=report)
         owner = WerewolfService(effects, embodied=embodied)
 
     async def local_host(request: Request):

@@ -38,23 +38,13 @@ def test_home_experience_state_lifecycle(node_args):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable for Console DOM smoke")
-def test_core_rule_review_window_rollback_and_late_preview():
+@pytest.mark.parametrize("source_mode", ["miloco", "ha-read-only"])
+def test_core_rule_review_window_rollback_and_late_preview(source_mode):
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map();
-class Element{
- constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.attrs={};this._text='';this.value='';this.isConnected=true;}
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this._text+this.children.map(c=>c.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe household HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')nodes.set(String(v),this);if(k==='value')this.value=String(v);}
- append(...c){for(const n of c){n.parent=this;this.children.push(n);}if(this.tag==='select'&&!this.value&&this.children.length)this.value=this.children[0].value;}
- replaceChildren(...c){this._text='';this.children=[];this.append(...c);}
- addEventListener(k,v){this.handlers[k]=v;}
- remove(){this.isConnected=false;if(this.parent)this.parent.children=this.parent.children.filter(c=>c!==this);}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const n=new Element('div');n.setAttribute('id',id);}
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const now=new Date().toISOString(),cap={name:'light.set',access:'write',support:'supported',minimum:1,maximum:255};
-const fixture={mode:'ha-read-only',version:'SIMULATED',generated_at:now,action_targets:['SIMULATED-lamp'],
+const fixture={mode:process.argv[1],version:'SIMULATED',generated_at:now,action_targets:['SIMULATED-lamp'],
  entities:[{id:'SIMULATED-door',name:'SIMULATED door',kind:'binary_sensor',capabilities:[{name:'binary_sensor.state.transition',access:'event',support:'supported'}]},
  {id:'SIMULATED-lamp',name:'SIMULATED lamp',kind:'light',state_version:'SIMULATED-state',capabilities:[cap]}],
  devices:[{id:'SIMULATED-physical-lamp',name:'SIMULATED physical lamp',kind:'light',function_ids:['SIMULATED-lamp'],capabilities:[cap]},{id:'SIMULATED-physical-door',name:'SIMULATED physical door',kind:'binary_sensor',function_ids:['SIMULATED-door'],capabilities:[]}],
@@ -108,7 +98,7 @@ const click=async id=>{assert(!nodes.get(id).disabled);await nodes.get(id).handl
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
     result = subprocess.run(
-        ["node", "-e", script], cwd=Path(__file__).parents[1], text=True, capture_output=True
+        ["node", "-e", script, source_mode], cwd=Path(__file__).parents[1], text=True, capture_output=True
     )
     assert result.returncode == 0, result.stderr
 
@@ -116,20 +106,8 @@ const click=async id=>{assert(!nodes.get(id).disabled);await nodes.get(id).handl
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable for Console DOM smoke")
 def test_rule_text_rejects_stale_preview_and_late_text_response():
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map();
-class Element {
- constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.attrs={};this._text='';this.value='';this.isConnected=true;}
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this._text+this.children.map(c=>c.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')nodes.set(String(v),this);}
- append(...children){for(const child of children){child.parent=this;this.children.push(child);}}
- replaceChildren(...children){this._text='';this.children=[];this.append(...children);}
- addEventListener(k,v){this.handlers[k]=v;}
- remove(){this.isConnected=false;if(this.parent)this.parent.children=this.parent.children.filter(c=>c!==this);}
- scrollIntoView(){}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const n=new Element('div');n.setAttribute('id',id);}
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const trigger={type:'state_transition',entity:'door.simulated',from_value:'closed',to_value:'open'};
 const light={id:'SIMULATED-light-on',type:'light.set',power:'on',target:'light.simulated'};
 const ac={id:'SIMULATED-ac-on',type:'climate.set',power:'on',target:'climate.simulated'};
@@ -179,31 +157,22 @@ const submit=async()=>{nodes.get('rule-text-form').handlers.submit({preventDefau
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable for Console DOM smoke")
-def test_physical_device_plan_execution_and_unknown_readonly_reconcile():
+@pytest.mark.parametrize("source_mode", ["miloco", "ha-read-only"])
+def test_physical_device_plan_execution_and_unknown_readonly_reconcile(source_mode):
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map();
-class Element {
- constructor(tag){this.tag=tag;this.children=[];this.attrs={};this.handlers={};this._text='';this.value='';this.isConnected=true;}
- set textContent(value){this._text=String(value);this.children=[];}
- get textContent(){return this._text+this.children.map(c=>c.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe source HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')nodes.set(String(v),this);if(k==='value')this.value=String(v);}
- append(...children){this.children.push(...children);if(this.tag==='select'&&!this.value)this.value=this.children[0].value;}
- replaceChildren(...children){this._text='';this.children=children;}
- addEventListener(k,handler){this.handlers[k]=handler;}
- scrollIntoView(){}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const n=new Element('div');n.setAttribute('id',id);}
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const cap={name:'light.set',access:'write',support:'supported',minimum:1,maximum:255};
+const id=name=>(process.argv[1]==='miloco'?'miloco:SYNTHETIC:':'ha:simulated:')+name;
 const stamp=new Date().toISOString();
-const fixture={mode:'ha-read-only',version:'SIMULATED-global',generated_at:stamp,action_targets:['ha:simulated:light'],
- entities:[{id:'ha:simulated:light',name:'Simulated Lamp power',kind:'light',state_version:'SIMULATED-target-version',room:'Simulated Room',bindings:[],capabilities:[cap]},
- {id:'ha:simulated:number',name:'Simulated Lamp brightness function',kind:'number',room:'Simulated Room',bindings:[],capabilities:[]}],
- devices:[{id:'device:simulated:lamp',name:'Simulated Lamp',kind:'light',category:'device',room:'Simulated Room',function_ids:['ha:simulated:light','ha:simulated:number'],capabilities:[cap],bindings:[]}],
- states:[{id:'ha:simulated:light:light.state',value:'off',quality:'healthy',reasons:['latched_state_observed_not_new_transition'],as_of:stamp,valid_until:new Date(Date.now()+60000).toISOString()}],observations:[],events:[],rules:[],limitations:[]};
+const fixture={mode:process.argv[1],version:'SIMULATED-global',generated_at:stamp,action_targets:[id('light')],
+ entities:[{id:id('light'),name:'Simulated Lamp power',kind:'light',state_version:'SIMULATED-target-version',room:'Simulated Room',bindings:[],capabilities:[cap]},
+ {id:id('number'),name:'Simulated Lamp brightness function',kind:'number',room:'Simulated Room',bindings:[],capabilities:[]}],
+ devices:[{id:'device:simulated:lamp',name:'Simulated Lamp',kind:'light',category:'device',room:'Simulated Room',function_ids:[id('light'),id('number')],capabilities:[cap],bindings:[]}],
+ states:[{id:id('light')+':light.state',value:'off',quality:'healthy',reasons:['latched_state_observed_not_new_transition'],as_of:stamp,valid_until:new Date(Date.now()+60000).toISOString()}],observations:[],events:[],rules:[],limitations:[]};
 let request=null,trace=null,executeCount=0,reconcileCount=0,sequence=0;
 const fetch=async(path,options={})=>{
- if(path==='/api/actions/plan'){request=JSON.parse(options.body);trace={action_id:'SIMULATED-action',route:request.operation?'ha-scoped-device':'ha-scoped-light',status:'planned',request,real_write_attempted:false,events:[]};return{ok:true,json:async()=>trace};}
+ if(path==='/api/actions/plan'){request=JSON.parse(options.body);trace={action_id:'SIMULATED-action',route:fixture.mode==='miloco'?'miloco-scoped-device':request.operation?'ha-scoped-device':'ha-scoped-light',status:'planned',request,real_write_attempted:false,events:[]};return{ok:true,json:async()=>trace};}
  if(path==='/api/actions/execute'){executeCount++;assert.deepEqual(JSON.parse(options.body),{plan_id:'SIMULATED-action'});trace={...trace,status:'unknown_outcome',real_write_attempted:true};return{ok:true,json:async()=>trace};}
  if(path==='/api/actions/reconcile'){reconcileCount++;trace={...trace,status:'reported_match',physically_confirmed:false};return{ok:true,json:async()=>trace};}
  return{ok:true,json:async()=>fixture};
@@ -219,20 +188,21 @@ const all=node=>[node,...node.children.flatMap(all)];
  assert.match(content.textContent,/1 个设备/);assert.match(content.textContent,/Simulated Lamp brightness function/);
  nodes.get('action-power').value='on';nodes.get('action-brightness').value='8';
  await nodes.get('action-form').handlers.submit({preventDefault(){}});
- assert.equal(request.target,'ha:simulated:light');assert.equal(request.expected_state_version,'SIMULATED-target-version');
+ assert.equal(request.target,id('light'));assert.equal(request.expected_state_version,'SIMULATED-target-version');
  assert(!('origin' in request));assert.equal(executeCount,0,'preview does not send');
  assert.match(content.textContent,/真实最低档与无闪烁尚未核验/);
  await nodes.get('execute-plan').handlers.click();assert.equal(executeCount,1);assert(nodes.get('execute-plan').disabled);
  assert.match(content.textContent,/结果待核对/);assert(!all(content).some(n=>n.attrs.id==='execute-plan'));
  await nodes.get('reconcile-plan').handlers.click();assert.equal(reconcileCount,1);assert.equal(executeCount,1);
  assert.match(content.textContent,/尚未独立确认物理效果/);
+ assert.match(content.textContent,fixture.mode==='miloco'?/Miloco 已读回匹配状态/:/Home Assistant 已读回匹配状态/);
  vm.runInContext("go('Developer')",context);assert.match(content.textContent,/设备来源/);
- fixture.entities.push({id:'ha:simulated:ac-temp',name:'SIMULATED AC auxiliary temperature',kind:'sensor',room:'Simulated Room',bindings:[],capabilities:[]});
- fixture.states.unshift({id:'ha:simulated:ac-temp:temperature',value:null,quality:'faulty',as_of:stamp,reasons:['upstream_unavailable']});
- fixture.entities.push({id:'ha:simulated:climate',name:'SIMULATED AC',kind:'climate',state_version:'SIMULATED-ac-version',room:'Simulated Room',bindings:[],capabilities:[{name:'climate.mode',access:'write',support:'supported',choices:['off','cool']},{name:'climate.temperature',access:'write',support:'supported',minimum:16,maximum:30,step:.5}]});
- fixture.devices.push({id:'device:simulated:ac',name:'SIMULATED AC',kind:'climate',category:'device',room:'Simulated Room',function_ids:['ha:simulated:climate'],capabilities:fixture.entities.at(-1).capabilities,bindings:[]});
- fixture.devices.at(-1).function_ids.unshift('ha:simulated:ac-temp');
- fixture.action_targets.push('ha:simulated:climate');fixture.states.push({id:'ha:simulated:climate:climate.state',value:'off',quality:'healthy',as_of:stamp,valid_until:new Date(Date.now()+60000).toISOString(),reasons:[]});
+ fixture.entities.push({id:id('ac-temp'),name:'SIMULATED AC auxiliary temperature',kind:'sensor',room:'Simulated Room',bindings:[],capabilities:[]});
+ fixture.states.unshift({id:id('ac-temp')+':temperature',value:null,quality:'faulty',as_of:stamp,reasons:['upstream_unavailable']});
+ fixture.entities.push({id:id('climate'),name:'SIMULATED AC',kind:'climate',state_version:'SIMULATED-ac-version',room:'Simulated Room',bindings:[],capabilities:[{name:'climate.mode',access:'write',support:'supported',choices:['off','cool']},{name:'climate.temperature',access:'write',support:'supported',minimum:16,maximum:30,step:.5}]});
+ fixture.devices.push({id:'device:simulated:ac',name:'SIMULATED AC',kind:'climate',category:'device',room:'Simulated Room',function_ids:[id('climate')],capabilities:fixture.entities.at(-1).capabilities,bindings:[]});
+ fixture.devices.at(-1).function_ids.unshift(id('ac-temp'));
+ fixture.action_targets.push(id('climate'));fixture.states.push({id:id('climate')+':climate.state',value:'off',quality:'healthy',as_of:stamp,valid_until:new Date(Date.now()+60000).toISOString(),reasons:[]});
  vm.runInContext("go('Devices')",context);
  assert.match(all(content).find(n=>n.attrs['data-entity-id']==='device:simulated:ac').textContent,/关闭/,'unavailable auxiliary temperature does not hide available climate latch');
  const climateState=fixture.states.at(-1);climateState.quality='faulty';climateState.value=null;
@@ -248,15 +218,34 @@ const all=node=>[node,...node.children.flatMap(all)];
  assert.equal(nodes.get('device-action-operation').value,'climate.temperature','quality expiry rerender preserves selected operation');
  assert.equal(nodes.get('device-action-value').value,'24.5','quality expiry rerender preserves typed target');
  await nodes.get('device-action-form').handlers.submit({preventDefault(){}});
- assert.equal(request.target,'ha:simulated:climate');assert.equal(request.operation,'climate.temperature');assert.deepEqual(request.desired,{temperature:24.5});
+ assert.equal(request.target,id('climate'));assert.equal(request.operation,'climate.temperature');assert.deepEqual(request.desired,{temperature:24.5});
  assert.equal(request.expected_state_version,'SIMULATED-ac-version');assert.equal(executeCount,1,'device preview does not auto execute');
  assert.equal(nodes.get('device-action-value').value,'24.5','preview preserves typed parameter');
  assert.match(content.textContent,/点击执行才会操作这台设备/);
+ if(fixture.mode==='miloco'){
+  fixture.action_targets=[];vm.runInContext("render()",context);
+  assert(!all(content).some(n=>n.attrs.id==='device-action-form'||n.attrs.id==='execute-plan'),'撤销后不显示设备命令');
+  await all(content).find(n=>n.attrs['data-entity-id']==='device:simulated:lamp').handlers.click();
+  assert(!all(content).some(n=>n.attrs.id==='action-form'),'未获灯光授权的实体保持只读');
+  fixture.action_targets=[id('light')];delete cap.minimum;delete cap.maximum;
+  vm.runInContext("render()",context);assert(nodes.get('action-brightness').disabled);
+  nodes.get('action-power').value='on';nodes.get('action-brightness').value='8';
+  await nodes.get('action-form').handlers.submit({preventDefault(){}});
+  assert.deepEqual(request.desired,{power:'on'},'仅授权电源时，旧亮度草稿不能进入请求');
+  const lamp=fixture.entities.find(e=>e.id===id('light'));
+  lamp.capabilities.push({name:'light.color_temperature',access:'write',support:'supported',minimum:2700,maximum:6500,step:100});
+  vm.runInContext("render()",context);assert.equal(nodes.get('device-action-operation').value,'light.color_temperature');
+  nodes.get('device-action-value').value='3700';
+  await nodes.get('device-action-form').handlers.submit({preventDefault(){}});
+  assert.equal(request.operation,'light.color_temperature');assert.deepEqual(request.desired,{color_temp_kelvin:3700});
+  assert.equal(all(content).filter(n=>n.attrs.id==='trace-result').length,1);
+
+ }
  console.log('PASS simulated physical projection -> typed light and AC plans -> explicit execution -> readonly reconcile');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
     result = subprocess.run(
-        ["node", "-e", script], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True
+        ["node", "-e", script, source_mode], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -266,21 +255,7 @@ def test_console_quality_dry_run_and_disconnection():
     root = Path(__file__).resolve().parents[1]
     script = r"""
 const fs = require('fs'), vm = require('vm'), assert = require('assert/strict');
-const elements = new Map();
-class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.attrs = {}; this.handlers = {}; this._text = ''; this.value = ''; this.checked = false; this.isConnected = true; }
-  set textContent(v) { this._text = String(v); this.children = []; }
-  get textContent() { return this._text + this.children.map(x => x.textContent ?? '').join(''); }
-  set innerHTML(v) { throw Error('Unsafe HTML insertion'); }
-  setAttribute(k,v) { this.attrs[k] = String(v); if(k === 'id') elements.set(String(v), this); if(k === 'value') this.value = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; }
-  append(...nodes) { this.children.push(...nodes); if(this.tag === 'select' && !this.value) this.value = this.children[0].value; }
-  prepend(...nodes) { this.children.unshift(...nodes); }
-  replaceChildren(...nodes) { this._text = ''; this.children = [...nodes]; }
-  addEventListener(event,fn) { this.handlers[event] = fn; }
-  scrollIntoView() {}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']) { const n = new Element('div'); n.setAttribute('id',id); }
+const {Element, nodes: elements} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const sourceName = '<img src=x onerror="throw Error(1)">';
 const stamp = new Date().toISOString();
 const fixture = {mode:'simulator',version:'fixture-version-7',generated_at:stamp,
@@ -346,8 +321,15 @@ function descendants(node) { return [node,...node.children.flatMap(descendants)]
  assert.match(content.textContent,/不会补触发断连期间的动作/);
  navigate('System');await settle();assert.match(content.textContent,/持续接收状态变化/);
  doctorReport.ha_ingress.observation_gap=true;navigate('System');await settle();assert.match(content.textContent,/连接缺口/);
- fixture.mode='ha-read-only';navigate('Devices');const readsBefore=snapshotRequests;ageTick();await settle();assert.equal(snapshotRequests,readsBefore,'automatic refresh must preserve drafts');
- navigate('Activity');ageTick();await settle();assert.equal(snapshotRequests,readsBefore+1,'viewing HA activity refreshes read-only state');
+ for(const mode of ['miloco','ha-read-only']){
+  fixture.mode=mode;
+  navigate('Devices');const readsBefore=snapshotRequests;ageTick();await settle();
+  assert.equal(snapshotRequests,readsBefore,'编辑设备时保留草稿');
+  navigate('Activity');ageTick();await settle();assert.equal(snapshotRequests,readsBefore+1,'家庭动态读取最新状态');
+  navigate('Home');ageTick();await settle();assert.equal(snapshotRequests,readsBefore+2,'家庭页读取最新状态');
+ }
+ doctorReport.miloco_ingress={continuous_subscription:true};delete doctorReport.ha_ingress;
+ navigate('System');await settle();assert.match(content.textContent,/Miloco · 家庭设备/);assert.match(content.textContent,/持续接收状态变化/);
  fixture.mode='simulator';
  fixture.states[0].quality='healthy'; fixture.states[0].value=28; fixture.states[0].valid_until=new Date(clock+5000).toISOString();
  navigate('Home'); descendants(content).find(n=>n.attrs['data-entity-id']==='sensor.temperature').handlers.click(); assert(descendants(content).some(n=>n.attrs['data-quality']==='healthy'));
@@ -426,22 +408,10 @@ def test_console_settings_configuration_auth_and_probe_boundaries():
     root = Path(__file__).resolve().parents[1]
     script = r"""
 const fs = require('fs'), vm = require('vm'), assert = require('assert/strict');
-const elements = new Map();
-class Element {
- constructor(tag) { this.tag=tag; this.children=[]; this.attrs={}; this.handlers={}; this._text=''; this.value=''; this.isConnected=true; }
- set textContent(v) { this._text=String(v); this.children=[]; }
- get textContent() { return this._text+this.children.map(n=>n.textContent??'').join(''); }
- set innerHTML(_) { throw Error('Unsafe HTML insertion'); }
- setAttribute(k,v) { this.attrs[k]=String(v); if(k==='id') elements.set(String(v),this); if(k==='value') this.value=String(v); }
- removeAttribute(k) {delete this.attrs[k];}
- append(...nodes) { this.children.push(...nodes); if(this.tag==='select'&&!this.value) this.value=this.children[0].value; }
- replaceChildren(...nodes) { this._text=''; this.children=[...nodes]; }
- addEventListener(event,fn) { this.handlers[event]=fn; }
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']) { const n=new Element('div'); n.setAttribute('id',id); }
+const {Element, nodes: elements} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const fixture={mode:'simulator',version:'fixture-v1',generated_at:new Date().toISOString(),entities:[],states:[],events:[],rules:[],observations:[],limitations:[]};
-const config={ha_url:'http://ha.local:8123',ha_instance:'Home',nas_url:'smb://nas.local/archive',nas_path:null,camera_service_url:'http://127.0.0.1:8001',camera_id_configured:true,camera_id_masked:'••••1234',geek_url:'http://gateway.local'};
-const calls=[]; let snapshotUnavailable=true, redirect=null, credentialFailure=false, ageTick=null, haAuthorized=false;
+const config={miloco_url:'http://127.0.0.1:1810',nas_url:'smb://nas.local/archive',nas_path:null,camera_service_url:'http://127.0.0.1:8001',camera_id_configured:true,camera_id_masked:'••••1234',geek_url:'http://gateway.local'};
+const calls=[]; let snapshotUnavailable=true, redirect=null, credentialFailure=false, ageTick=null, milocoCredential=false;
 let arlConnectReport={status:'ready',ready:true,runtime_version:'0.1.0',metadata_freshness:'current',metadata_refresh_pending:false,
  metadata_refresh_code:'none',metadata_refresh_source:'sdk',metadata_access:'settings_public_read_only',identity:'not_verified_by_friday',
  identity_verifier_configured:true,local_inference_enabled:true,inference_attempted:false,action_authority:false,
@@ -466,10 +436,12 @@ const fetch=async(path,options={})=>{
   if(options.method==='PUT') { const patch=JSON.parse(options.body); assert(!('config' in patch)); assert(!('camera_id_masked' in patch)); assert(!('camera_id_configured' in patch)); assert(!('passcode' in patch)); Object.assign(config,patch); delete config.camera_id; }
   result={config:{...config},checks:{},credentials:{secret_values_returned:false,geek:{credential_available:true}},geek_background_enabled:false};
  }
- else if(path==='/api/settings/ha/status') result={configured:Boolean(config.ha_url),credential_available:haAuthorized&&Boolean(config.ha_url)};
- else if(path==='/api/settings/ha/discover') result={status:mdnsInstances.length?'found':'not_found',instances:mdnsInstances};
- else if(path==='/api/settings/ha/connect') result={authorization_url:'http://ha.local:8123/auth/authorize?state=fixture'};
- else if(path==='/api/settings/source/simulator'||path==='/api/settings/ha/activate') { snapshotUnavailable=false; result={...fixture,mode:path.endsWith('activate')?'ha':'simulator'}; }
+ else if(path==='/api/settings/setup') {
+   if(options.method==='POST') Object.assign(config,JSON.parse(options.body));
+   result={miloco_url:config.miloco_url||'http://127.0.0.1:1810',desktop:false};
+ }
+ else if(path==='/api/settings/miloco/status') result={credential_available:milocoCredential,authorization_state:milocoCredential?'saved_record_available':'login_required'};
+ else if(path==='/api/settings/source/simulator'||path==='/api/settings/miloco/activate') { snapshotUnavailable=false; result={...fixture,mode:path.endsWith('activate')?'miloco':'simulator'}; }
  else if(path==='/api/settings/nas/probe') result={status:'mount_required',readable:false,open_url:'smb://nas.local/archive'};
  else if(path==='/api/settings/camera/probe') result={status:'bound_stream_unverified',account_bound:true};
  else if(path==='/api/settings/camera/media') result={status:'not_requested'};
@@ -533,7 +505,7 @@ function descendants(node) { return [node,...node.children.flatMap(descendants)]
 (async()=>{
  await settle(); await settle();
  const content=get('content');
- assert.match(content.textContent,/读取家里的设备与房间/,'Settings must work without a household snapshot');
+ assert.match(content.textContent,/在控制台绑定小米账号/,'Settings must work without a household snapshot');
  assert(resumeSnapshot, 'Household fetch is deliberately stalled while Settings is already usable');
  resumeSnapshot(); await settle(); await settle();
  assert.equal(get('settings-geek-passcode').attrs.type,'password');
@@ -549,28 +521,22 @@ function descendants(node) { return [node,...node.children.flatMap(descendants)]
  await click('settings-model-probe');assert.match(get('settings-model-status').textContent,/视觉与家庭场景尚未验证/);
  assert(!calls.some(c=>c.path.includes('activate')&&c.path.includes('miloco')));
  assert(!content.textContent.includes("Hardware: unverified"));
- assert.match(get('settings-ha-result').textContent,/登录记录未就绪|尚未授权/);
- // Simulated OAuth succeeds while another cached Console tab retains the old status.
- // Returning to the tab refreshes saved configuration and auth without deleting drafts.
- haAuthorized=true; config.ha_url='http://192.168.50.40:8123';
+ assert.match(get('settings-miloco-result').textContent,/完成账号绑定/);
+ milocoCredential=true; config.miloco_url='http://127.0.0.1:1811';
  get('settings-geek-passcode').value='unsent-password-draft';
  lifecycle.pageshow(); await settle(); await settle();
- assert.equal(get('settings-ha-url').value,'http://192.168.50.40:8123');
- assert.match(get('settings-ha-result').textContent,/本机已有登录记录/);
+ assert.equal(get('settings-miloco-url').value,config.miloco_url);
+ assert.match(get('settings-miloco-result').textContent,/本机服务凭据已保存/);
+ assert.equal(get('settings-miloco-login').attrs.href,config.miloco_url);
  assert.equal(get('settings-geek-passcode').value,'unsent-password-draft');
  get('settings-geek-passcode').value='';
- get('settings-ha-instance').value='Unsaved label';
- haAuthorized=false; lifecycle.focus(); await settle(); await settle();
- assert.equal(get('settings-ha-instance').value,'Unsaved label');
- assert.match(get('settings-ha-result').textContent,/登录记录未就绪|尚未授权/);
- get('settings-ha-instance').value=config.ha_instance; haAuthorized=true;
- await click('refresh'); assert.match(get('settings-ha-result').textContent,/本机已有登录记录/);
- await click('settings-ha-connect'); assert.equal(redirect,'http://ha.local:8123/auth/authorize?state=fixture');
- get('settings-ha-url').value='http://changed-ha.local:8123';
- const beforeConnect=calls.length; await click('settings-ha-connect'); assert.equal(calls.length,beforeConnect);
- assert.match(get('settings-ha-result').textContent,/请先保存更改/);
- await submit('settings-ha-form'); assert.equal(config.ha_url,'http://changed-ha.local:8123');
- await click('settings-ha-status'); assert.match(get('settings-ha-result').textContent,/本机已有登录记录/);
+ get('settings-miloco-url').value='http://127.0.0.1:1812';
+ milocoCredential=false; lifecycle.focus(); await settle(); await settle();
+ assert.equal(get('settings-miloco-url').value,'http://127.0.0.1:1812');
+ assert.match(get('settings-miloco-result').textContent,/完成账号绑定/);
+ await submit('settings-miloco-form'); assert.equal(config.miloco_url,'http://127.0.0.1:1812');
+ milocoCredential=true; await click('settings-miloco-status');
+ assert.match(get('settings-miloco-result').textContent,/本机服务凭据已保存/);
  await click('settings-nas-probe'); assert.match(get('settings-nas-result').textContent,/需要挂载目录/);
  const share=descendants(get('settings-nas-result')).find(n=>n.tag==='a'); assert.equal(share.attrs.href,'smb://nas.local/archive');
  get('settings-nas-kind').value='path'; get('settings-nas-kind').handlers.change(); get('settings-nas-path').value='/Volumes/archive';
@@ -601,41 +567,27 @@ function descendants(node) { return [node,...node.children.flatMap(descendants)]
  assert.match(get('settings-geek-session-result').textContent,/持续只读同步/);assert(!get('settings-geek-session-result').textContent.includes('上次后台启用未完成'),'late poll must not overwrite a new connection');
  await click('settings-geek-disconnect');assert.match(get('settings-geek-session-result').textContent,/持续同步已停止/);
  await click('settings-simulator'); assert.match(get('mode').textContent,/示例家庭/);
- await click('settings-ha-activate'); assert.match(get('mode').textContent,/家庭已连接 · 只读/);
+ await click('settings-miloco-activate'); assert.match(get('mode').textContent,/家庭已连接 · 设备只读/);
  // A late snapshot must expose the pause control without destroying Settings drafts.
  assert.equal(get('settings-actions-pause').disabled,true);
- fixture.mode='ha-read-only';fixture.action_targets=['SIMULATED-study-only'];
- get('settings-ha-instance').value='SIMULATED-unsaved-label';
+ fixture.mode='miloco';fixture.action_targets=['SIMULATED-study-only'];
+ get('settings-miloco-url').value='http://127.0.0.1:1813';
  await click('refresh');
  assert.equal(get('settings-actions-pause').disabled,false);
  assert.match(get('settings-source-result').textContent,/设备受控/);
- assert.match(get('settings-ha-result').textContent,/已授权设备能力/);
- assert.equal(get('settings-ha-instance').value,'SIMULATED-unsaved-label');
- get('settings-ha-instance').value=config.ha_instance;
+ assert.match(get('settings-miloco-result').textContent,/本机服务凭据已保存/);
+ assert.equal(get('settings-miloco-url').value,'http://127.0.0.1:1813');
+ get('settings-miloco-url').value=config.miloco_url;
  // A household aging tick must not destroy a partially entered password or config draft.
  fixture.states=[{quality:'healthy',valid_until:'2000-01-01T00:00:00Z',reasons:[],value:1}];
  get('settings-geek-passcode').value='unsent-draft'; const beforeTick=get('settings-geek-passcode'); ageTick(); assert.equal(get('settings-geek-passcode'),beforeTick); assert.equal(get('settings-geek-passcode').value,'unsent-draft');
- // First-time users need no manual address entry. Discovery itself must not save or log in.
- config.ha_url=null; config.ha_instance=null;
- const beforeDiscovery=calls.length;
+ // 显式连接前不启动家庭服务；未配置时显示官方本机默认控制台。
+ config.miloco_url=null;
+ const beforeSetup=calls.length;
  vm.runInContext('settingsData=null; render()',context); await settle(); await settle();
- assert.equal(get('settings-ha-url').value,'http://192.168.10.40:8123');
- assert.equal(config.ha_url,null);
- assert(!calls.slice(beforeDiscovery).some(c=>c.path==='/api/settings/ha/connect'||c.method==='PUT'));
- await click('settings-ha-connect');
- assert.equal(config.ha_url,'http://192.168.10.40:8123');
- assert.equal(calls.at(-2).method,'PUT'); assert.equal(calls.at(-1).path,'/api/settings/ha/connect');
- mdnsInstances.push({instance_id:'simulated-discovered-b',name:'Same display name',url:'http://192.168.10.41:8123',authenticated:false});
- config.ha_url=null; config.ha_instance=null;
- vm.runInContext('settingsData=null; render()',context); await settle(); await settle();
- assert.equal(get('settings-ha-url').value,'','Multiple HA instances cannot be silently selected');
- const choice=get('settings-ha-discovered-instance'); choice.value='1'; choice.handlers.change();
- assert.equal(get('settings-ha-url').value,'http://192.168.10.41:8123');
- await click('settings-ha-connect'); assert.equal(config.ha_url,'http://192.168.10.41:8123');
- // Explicit discovery must preserve an already saved endpoint and unsaved URL draft.
- get('settings-ha-url').value='http://unsaved-ha.local:8123';
- await click('settings-ha-discover'); assert.equal(get('settings-ha-url').value,'http://unsaved-ha.local:8123');
- for(const endpoint of ['/api/settings','/api/settings/ha/connect','/api/settings/ha/status','/api/settings/ha/activate','/api/settings/source/simulator','/api/settings/nas/probe','/api/settings/camera/probe','/api/settings/geek/credential','/api/settings/geek/session']) assert(calls.some(c=>c.path===endpoint),'Missing API '+endpoint);
+ assert.equal(get('settings-miloco-login').attrs.href,'http://127.0.0.1:1810');
+ assert(!calls.slice(beforeSetup).some(c=>c.path.includes('/activate')||c.path==='/desktop/connect'));
+ for(const endpoint of ['/api/settings','/api/settings/setup','/api/settings/miloco/status','/api/settings/miloco/activate','/api/settings/source/simulator','/api/settings/nas/probe','/api/settings/camera/probe','/api/settings/geek/credential','/api/settings/geek/session']) assert(calls.some(c=>c.path===endpoint),'Missing API '+endpoint);
  assert.match(get('settings-arl-result').textContent,/ARL 尚未运行/);
  assert(!calls.some(c=>c.path==='/api/settings/arl/connect'),'opening Settings never starts shared runtime');
  await click('settings-arl-connect'); assert.match(get('settings-arl-result').textContent,/ARL 健康通信正常/);
@@ -652,6 +604,12 @@ function descendants(node) { return [node,...node.children.flatMap(descendants)]
  assert.equal(arlModuleLoads,1,'The real exported presentation module is evaluated and reused');
  assert(!calls.some(c=>c.path.includes('model.complete')),'SDK check never runs a model');
  vm.runInContext("selectedConnection='settings-measurements';render()",context);await settle();await settle();
+ measurementReport.simulated=false;fixture.mode='miloco';await vm.runInContext('loadMeasurementSettings()',context);await settle();
+ assert.match(get('settings-measurements-result').textContent,/Miloco · 温度来源/);
+ fixture.mode='ha-read-only';await vm.runInContext('loadMeasurementSettings()',context);await settle();
+ assert.match(get('settings-measurements-result').textContent,/Home Assistant · 温度来源/);
+ measurementReport.simulated=true;fixture.mode='simulator';await vm.runInContext('loadMeasurementSettings()',context);await settle();
+ assert.match(get('settings-measurements-result').textContent,/示例测量来源/);
  const modelDraft=get('settings-model-key');modelDraft.value='SIMULATED-unsent-model-draft';
  get('settings-measurement-placement').value='SIMULATED bedside';get('settings-measurement-context').value='ambient';
  await submit('settings-measurement-form');await settle();await settle();
@@ -687,20 +645,8 @@ function descendants(node) { return [node,...node.children.flatMap(descendants)]
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable for Console DOM smoke")
 def test_arl_review_is_explicit_default_off_and_edits_drop_late_candidates():
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map();
-class Element {
- constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.attrs={};this._text='';this.value='';this.isConnected=true;}
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this._text+this.children.map(c=>c.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')nodes.set(String(v),this);}
- append(...children){for(const child of children){child.parent=this;this.children.push(child);}}
- replaceChildren(...children){this._text='';this.children=[];this.append(...children);}
- addEventListener(k,v){this.handlers[k]=v;}
- remove(){this.isConnected=false;if(this.parent)this.parent.children=this.parent.children.filter(c=>c!==this);}
- scrollIntoView(){}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const n=new Element('div');n.setAttribute('id',id);}
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const fixture={mode:'simulator',version:'SIMULATED',generated_at:new Date().toISOString(),entities:[],devices:[],states:[],observations:[],events:[],rules:[],limitations:[]};
 const light={id:'SIMULATED-light-on',type:'light.set',power:'on',target:'light.simulated'},ac={id:'SIMULATED-ac-on',type:'climate.set',power:'on',target:'climate.simulated'};
 const rule={id:'SIMULATED-arrival',intent:'SIMULATED arrival',trigger:{entity:'SIMULATED-door',from_value:'closed',to_value:'open'},actions:[light,ac]};
@@ -771,20 +717,7 @@ def test_console_opaque_geek_inventory_refresh_and_late_response():
     root = Path(__file__).resolve().parents[1]
     script = r"""
 const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
-const elements=new Map();
-class Element {
- constructor(tag){this.tag=tag;this.children=[];this.attrs={};this.handlers={};this._text='';this.isConnected=true;}
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this._text+this.children.map(n=>n.textContent??'').join('');}
- set innerHTML(_){throw Error('unsafe HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')elements.set(String(v),this);}
- getAttribute(k){return this.attrs[k];}
- removeAttribute(k){delete this.attrs[k];}
- append(...nodes){this.children.push(...nodes);}
- replaceChildren(...nodes){this._text='';this.children=[...nodes];}
- addEventListener(k,v){this.handlers[k]=v;}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const e=new Element('div');e.setAttribute('id',id);}
+const {Element, nodes: elements} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const get=id=>elements.get(id),fixture={mode:'simulator',version:'simulated',generated_at:new Date().toISOString(),entities:[],states:[],events:[],rules:[],observations:[],limitations:[]};
 let report={status:'ready',fingerprint:'c'.repeat(64),observed_at:new Date().toISOString(),session:{status:'online',session_live:true,inventory_stale:false,checked_at:new Date().toISOString(),gap:false},graphs:[{id:'simulated-graph',name:'simulated <script>name',source_enabled:true,fingerprint:'a'.repeat(64),raw_sha256:'b'.repeat(64),nodes:'sensitive-never-render',passcode:'secret-never-render'}]};
 let deferred=null,calls=0,agingTimer=null;

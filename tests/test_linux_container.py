@@ -47,3 +47,41 @@ def test_verifier_refreshes_ephemeral_ports_after_restart():
     box.restart()
     assert box.ports=={8740:28740,18745:38745}
     assert all('compose' not in row for row in calls)
+
+
+@pytest.mark.parametrize("profile", ["simulator", "household"])
+def test_container_builds_selected_source_without_a_device_or_listener(tmp_path, monkeypatch, profile):
+    import sys
+    from types import SimpleNamespace
+
+    import uvicorn
+    from homeplane import api, people
+    from homeplane.miloco_home import MilocoHome
+    from homeplane.simulator import Simulator
+
+    source = Path("docker/entrypoint.py").resolve()
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("FRIDAY_CONTAINER_PROFILE", profile)
+    monkeypatch.setenv("MILOCO_HOME", str(tmp_path / "miloco"))
+    monkeypatch.chdir(tmp_path)
+    composed = []
+
+    def site(adapter, **kwargs):
+        composed.append((adapter, kwargs))
+        return object()
+
+    async def serve():
+        return
+
+    monkeypatch.setattr(api, "create_app", site)
+    monkeypatch.setattr(people, "PeopleCatalog", lambda db: db.close())
+    monkeypatch.setattr(uvicorn, "Server", lambda config: SimpleNamespace(serve=serve))
+    entry = runpy.run_path(str(source))["web"]
+    entry.__globals__["ROOT"] = tmp_path
+    entry()
+    [(adapter, config)] = composed
+    assert isinstance(adapter, MilocoHome if profile == "household" else Simulator)
+    assert config["console_port"] == 8740
+    if profile == "household":
+        assert adapter.service.settings.miloco_config_path == tmp_path / "miloco/config.json"
+        assert adapter.health()["transport"] == "unknown"

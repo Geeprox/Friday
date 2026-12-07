@@ -17,7 +17,9 @@ from .intent import address
 
 PREFIX = r"(?:(?:请你|请|麻烦你|麻烦|能不能|可以|你帮我|帮我|给我)\s*)*"
 SUFFIX = r"(?:(?:一下|吧|谢谢)\s*)*"
+HOUSEHOLD_NOUNS = ("灯","窗帘","梦幻帘","空调","风扇","插座","开关","加湿器","除湿机","热水器")
 OBJECT = r"[\u3400-\u9fffA-Za-z0-9]{1,32}?"
+HOUSEHOLD_NOUN_PATTERN = "(?:" + "|".join(HOUSEHOLD_NOUNS) + ")"
 VERB = r"打开|拉开|开启|推开|关闭|关上|合上|拉上|关掉|开|关"
 
 
@@ -32,7 +34,7 @@ def basic_command(text, attending=False, *, wake_word='Friday'):
     # must not swallow a second action, condition, schedule or question.
     if (re.search(r'然后|接着|并且|同时|如果|一旦|等到|直到|明天|后天|今晚|定时|分钟|小时|以后|之前|之后|或者|还是|再(?:开|关|把|将|调|设)',body)
             or re.search(r'(?:吗|么|怎么样|是否|有没有)[?？]?$',body)
-            or re.search(r'(?:灯|窗帘|空调).*(?:和|与|及|还有).*(?:灯|窗帘|空调)',body)):
+            or re.search(HOUSEHOLD_NOUN_PATTERN + '.*(?:和|与|及|还有).*' + HOUSEHOLD_NOUN_PATTERN, body)):
         return None
     if re.fullmatch(
         PREFIX + r"(?:先|暂时)?(?:别|不要|不用|不必)(?:帮我)?(?:" + VERB + r")" + OBJECT + SUFFIX, body
@@ -45,7 +47,7 @@ def basic_command(text, attending=False, *, wake_word='Friday'):
     match = next((m for p in patterns if (m := re.fullmatch(p, body))), None)
     if match:
         target = match["object"].removesuffix("一下").removesuffix("吧").removesuffix("谢谢")
-        if not any(t in target for t in ("灯", "窗帘", "梦幻帘", "空调")):
+        if not any(t in target for t in HOUSEHOLD_NOUNS):
             return None
         return {
             "route": "home",
@@ -93,20 +95,25 @@ def resolve_targets(query, items, *, room=None):
         if any(k in value for k in ("帘", "窗帘"))
         else "climate"
         if "空调" in value
-        else "light"
-        if "灯" in value
+        else "light" if "灯" in value
+        else "fan" if "风扇" in value
+        else "switch" if any(word in value for word in ("插座","开关"))
+        else "water_heater" if "热水器" in value
+        else "humidifier" if any(word in value for word in ("加湿器","除湿机"))
         else None
     )
     if kind is None:
-        return []
-    candidates = [item for item in items if item["kind"] == kind and item["controllable"]]
+        exact = [x for x in items if x["controllable"] and value in {normalize(x["name"]),normalize(x["room"]+x["name"])}]
+        return exact if len(exact)==1 else []
+    candidates = [item for item in items if item["kind"] == kind and
+                  (item["controllable"] or item.get("id","").startswith("miloco:"))]
     exact = [
         item
         for item in candidates
         if value in {normalize(item["name"]), normalize(item["room"] + item["name"])}
     ]
     if len(exact) == 1:
-        return exact
+        return exact if exact[0]["controllable"] else []
     room_names = {normalize(item["room"]) for item in candidates if item["room"]}
     explicit_rooms = [r for r in room_names if r in value]
     selected_room = (
@@ -115,10 +122,11 @@ def resolve_targets(query, items, *, room=None):
     if selected_room:
         candidates = [i for i in candidates if normalize(i["room"]) == selected_room]
         value = value.replace(selected_room, "", 1)
-    generic = {"light": {"灯", "所有灯"}, "cover": {"窗帘", "帘"}, "climate": {"空调"}}[kind]
+    generic = {"light":{"灯"}, "cover":{"窗帘","帘"}, "climate":{"空调"}, "switch":{"开关","插座"},
+               "fan":{"风扇"}, "humidifier":{"加湿器","除湿机"}, "water_heater":{"热水器"}}[kind]
     if value not in generic:
         candidates = [i for i in candidates if value in normalize(i["name"])]
-    return candidates if group or len(candidates) == 1 else []
+    return [i for i in candidates if i["controllable"]] if group or len(candidates) == 1 else []
 
 
 class DeviceCommands:
@@ -128,6 +136,18 @@ class DeviceCommands:
     async def inventory(self):
         snapshot = await self.core.snapshot()
         targets = set(self.core.actions.targets(snapshot))
+        if snapshot.mode == "miloco":
+            out = []
+            for entity in snapshot.entities:
+                native = self.core.adapter.household_controls.get(entity.id)
+                if native is None:
+                    continue
+                caps = {c.name:c.model_dump() for c in entity.capabilities if c.access == "write"}
+                item = dict(id=entity.id,name=entity.name,room=entity.room or "",kind=entity.kind,source_kind=entity.kind,
+                            controllable=entity.id in targets,capabilities=list(caps),capability_specs=caps,current=native.current())
+                item["actions"] = supported_actions(item)
+                out.append(item)
+            return out
         from .paths import PRIVATE
 
         try:
@@ -135,12 +155,7 @@ class DeviceCommands:
         except (OSError, ValueError):
             aliases = {}
         result = []
-        from .miot_spec import optional_cover
-        cover = optional_cover() if self.service and self.service.configured() else None
-        selected_functions={fid for d in snapshot.devices if cover and any(b.source=='xiaomi-identity' and b.external_id=='cn_'+str(cover['did']) for b in d.bindings) for fid in d.function_ids}
         for entity in snapshot.entities:
-            if entity.id in selected_functions:
-                continue
             external = next((b.external_id for b in entity.bindings if b.source == "ha"), "")
             alias = aliases.get(external)
             if entity.kind not in {"light", "cover", "climate", "fan", "switch"} and not alias:
@@ -167,27 +182,6 @@ class DeviceCommands:
                     current=next((o.value for o in snapshot.observations if o.entity_id == entity.id), None),
                 )
             )
-        if cover:
-            authority, _ = self.core.actions.authority()
-            bound = bool(
-                authority
-                and self.core.actions.policy_report().get("enabled")
-                and authority.external_entity_ids is None
-                and authority.ha_url.rstrip("/") == getattr(self.core.adapter, "url", None)
-                and authority.ha_instance == getattr(self.core.adapter, "instance_id", None)
-            )
-            result.append(
-                dict(
-                    id="friday:configured-cover",
-                    name=cover['name'],
-                    room=cover['room'],
-                    kind="cover",
-                    source_kind="miot",
-                    controllable=bound,
-                    capabilities=["cover.open", "cover.close", "cover.position", "cover.stop"],
-                    binding_revision=__import__("homeplane.embodied.miot_spec",fromlist=["cover_revision"]).cover_revision(cover),
-                )
-            )
         for item in result:
             item["actions"] = supported_actions(item)
         return result
@@ -195,6 +189,8 @@ class DeviceCommands:
     @staticmethod
     def parameters(item, action):
         kind = item["kind"]
+        if kind in {"water_heater","humidifier"} and action in {"on","off"}:
+            return kind+".power", {"power":action}
         if kind in {'switch', 'fan'} and action in {'on','off','open','close'}:
             return kind + '.set', {'power': 'on' if action in {'on','open'} else 'off'}
         if kind == "light":
@@ -208,7 +204,7 @@ class DeviceCommands:
                     raise ValueError("invalid_percentage")
                 return "light.set", {"power": "on", "brightness": max(1, round(percent * 255 / 100))}
         if kind == "cover":
-            if action=="stop" and "cover.stop" in item.get("capabilities",[]):return "cover.state", {"state":"stopped"}
+            if action=="stop" and ("cover.stop" in item.get("capabilities",[]) or "stopped" in item.get("capability_specs",{}).get("cover.state",{}).get("choices",[])):return "cover.state", {"state":"stopped"}
             if action in {"on", "off", "open", "close"}:
                 if 'cover.state' in item.get('capabilities', []):
                     return 'cover.state', {'state': 'open' if action in {'on','open'} else 'closed'}
@@ -260,10 +256,10 @@ class DeviceCommands:
         outcomes = []
         # 来源明确的单目标 HA 手势已在 ActionController 发送边界按顺序执行，
         # 等待回读时不再占用共用命令锁；缺少来源的请求仍保留原排队检查。
-        ha_gesture = (dispatch_guard is not None and target is not None
-                      and target.startswith('ha:') and len(targets) == 1
+        scoped_gesture = (dispatch_guard is not None and target is not None
+                      and target.startswith(('ha:','miloco:')) and len(targets) == 1
                       and targets[0].get('source_kind') in {'light', 'switch', 'fan', 'climate', 'cover'})
-        async with nullcontext() if ha_gesture else self.lock:
+        async with nullcontext() if scoped_gesture else self.lock:
             for item in targets:
                 if dispatch_guard is not None and dispatch_guard() is not True:
                     outcomes.append(dict(target=item['id'],status='rejected',code='stale_interaction',
@@ -274,35 +270,6 @@ class DeviceCommands:
                 except (ValueError, TypeError, KeyError):
                     outcomes.append(dict(target=item['id'], status='rejected', code='unsupported_parameters',
                                          write_attempted=False, acknowledged=False))
-                    continue
-                if item.get("source_kind") == "miot":
-                    if action not in {"on", "off", "open", "close", "stop"} and not (action.startswith("position:") and action[9:].isdigit() and 0<=int(action[9:])<=100):
-                        outcomes.append(
-                            dict(
-                                target=item["id"],
-                                status="rejected",
-                                code="unsupported_parameters",
-                                write_attempted=False,
-                            )
-                        )
-                        continue
-                    result = await self.service.miot_cover(
-                        "open" if action in {"on", "open"} else "close" if action in {"off", "close"} else action, event_id, expected_revision=item.get("binding_revision")
-                    )
-                    outcomes.append(
-                        dict(
-                            target=item["id"],
-                            status="reported_match"
-                            if result.get("reached_target")
-                            else "accepted"
-                            if result.get("acknowledged")
-                            else "unknown_outcome",
-                            code="miot_ack" if result.get("acknowledged") else "readback_unavailable",
-                            write_attempted=result.get("write_attempted", result.get("acknowledged")) is True,
-                            acknowledged=result.get("acknowledged") is True,
-                            physical_confirmation=False,
-                        )
-                    )
                     continue
                 snapshot = await self.core.snapshot()
                 key = hashlib.sha256((event_id + ":" + item["id"]).encode()).hexdigest()
@@ -343,7 +310,7 @@ class DeviceCommands:
                         code=trace.code,
                         action_id=trace.action_id,
                         write_attempted=trace.real_write_attempted,
-                        acknowledged=any(e.payload.get('code') == 'ha_service_accepted' for e in trace.events),
+                        acknowledged=any(e.payload.get('status') == 'accepted' for e in trace.events),
                         physical_confirmation=trace.physically_confirmed,
                     )
                 )
@@ -375,7 +342,12 @@ def supported_actions(item):
         return ['on','off'] if caps & {'light.set','switch.set','fan.set'} else []
     if kind == 'cover':
         actions = ['open','close'] if caps & {'cover.state','cover.position','cover.open'} else []
-        return actions + (['stop'] if 'cover.stop' in caps else []) + (['position:'+str(p) for p in (0,25,50,75,100)] if 'cover.position' in caps else [])
+        stop = 'cover.stop' in caps or 'stopped' in item.get('capability_specs',{}).get('cover.state',{}).get('choices',[])
+        return actions + (['stop'] if stop else []) + (['position:'+str(p) for p in (0,25,50,75,100)] if 'cover.position' in caps else [])
+    if kind in {'water_heater','humidifier'} and kind+'.power' in caps:
+        return ['on','off']
+    if kind == 'climate' and 'climate.power' in caps and 'climate.mode' not in caps:
+        return ['on','off']
     if kind == 'climate' and 'climate.mode' in caps:
         choices = item.get('capability_specs', {}).get('climate.mode', {}).get('choices', [])
         return (['on','off'] if 'climate.power' in caps else []) + ['off' if c == 'off' else 'mode:'+c for c in choices if c!='off' or 'climate.power' not in caps]

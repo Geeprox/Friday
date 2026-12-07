@@ -238,11 +238,10 @@ def test_api_read_deadline_cancels_without_settings_mutation(tmp_path,monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_ha_cache_remains_unknown_after_configuration_no_hardware_calls(tmp_path):
-    from tests.test_homeplane_ha import adapter
-    ha, _, requests, _, _ = adapter()
-    store = TraceStore(tmp_path/'SIMULATED-ha.sqlite')
-    core = HomeCore(ha,store)
+async def test_miloco_poll_remains_unknown_after_configuration_no_hardware_calls(tmp_path):
+    from tests.miloco_household_fixture import Household
+    home = Household(tmp_path, ["sensor"])
+    core, ha, store = home.core, home.adapter, home.core.store
     core.measurements = MeasurementSettings(store)
     try:
         before = await core.snapshot()
@@ -250,10 +249,10 @@ async def test_ha_cache_remains_unknown_after_configuration_no_hardware_calls(tm
         core.measurements.change(ha,before,EditMeasurement(**request(v,fields=FIELDS)), 'edit')
         after = await core.snapshot()
         assert after.states[0].quality == 'unknown' and after.states[0].value is None
-        assert after.observations[0].measured_at is None and after.observations[0].cached
+        assert after.observations[0].measured_at is None and after.observations[0].freshness_basis == "unknown"
         assert after.quality_sources[0].context == 'unknown' and after.quality_sources[0].distinct_sample_count == 0
         assert not after.derived_entities
-        assert all(r.method=='GET' and r.url.path in ('/api/states','/api/services') for r in requests)
+        assert not home.calls
     finally:
         await ha.close()
         store.close()

@@ -28,12 +28,12 @@ class QuietModeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             marker = Path(folder) / "paused"
             marker.touch()
-            speaker = Speaker()
-            speaker.ha.request = Mock()
+            source = Mock()
+            speaker = Speaker(source)
             with patch("homeplane.embodied.speech.VOICE_PAUSED", marker):
                 r = await speaker.say("测试文本")
             self.assertEqual(r["status"], "paused")
-            speaker.ha.request.assert_not_called()
+            source.assert_not_called()
 
 
 class TranscriptTests(unittest.TestCase):

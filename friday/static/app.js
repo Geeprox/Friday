@@ -121,23 +121,21 @@ try{await refresh();$('wake').checked=state.wake_mode==='required';$('source').v
 setInterval(()=>refresh().catch(()=>{capture?.stop();capture=null;feedback('服务连接已中断，音视频采集已停止。');}),4000);
 
 function renderHome(){
-  $('haState').textContent=homeState.connected?'Home Assistant · 已授权':'Home Assistant · 待连接';
-  $('connectHA').hidden=false;$('connectHA').textContent=homeState.connected?'重新连接 ↗':'连接我的家 ↗';$('syncHA').hidden=!homeState.connected;
+  $('milocoState').textContent=homeState.connected?'Miloco · 已连接':'Miloco · 等待家庭连接';
   $('plannerState').textContent=homeState.planner_provider==='codex'?'Codex App-Server':homeState.planner_model;
-  const all=homeState.entities.filter(e=>Object.keys(e.capabilities).length),query=$('deviceFilter').value.trim().toLowerCase();
+  const all=homeState.entities,query=$('deviceFilter').value.trim().toLowerCase();
   $('homeCount').textContent=all.length+' 个';$('homeDevices').replaceChildren();
   const matching=all.filter(e=>(e.name+' '+e.room+' '+e.id).toLowerCase().includes(query));
-  for(const e of matching.slice(0,100)){const row=node('div',undefined,'home-device'+(['unknown','unavailable'].includes(e.state)?' unavailable':'')),label=node('div');label.append(node('strong',e.name),node('small',(e.room||'未分配房间')+' · '+e.domain));row.append(label,node('span',e.state));$('homeDevices').append(row);}
+  for(const e of matching){const row=node('div',undefined,'home-device'+(['unknown','unavailable'].includes(e.state)?' unavailable':'')),label=node('div');label.append(node('strong',e.name),node('small',(e.room||'未分配房间')+' · '+e.domain));row.append(label,node('span',e.state));$('homeDevices').append(row);}
   if(!matching.length)$('homeDevices').append(node('p',homeState.connected?'尚无匹配设备，请同步或更换关键词。':'授权后自动发现房间、设备和控制能力。','empty'));
   if(homeState.latest&&homeState.latest.event_id!==seenResult){seenResult=homeState.latest.event_id;feedback(`${statusText[homeState.latest.status]||homeState.latest.status} · ${homeState.latest.reason}`);}
   if(homeState.latest?.status==='confirmation_required'&&homeState.latest.plan_id!==reviewedPlan){reviewedPlan=homeState.latest.plan_id;renderPlan(homeState.latest);}
 }
 function renderPlan(result){const panel=$('planReview');panel.replaceChildren();panel.hidden=false;panel.append(node('strong','确认这次设备操作'),node('p',result.reason));const list=node('ol');for(const step of result.steps){const entity=homeState.entities.find(e=>e.id===step.entity_id);list.append(node('li',`${entity?.name||step.entity_id} · ${step.service}${Object.keys(step.parameters||{}).length?' · '+JSON.stringify(step.parameters):''}`));}panel.append(list);const button=node('button','确认执行 →','primary');button.onclick=async()=>{button.disabled=true;try{showResult(await api('/api/plans/'+encodeURIComponent(result.plan_id)+'/confirm',{}));panel.hidden=true;}catch(e){feedback(e.message);}finally{button.disabled=false;}};panel.append(button,node('p','确认前会重新检查设备状态；暂停监听会取消待执行计划。'));}
 $('deviceFilter').oninput=()=>homeState&&renderHome();
-$('connectHA').onclick=async()=>{try{const r=await api('/api/auth/ha/start',{});window.location.assign(r.url);}catch(e){feedback(e.message);}};
-$('syncHA').onclick=async()=>{const b=$('syncHA');b.disabled=true;try{await api('/api/home/sync',{});await refresh();feedback('全屋设备已同步。');}catch(e){feedback(e.message);}finally{b.disabled=false;}};
+$('syncHome').onclick=async()=>{const b=$('syncHome');b.disabled=true;try{await api('/api/home/sync',{});await refresh();feedback('全屋设备已同步。');}catch(e){feedback(e.message);}finally{b.disabled=false;}};
 $('commandForm').onsubmit=async e=>{e.preventDefault();const b=$('sendCommand');b.disabled=true;try{if(!state.running){$('source').value='text';await api('/api/control',{running:true,source:'text'});await refresh();}feedback('正在理解指令并检查设备状态…');const r=await api('/api/commands',{text:$('commandText').value,event_id:crypto.randomUUID()});showResult(r);$('commandText').value='';}catch(err){feedback(err.message);}finally{b.disabled=false;}};
-async function systemStatus(){if(state?.mode!=='live')return;try{const s=await api('/api/system');$('perceptionState').textContent=s.runtime.status==='ready'?'本地感知 · 就绪':'本地感知 · '+(s.runtime.status==='loading'?'模型加载中':'等待服务');$('systemState').textContent=s.ha_connected?'设备已连接':'等待账号连接';}catch{}}
+async function systemStatus(){if(state?.mode!=='live')return;try{const s=await api('/api/system');$('milocoSettings').href=s.miloco_url;$('cameraSettings').href=s.miloco_url;$('perceptionState').textContent=s.runtime.status==='ready'?'本地感知 · 就绪':'本地感知 · '+(s.runtime.status==='loading'?'模型加载中':'等待服务');$('systemState').textContent=s.miloco_connected?'设备已连接':'等待账号连接';}catch{}}
 await systemStatus();setInterval(systemStatus,15000);
 
 let previewBusy=false;

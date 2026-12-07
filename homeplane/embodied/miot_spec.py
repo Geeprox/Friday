@@ -98,6 +98,37 @@ def optional_cover():
         return None
 
 
+def cover_calibration(scope, home_id):
+    """仅把同一家庭已确认的帘片语义交给 Miloco，授权与读数由当前连接提供。"""
+    from .paths import PRIVATE
+    from ..home_spatial import Membership
+
+    binding = optional_cover()
+    if not binding or not scope or not home_id:
+        return None
+    semantics = binding.get("position_semantics", "travel")
+    quality = binding.get("feedback_quality", "reported")
+    if semantics == "travel" and quality == "reported":
+        return None
+    if binding.get("home_id") is not None and str(binding["home_id"]) != home_id:
+        return None
+    if binding.get("miloco_scope") is not None:
+        if binding["miloco_scope"] != scope:
+            return None
+    else:
+        path = PRIVATE / "home-room-membership.json"
+        try:
+            if path.is_symlink() or path.stat().st_size > 262144:
+                return None
+            membership = Membership.model_validate_json(path.read_bytes())
+        except (OSError, ValueError):
+            return None
+        identity = f"xiaomi-identity:{binding.get('region', 'cn')}_{binding['did']}"
+        if membership.home_id != home_id or identity not in membership.device_rooms:
+            return None
+    return binding
+
+
 _CAMERA_CAPABILITIES = {
     'cruise': ('cruise', 'cruise-switch'),
     'human_tracking': ('camera-control', 'human-tracking'),
@@ -135,8 +166,3 @@ def camera_properties(camera):
         if key != 'presets':
             camera_property(camera, key, 'write')
     return reads
-
-
-def cover_revision(binding):
-    import hashlib,json
-    return hashlib.sha256(json.dumps({key:binding.get(key) for key in ('did','region','spec','refs','commands','position_semantics','feedback_quality')},sort_keys=True).encode()).hexdigest()

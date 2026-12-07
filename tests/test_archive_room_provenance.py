@@ -11,9 +11,9 @@ from homeplane.archive_contracts import ArchiveCameraEdit
 from homeplane.archive_index import ArchiveIndex
 from homeplane.event_provenance import registered_room_context
 from homeplane.simulator import Simulator
-from tests.test_event_provenance import ingress
+from tests.test_event_provenance import room_household
+from homeplane.miloco_home import MilocoHome
 from tests.test_homeplane_archive_index import query, setup
-from tests.test_homeplane_ha_stream import Server
 
 
 async def review(index, *, room='Simulated Room', camera_id=None):
@@ -31,24 +31,20 @@ def stored(store):
 
 @pytest.mark.asyncio
 async def test_registered_room_lookup_is_unique_and_metadata_only():
-    server, simulator = Server(), Simulator()
-    ha = ingress(server)
+    server, simulator = room_household(), Simulator()
+    ha = MilocoHome(server)
     try:
         await ha.snapshot()
-        requests, sockets = len(server.requests), len(server.sessions)
-        room = registered_room_context(ha, 'Simulated Room')
-        assert re.fullmatch(r'[a-f0-9]{64}', room)
-        assert registered_room_context(ha, 'SIMULATED-area') == room
-        assert registered_room_context(ha, 'simulated room') is None
-        assert registered_room_context(ha, 'unknown-room') is None
-        assert len(server.requests) == requests and len(server.sessions) == sockets
-        ha._areas['SYNTHETIC-duplicate'] = {'area_id': 'SYNTHETIC-duplicate', 'name': 'Simulated Room'}
-        assert registered_room_context(ha, 'Simulated Room') is None
-        assert registered_room_context(ha, 'SIMULATED-area') == room
-        ha._areas['SYNTHETIC-duplicate']['name'] = 'SIMULATED-area'
-        assert registered_room_context(ha, 'SIMULATED-area') is None
-        ha._registry_ok = False
-        assert registered_room_context(ha, 'SIMULATED-area') is None
+        reads = len(server.reads)
+        room = registered_room_context(ha, "Simulated Room")
+        assert re.fullmatch(r"[a-f0-9]{64}", room)
+        assert registered_room_context(ha, "sample-room") == room
+        assert registered_room_context(ha, "unknown-room") is None
+        assert len(server.reads) == reads
+        server.devices[1]["room_id"] = "other-room"
+        await ha.snapshot()
+        assert registered_room_context(ha, "Simulated Room") is None
+        assert registered_room_context(ha, "sample-room") == room
         assert registered_room_context(SimpleNamespace(), 'Simulated Room') is None
         assert registered_room_context(simulator, 'living-room')
         assert registered_room_context(simulator, 'living room') is None
@@ -57,10 +53,10 @@ async def test_registered_room_lookup_is_unique_and_metadata_only():
 
 
 @pytest.mark.asyncio
-async def test_explicit_camera_room_binding_survives_new_ha_boot_without_rewriting(setup):
+async def test_explicit_camera_room_binding_survives_new_miloco_boot_without_rewriting(setup):
     index, _, _, store, settings, current, _ = setup
-    server, active = Server(), []
-    first = ingress(server)
+    server, active = room_household(), []
+    first = MilocoHome(server)
     await first.snapshot()
     active.append(first)
     index.room_context = lambda room: registered_room_context(active[0], room)
@@ -70,7 +66,7 @@ async def test_explicit_camera_room_binding_survives_new_ha_boot_without_rewriti
         assert camera['source_binding_current'] is True and camera['room_binding_current'] is True
         saved = stored(store)
         await first.close()
-        second = ingress(server)
+        second = MilocoHome(server)
         active[0] = second
         await second.snapshot()
         assert first._boot != second._boot
@@ -91,29 +87,27 @@ async def test_explicit_camera_room_binding_survives_new_ha_boot_without_rewriti
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['instance', 'endpoint', 'area_identity', 'area_missing', 'ambiguous_name'])
-async def test_same_room_name_cannot_reuse_old_ha_mapping(change, setup):
+async def test_same_room_name_cannot_reuse_old_miloco_mapping(change, setup):
     index, _, _, store, _, _, _ = setup
-    server = Server()
-    first = ingress(server)
+    server = room_household()
+    first = MilocoHome(server)
     await first.snapshot()
     active = [first]
     index.room_context = lambda room: registered_room_context(active[0], room)
     context = await review(index)
     saved = stored(store)
     await first.close()
-    options = {}
-    if change == 'instance':
-        options['instance'] = 'SYNTHETIC-other-instance'
-    elif change == 'endpoint':
-        options['url'] = 'https://another-simulated.invalid'
-    elif change == 'area_identity':
-        server.registry['config/area_registry/list'][0]['area_id'] = 'SYNTHETIC-other-area'
-        server.registry['config/device_registry/list'][0]['area_id'] = 'SYNTHETIC-other-area'
-    elif change == 'area_missing':
-        server.registry['config/area_registry/list'].clear()
-    elif change == 'ambiguous_name':
-        server.registry['config/area_registry/list'].append({'area_id': 'SYNTHETIC-duplicate', 'name': 'Simulated Room'})
-    second = ingress(server, **options)
+    if change in ("instance", "endpoint"):
+        server.scope = "d" * 64
+    elif change == "area_identity":
+        for item in server.devices:
+            item["room_id"] = "changed-room"
+    elif change == "area_missing":
+        for item in server.devices:
+            item.pop("room_id", None)
+    elif change == "ambiguous_name":
+        server.devices[1]["room_id"] = "duplicate"
+    second = MilocoHome(server)
     active[0] = second
     try:
         await second.snapshot()
@@ -129,8 +123,8 @@ async def test_same_room_name_cannot_reuse_old_ha_mapping(change, setup):
 @pytest.mark.asyncio
 async def test_legacy_profile_stays_unqualified_until_explicit_review(setup):
     index, _, _, store, _, _, _ = setup
-    server = Server()
-    ha = ingress(server)
+    server = room_household()
+    ha = MilocoHome(server)
     await ha.snapshot()
     index.room_context = lambda room: registered_room_context(ha, room)
     try:
@@ -156,9 +150,9 @@ async def test_legacy_profile_stays_unqualified_until_explicit_review(setup):
 @pytest.mark.asyncio
 async def test_room_change_without_review_does_not_inherit_old_room_evidence(setup):
     index, _, _, store, _, _, _ = setup
-    server = Server()
-    server.registry['config/area_registry/list'].append({'area_id': 'SYNTHETIC-other-area', 'name': 'SYNTHETIC other room'})
-    ha = ingress(server)
+    server = room_household()
+    server.devices[1].update(room_id='SYNTHETIC-other-area', room='SYNTHETIC other room')
+    ha = MilocoHome(server)
     await ha.snapshot()
     index.room_context = lambda room: registered_room_context(ha, room)
     try:

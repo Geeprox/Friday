@@ -43,6 +43,7 @@ from .home_flow_ports import (
     RulePorts,
     bind_guarded_action_executor,
 )
+from .miloco_home import MilocoHome
 from .query_contracts import ReadScope
 from .response_router import ResponseRouter
 from .rule_conversation import RuleConversation
@@ -121,7 +122,7 @@ class HomeFlow:
             archive, player, verify_metadata=self._archive_metadata,
             cameras_for_room=self._cameras_for_room,
         ))
-        self.questions = HomeQuestions(QueryPorts(queries), self._snapshot, question_runtime)
+        self.questions = HomeQuestions(QueryPorts(queries), core.question_catalogue, question_runtime)
         self.mode = SleepStatus(ModePorts(
             backend='simulator', permitted=self._mode_permitted,
             set_mode=self._set_mode, status=self._mode_status,
@@ -132,12 +133,12 @@ class HomeFlow:
             status=self._live_mode_status,pause_and_invalidate=self._pause_live))
         self.feedback = ResponseRouter()  # No installed or qualified room output.
 
-    def _binding(self):
+    def _binding(self, *, discovering_source=False):
         adapter = self.core.adapter
         nas = self.nas_status()
-        return (id(adapter), getattr(adapter, 'boot_id', None),
-                getattr(adapter, 'instance_id', None), self.core.boot_id,
-                self.settings.revision, self.core.actions.policy_report()['revision'],
+        return (id(adapter), (getattr(adapter, 'boot_id', getattr(adapter, '_boot', None)), getattr(adapter, 'url', None)),
+                None if discovering_source else getattr(adapter, 'instance_id', None), self.core.boot_id,
+                self.settings.revision, None if discovering_source else self.core.actions.policy_report()['revision'],
                 self.archive.revision, nas.config_generation,
                 getattr(nas, 'connection_epoch', None), self.generation)
 
@@ -173,6 +174,29 @@ class HomeFlow:
                             operation_id=request.operation_id, input_kind='console_text',
                             phase=phase, code=code, caption=caption)
 
+    async def _bootstrap_source(self, adapter, binding, discovering):
+        if isinstance(adapter, MilocoHome):
+            entities, _, _ = await self.core.miloco_registry(adapter)
+        else:
+            entities = (await self.core.snapshot()).entities
+        if discovering:
+            if binding != self._binding(discovering_source=True):
+                raise FlowAbort('flow_context_changed')
+            binding = self._binding()
+        household_timezone = self.timezone
+        if household_timezone is None:
+            provider = getattr(adapter, 'household_timezone', None)
+            if callable(provider):
+                try:
+                    candidate = await asyncio.wait_for(provider(), timeout=2)
+                    if isinstance(candidate, str):
+                        ZoneInfo(candidate)
+                        household_timezone = candidate
+                except (OSError, ValueError, TypeError, TimeoutError, KeyError):
+                    # 未提供有效时区时，保留未知，避免用本机时区解释家庭日期。
+                    pass
+        return entities, binding, household_timezone
+
     @observe('flow.bootstrap', upstream='local')
     async def bootstrap(self):
         if self.closed:
@@ -184,29 +208,19 @@ class HomeFlow:
                     self.sessions.pop(key, None)
         if len(self.sessions) >= MAX_SESSIONS:
             raise FlowAbort('flow_session_capacity')
-        binding = self._binding()
-        task = asyncio.create_task(self.core.snapshot(), name='console-home-flow-bootstrap')
+        adapter = self.core.adapter
+        discovering = isinstance(adapter, MilocoHome) and adapter.scope is None
+        # 首份目录才能确定家庭及授权修订；其它绑定在发现期间仍然逐项校验。
+        binding = self._binding(discovering_source=discovering)
+        task = asyncio.create_task(self._bootstrap_source(adapter, binding, discovering), name='console-home-flow-bootstrap')
         self.tasks.add(task)
         self.bootstrap_tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         task.add_done_callback(self.bootstrap_tasks.discard)
         try:
-            snapshot = await task
+            entities, binding, household_timezone = await task
         except asyncio.CancelledError as exc:
             raise FlowAbort('flow_cancelled') from exc
-        household_timezone = self.timezone
-        if household_timezone is None:
-            provider = getattr(self.core.adapter, 'household_timezone', None)
-            if callable(provider):
-                try:
-                    candidate = await asyncio.wait_for(provider(), timeout=2)
-                    if isinstance(candidate, str):
-                        ZoneInfo(candidate)
-                        household_timezone = candidate
-                except (OSError, ValueError, TypeError, TimeoutError, KeyError):
-                    # Missing metadata leaves relative time unresolved; never
-                    # silently reinterpret a household date in the host zone.
-                    pass
         if self.closed or binding != self._binding():
             raise FlowAbort('flow_context_changed')
         identifier = 'console:' + secrets.token_hex(24)
@@ -215,8 +229,8 @@ class HomeFlow:
         session = Session(identifier, binding, ReadScope(
             subject='console', revision='local-console-flow-v1', boundary='loopback_console',
             all_home=True, history=True, permitted=True, expires_at=expires,
-            rooms=frozenset(sorted({entity.room for entity in snapshot.entities if entity.room})[:64]),
-            entities=frozenset(sorted({entity.id for entity in snapshot.entities})[:256]),
+            rooms=frozenset(sorted({entity.room for entity in entities if entity.room})[:64]),
+            entities=frozenset(sorted({entity.id for entity in entities})[:256]),
         ), mono + SESSION_TTL_SECONDS, expires, household_timezone=household_timezone)
         self.sessions[identifier] = session
         return FlowResponse(session_id=identifier, turn_id='bootstrap', operation_id='bootstrap',
@@ -245,8 +259,7 @@ class HomeFlow:
                     operation.task.cancel()
         if session_id is None:
             self.generation += 1
-            # Bootstrap has not minted a session yet, but its original snapshot
-            # work still belongs to the application and the whole source fence.
+            # 目录与家庭时区仍在读取时，关闭或切换来源也要结束这项工作。
             for task in tuple(self.bootstrap_tasks):
                 task.cancel()
 
@@ -278,23 +291,21 @@ class HomeFlow:
         return trace if entity and (scope.all_home or entity.id in scope.entities or entity.room in scope.rooms) else None
 
     async def _read_current(self, target, expected_state_version, context):
-        from .ha import HAReadOnlyAdapter
-        from .ha_control import HADeviceWriter
-
         def allowed(entity):
             scope = context.read_scope()
             return bool(entity and entity.kind == 'light'
                         and entity.state_version == expected_state_version
                         and (scope.all_home or target in scope.entities or entity.room in scope.rooms))
 
-        if not isinstance(self.core.adapter, HAReadOnlyAdapter):
+        adapter = self.core.adapter
+        if not isinstance(adapter, MilocoHome):
             raise ValueError('brightness_state_unavailable')
         snapshot = await self._snapshot(context)
         entity = next((e for e in snapshot.entities if e.id == target), None)
         if not allowed(entity):
             raise FlowAbort('flow_context_changed')
         binding = self.core.actions.binding_fingerprint(entity)
-        reported = await HADeviceWriter(self.core.adapter, entity, 'light.set').readback()
+        reported = await self.core.actions.read_light(entity)
         later = await self._snapshot(context)
         current = next((e for e in later.entities if e.id == target), None)
         if not allowed(current) or self.core.actions.binding_fingerprint(current) != binding:
@@ -328,10 +339,9 @@ class HomeFlow:
         return scope.boundary == 'loopback_console' and scope.all_home and isinstance(self.core.adapter, Simulator)
 
     def _live_mode_permitted(self, context, operation):
-        from .ha import HAReadOnlyAdapter
         scope=context.read_scope()
         return bool(scope.boundary=='loopback_console' and scope.subject=='console' and scope.all_home
-                    and isinstance(self.core.adapter,HAReadOnlyAdapter) and self.household_mode is not None
+                    and isinstance(self.core.adapter,MilocoHome) and self.household_mode is not None
                     and (self.pause_automatic is not None if operation=='pause' else self.household_mode.binding() is not None))
 
     def _live_mode_status(self, context):
@@ -541,6 +551,10 @@ class HomeFlow:
                             context.check()
                         return await self.control.approve(bound, context)
                     return await self.control.plan(bound, context)
+                adapter = self.core.adapter
+                if operation.lane in {'rules', 'tasks', 'mode'} and isinstance(adapter, MilocoHome) and adapter._last is None:
+                    # 规则、任务与模式的领域入口会先同步核对已采样的控制目标和授权。
+                    await self._snapshot(context)
                 if operation.lane == 'rules':
                     handler=self.rules if isinstance(self.core.adapter,Simulator) else self.live_rules
                     return await (handler.approve(bound, context) if request.kind == 'approve'

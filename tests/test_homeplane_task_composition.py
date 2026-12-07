@@ -34,8 +34,9 @@ class TaskRuntime(OfflineARL):
             title="开门后的灯光安排",
             trigger=dict(
                 type="state_transition",
-                entity=by_kind["binary_sensor"]["ref"],
-                capability="binary_sensor.state",
+                entity=next(e["ref"] for e in data["catalogue"] if any(
+                    c["name"] == "contact-state" and c["access"] == "event" for c in e["capabilities"])),
+                capability="contact-state",
                 from_value="off",
                 to_value="on",
             ),
@@ -138,7 +139,7 @@ async def test_natural_task_preview_approval_survives_console_disposal_and_runs_
             await runtime.tick()
             if not runtime.pending:
                 break
-        assert [c.url.path for c in calls] == ["/api/services/light/turn_on", "/api/services/switch/turn_on"]
+        assert [c.url.path for c in calls] == ["/api/miot/devices/light/control", "/api/miot/devices/switch/control"]
         run = runtime.get(runtime.status()["runs"][0]["id"])
         assert run.status == "completed" and run.real_write_attempted and not run.physically_confirmed
 
@@ -265,10 +266,7 @@ async def test_changed_source_before_model_return_or_approval_cannot_enable_task
     async with task_app(tmp_path, model) as (app, client, calls, session):
         shown = await turn(client, request(session, operation="task:one", text=TEXT))
         assert shown["phase"] == "preview", shown
-        grant, _ = app.state.core.actions.authority()
-        app.state.core.actions.authority_path.write_text(
-            grant.model_copy(update={"expires_at": datetime.now(UTC) + timedelta(days=2)}).model_dump_json()
-        )
+        await app.state.core.adapter.fixture.grants(False, did="light")
         done = await turn(client, approve(session, shown))
         assert done["phase"] in {"cancelled", "unavailable", "refused"}, done
         assert not app.state.core_rules.records() and not calls
@@ -314,7 +312,7 @@ async def test_planning_does_not_hold_application_lock_and_registry_rebinding_re
             await asyncio.wait_for(entered.wait(), 2)
             ready = await asyncio.wait_for(bootstrap(client), 1)
             assert ready["session_id"] != session and not pending.done()
-            app.state.core.adapter._registry["light.simulated"]["device_id"] = "SIMULATED-rebound-task"
+            app.state.core.adapter.fixture.row("light")["room_id"] = "rebound-room"
             release.set()
             report = await asyncio.wait_for(pending, 2)
             assert report["phase"] in {"cancelled", "refused", "unavailable"}, report

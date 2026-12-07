@@ -1,8 +1,4 @@
-"""Original voice routing and Speaker with synthetic ASR/intent and silent HA.
-
-No camera, microphone, model, household control or audible output is started.
-The existing speech fixture exercises the real cancellable HTTP/output owner.
-"""
+"""用合成识别、意图和静默米家传输验证语音命令及播报。"""
 
 import json
 import time
@@ -97,8 +93,10 @@ async def test_explicit_wake_survives_optional_visual_track_loss(voice, wake, ta
     assert voice.device.await_count + voice.home.command.await_count == 1
     assert voice.home.speaker.state["status"] == "accepted"
     assert voice.home.speaker.state["physical_audio_verified"] is False
-    assert [str(r.url.path) for r in voice.audio.calls] == ["/api/services/notify/send_message"]
-    assert json.loads(voice.audio.calls[0].content)["entity_id"] == "notify.synthetic"
+    [request] = voice.audio.calls
+    assert request.url.path == f"/api/miot/devices/{voice.audio.fixture.did}/control"
+    reply = "已发送打开窗帘的指令。" if target == "窗帘" else "家居指令已发送"
+    assert json.loads(request.content) == {"type": "call_action", "iid": "action.7.1", "params": [reply]}
     assert voice.requests == (["transcribe"] if phase == "asr" else ["transcribe", "delegate"])
 
 

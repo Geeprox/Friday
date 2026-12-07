@@ -199,36 +199,29 @@ async def test_real_simulator_contact_producer_is_admitted_with_its_source_conte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["restart", "instance", "registry", "room", "mapping_legacy", "mapping_changed"])
-async def test_real_ha_producer_persistent_source_survives_only_unchanged_instance_binding_and_room(tmp_path, change):
-    from homeplane.ha import HAReadOnlyAdapter
-    from tests.test_homeplane_ha_stream import Server
+async def test_real_miloco_producer_persistent_source_survives_only_unchanged_instance_binding_and_room(tmp_path, change):
+    from homeplane.miloco_home import MilocoHome
+    from tests.miloco_household_fixture import Household
 
-    server = Server()
-    def adapter(url="http://simulated.invalid"):
-        return HAReadOnlyAdapter(url, "SIMULATED-test-secret", "SIMULATED-evidence-instance",
-                                 ws_connect=server.connect, transport=httpx.MockTransport(server.http))
-
-    first, replacement = adapter(), None
-    original = HomeCore(first, TraceStore(tmp_path / "SIMULATED-journal.sqlite"))
+    home = Household(tmp_path, ["contact"])
+    original, first = home.core, home.adapter
+    replacement = None
     try:
-        old_snapshot = await original.snapshot()
-        old_entity = next(item for item in old_snapshot.entities if item.kind == "light")
-        first._event("state-transition", {"entity_id": old_entity.id, "from": "off", "to": "on"},
-                     datetime.now(UTC)-timedelta(seconds=2))
-        incoming = first._events[-1]
-        assert incoming.source == "ha" and incoming.source_context
-        await original.snapshot()  # Persist the exact production event.
+        await home.start_stream()
+        incoming = home.push("contact", "prop.7.1", "on")
+        old_entity = next(e for e in (await original.snapshot()).entities if e.id == incoming.payload["entity_id"])
         if change == "registry":
-            server.registry["config/entity_registry/list"][0]["unique_id"] = "SIMULATED-replacement-device"
+            home.row("contact")["spec"]["prop.7.1"]["unit"] = "sample"
         elif change == "room":
-            server.registry["config/device_registry/list"][0]["area_id"] = "SIMULATED-moved-area"
-            server.registry["config/area_registry/list"].append({"area_id": "SIMULATED-moved-area", "name": "SIMULATED moved room"})
-        replacement = adapter("http://other-simulated.invalid" if change == "instance" else "http://simulated.invalid")
+            home.row("contact")["room_id"] = "other-room"
+        elif change == "instance":
+            home.uid = "another-account"
+        replacement = MilocoHome(home.devices)
         original.adapter = replacement
         snapshot = await original.snapshot()
-        current_entity = next(item for item in snapshot.entities if item.kind == "light")
-        assert current_entity.id == old_entity.id, "Exercise identical normalized entity IDs across source changes"
+        current_entity = snapshot.entities[0]
         assert incoming.boot_id != original.adapter._boot
+        assert (current_entity.id == old_entity.id) == (change != "instance")
         archive = Archive()
         archive.cameras = [{"id": "SIMULATED-qualified-camera", "name": "SIMULATED camera", "room": current_entity.room,
                             "simulated": False, "source_binding_current": True, "timing_reviewed": True,
@@ -241,6 +234,10 @@ async def test_real_ha_producer_persistent_source_survives_only_unchanged_instan
         owner = EventEvidence(original, HomeQueries(original), archive)
         context = await owner.context()
         projection = await owner.query(EvidenceQuery(expected_context=context["fingerprint"], room=current_entity.room))
+        if change in {"registry", "instance", "room"}:
+            assert not any(item["id"] == incoming.event_id for item in projection["items"])
+            assert not replacement.owns_event(incoming)
+            return
         report = await owner.detail(detail_request(projection, incoming.event_id))
         if change in {"restart", "mapping_legacy", "mapping_changed"}:
             assert report["source_binding"] == "persistent_source_context"
@@ -258,32 +255,32 @@ async def test_real_ha_producer_persistent_source_survives_only_unchanged_instan
         await first.close()
         if replacement is not None:
             await replacement.close()
+        original.actions.close()
         original.store.close()
 
 
 @pytest.mark.asyncio
-async def test_real_ha_source_wide_gap_is_coverage_notice_without_room_or_recording_attribution(tmp_path):
-    from tests.test_homeplane_ha_stream import Server
-
-    server = Server()
-    core = HomeCore(server.adapter(), TraceStore(tmp_path / "SIMULATED-coverage.sqlite"))
+async def test_real_miloco_source_wide_gap_is_coverage_notice_without_room_or_recording_attribution(tmp_path):
+    from tests.miloco_household_fixture import Household
+    home = Household(tmp_path, ["contact"])
+    core = home.core
     try:
-        snapshot = await core.snapshot()
-        target = next(item for item in snapshot.entities if item.kind == "light")
-        core.adapter._event("observation-gap", {"reason": "transport_lost"}, datetime.now(UTC)-timedelta(seconds=3))
+        await home.start_stream()
+        target = (await core.snapshot()).entities[0]
+        core.adapter._receive(dict(kind="gap", scope=core.adapter.scope, reason="sequence_gap"))
         gap = core.adapter._events[-1]
-        assert "entity_id" not in gap.payload and gap.source_context is None
+        assert "entity_id" not in gap.payload and gap.source_context == core.adapter.scope
         core.store.append_events([gap.model_copy(update={"event_id": "SIMULATED-old-gap", "boot_id": "SIMULATED-old-boot"}),
                                   gap.model_copy(update={"event_id": "SIMULATED-sensitive-gap", "sensitivity": "sensitive"})])
         owner = EventEvidence(core, HomeQueries(core), Archive())
         context = await owner.context()
         result = await owner.query(EvidenceQuery(expected_context=context["fingerprint"], room=target.room))
         assert len(result["coverage_gaps"]) == 1
-        assert result["coverage_gaps"][0]["code"] == "transport_lost"
+        assert result["coverage_gaps"][0]["code"] == "sequence_gap"
         assert result["coverage_gaps"][0]["scope"] == "current_connection_not_room_event"
         assert gap.event_id not in [item["id"] for item in result["items"]]
         assert "camera_id" not in result["coverage_gaps"][0] and "entity_refs" not in result["coverage_gaps"][0]
-        assert all(request.method == "GET" for request in server.requests)
+        assert not home.calls
     finally:
         await core.adapter.close()
         core.store.close()
@@ -292,23 +289,20 @@ async def test_real_ha_source_wide_gap_is_coverage_notice_without_room_or_record
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["endpoint", "registry"])
 async def test_same_adapter_source_metadata_changes_invalidate_old_projection(tmp_path, change):
-    from tests.test_homeplane_ha_stream import Server
-
-    server = Server()
-    core = HomeCore(server.adapter(), TraceStore(tmp_path / "SIMULATED-live-context.sqlite"))
+    from tests.miloco_household_fixture import Household
+    home = Household(tmp_path, ["contact"])
+    core = home.core
     try:
-        snapshot = await core.snapshot()
-        target = next(item for item in snapshot.entities if item.kind == "light")
-        core.adapter._event("state-transition", {"entity_id": target.id, "from": "off", "to": "on"},
-                            datetime.now(UTC)-timedelta(seconds=2))
-        incoming = core.adapter._events[-1]
+        await home.start_stream()
+        target = (await core.snapshot()).entities[0]
+        incoming = home.push("contact", "prop.7.1", "on")
         owner = EventEvidence(core, HomeQueries(core), None)
         context = await owner.context()
         projection = await owner.query(EvidenceQuery(expected_context=context["fingerprint"], room=target.room))
         if change == "endpoint":
-            core.adapter.url = "http://another-simulated.invalid"
+            home.uid = "other-account"
         else:
-            server.registry["config/entity_registry/list"][0]["unique_id"] = "SIMULATED-replaced"
+            home.row("contact")["spec"]["prop.7.1"]["unit"] = "sample"
         with pytest.raises(ValueError, match="context_changed"):
             await owner.detail(detail_request(projection, incoming.event_id))
     finally:
@@ -517,16 +511,17 @@ def test_request_bounds(values):
 @pytest.mark.parametrize("mutation", ["none", "target_binding", "event_boot", "nonmember", "source_context"])
 async def test_action_result_preserves_readback_only_with_verified_persistent_lineage(tmp_path, mutation):
     from homeplane.action_contracts import DevicePlanRequest, LightExecutionTrace
+    from homeplane.event_provenance import entity_source_context
     from tests.test_homeplane_actions import close
-    from tests.test_homeplane_device_controls import rig as ha_rig
+    from tests.test_homeplane_device_controls import rig as native_rig
 
-    core, *_ = ha_rig(tmp_path)
+    core, *_ = await native_rig(tmp_path)
     try:
         snapshot = await core.snapshot()
         target = next(e for e in snapshot.entities if e.kind == "light")
         now = datetime.now(UTC)
         event = Event(event_id="SIMULATED-action-event", source="action-gateway", kind="action-result",
-                      correlation_id="SIMULATED-action-group", wall_time=now-timedelta(seconds=1),
+                      source_context=entity_source_context(core.adapter, target), correlation_id="SIMULATED-action-group", wall_time=now-timedelta(seconds=1),
                       monotonic_time=10, boot_id=core.actions.boot_id, payload={"action_id": "SIMULATED-action",
                       "status": "reported_match", "code": "readback_matches"})
         request = DevicePlanRequest(target=target.id, operation="light.set", desired={"power": "on"},
@@ -534,7 +529,7 @@ async def test_action_result_preserves_readback_only_with_verified_persistent_li
                                     idempotency_key="SIMULATED-evidence-action")
         trace = LightExecutionTrace(action_id="SIMULATED-action", correlation_id=event.correlation_id,
                                     request=request, created_at=event.wall_time, boot_id=core.actions.boot_id,
-                                    target_binding_fingerprint=core.actions.binding_fingerprint(target),
+                                    target_binding_fingerprint=core.actions.binding_fingerprint(target), route="miloco-scoped-device",
                                     status="reported_match", code="readback_matches", reasons=[],
                                     events=[event], real_write_attempted=True, reported={"power": "on"})
         if mutation == "target_binding":
@@ -552,13 +547,16 @@ async def test_action_result_preserves_readback_only_with_verified_persistent_li
         owner = EventEvidence(core, HomeQueries(core), None)
         context = await owner.context()
         projection = await owner.query(EvidenceQuery(expected_context=context["fingerprint"], room=target.room))
+        if mutation == "source_context":
+            assert event.event_id not in {item["id"] for item in projection["items"]}
+            return
         report = await owner.detail(detail_request(projection, event.event_id))
         if mutation == "none":
             assert report["action"]["reported_match"]
             assert report["action"]["real_write_attempted"]
             assert not report["action"]["physically_confirmed"]
             assert "尚未独立确认" in report["action"]["readback_caption"]
-            assert report["source_binding"] == "persistent_action_binding"
+            assert report["source_binding"] == "persistent_source_context"
             assert report["recordings"] == []
         else:
             assert report["source_binding"] == "unverified"
@@ -598,7 +596,7 @@ async def test_owned_rule_and_action_lineage_uses_actual_runtime_records_without
         assert len(calls) == 1  # MockTransport only, no household network/device.
         owner = EventEvidence(core, HomeQueries(core), None, core_rules=manager)
         context = await owner.context()
-        target = next(e for e in core.adapter._last.entities if e.kind == "binary_sensor")
+        target = next(e for e in core.adapter._last.entities if any(c.name == "contact-state" for c in e.capabilities))
         result = await owner.query(EvidenceQuery(expected_context=context["fingerprint"], room=target.room))
         report = await owner.detail(detail_request(result, incoming.event_id))
         assert report["explanation"]["level"] == "recorded_rule_run"

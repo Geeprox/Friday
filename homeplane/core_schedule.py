@@ -108,7 +108,7 @@ class CoreSchedule:
                 if occurrence is None or last is not None and occurrence.day <= last:
                     continue
                 adapter = self.manager.core.adapter
-                connection = getattr(getattr(adapter, "_stream", None), "connection_id", None)
+                connection = getattr(adapter, "connection_id", None)
                 event_id = "clock:" + digest([record.rule.id, signature, occurrence.day])
                 event = None if missed else Event(
                     event_id=event_id,

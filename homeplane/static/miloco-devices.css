@@ -1,0 +1,51 @@
+.mijia-page {
+  max-width: 78rem;
+}
+.mijia-page :is(h2, h3, h4, p) {
+  margin: 0;
+}
+.mijia-list, .mijia-detail, .mijia-service {
+  display: grid;
+  gap: 1rem;
+}
+.mijia-page input[type=search] {
+  width: min(100%, 30rem);
+}
+.mijia-devices {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+  gap: .65rem;
+}
+.mijia-devices a, .mijia-capability {
+  display: grid;
+  align-content: start;
+  gap: .45rem;
+  padding: 1rem;
+  border: 1px solid var(--home-line, var(--border));
+  border-radius: .65rem;
+  background: var(--surface);
+}
+.mijia-devices a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: none;
+}
+.mijia-page small, .mijia-page code {
+  color: var(--muted);
+  font-weight: normal;
+}
+.mijia-link, .mijia-detail > button { justify-self: start; }
+.mijia-service {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  align-items: start;
+}
+.mijia-service h3 { grid-column: 1 / -1; }
+.mijia-form { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; }
+.mijia-form label { display: grid; flex: 1 1 15rem; gap: .25rem; }
+.mijia-form :is(input,select,textarea) { width: 100%; }
+.mijia-capability :is(code,output,small) { overflow-wrap: anywhere; }
+.mijia-form output:not(:empty) { flex-basis: 100%; }
+.mijia-page :is(output,p):empty { display: none; }
+
+.mijia-events summary { cursor: pointer; font-weight: 600; }
+.mijia-events > div { display: grid; gap: .6rem; margin-top: .6rem; }

@@ -121,7 +121,7 @@ class SensorQualityEngine:
 
     def evaluate(self, observations: list[Observation], now: datetime, *, contexts: dict[str, str],
                  diagnostics: dict[str, dict[str, DiagnosticReading]] | None = None,
-                 excluded_sources: set[str] | None = None):
+                 excluded_sources: set[str] | None = None, selected_sources: set[str] | None = None):
         if now.tzinfo is None or len(observations) > 256:
             raise ValueError("bounded_aware_quality_frame_required")
         fingerprints = {source: profile.fingerprint() for source, profile in self.profiles.items()}
@@ -140,7 +140,8 @@ class SensorQualityEngine:
                 quality="unknown", reasons=["quality_clock_regressed"], profile_version=p.version,
                 location=p.location, placement=p.placement, context="unknown", distinct_sample_count=0,
                 recovery_samples=0, simulated=p.simulated) for p in self.profiles.values()]
-            return [self._unknown(g, now, {}, ["quality_clock_regressed"]) for g in self.groups.values()]
+            return [self._unknown(g, now, {}, ["quality_clock_regressed"]) for g in self.groups.values()
+                    if selected_sources is None or g.primary in selected_sources]
         self.last_at = now
         diagnostics = diagnostics or {}
         excluded_sources = excluded_sources or set()
@@ -150,6 +151,8 @@ class SensorQualityEngine:
             raise ValueError("bounded_diagnostics_required")
         raw, new_samples, advisories = {}, set(), {}
         for source, profile in self.profiles.items():
+            if selected_sources is not None and source not in selected_sources:
+                continue
             candidates = [o for o in observations if o.physical_source_id == source and o.entity_id == profile.entity
                           and o.capability == profile.capability and o.unit == profile.unit]
             candidates.sort(key=lambda o: (o.measured_at or o.received_at, o.cached is not True), reverse=True)
@@ -249,7 +252,7 @@ class SensorQualityEngine:
             if state.quality != "healthy":
                 state = state.model_copy(update={"value": None, "selected_source": None, "valid_until": None})
             source_states[source] = state
-        self.last_sources = [SourceQualityEvidence(physical_source_id=source, entity_id=self.profiles[source].entity,
+        updated = [SourceQualityEvidence(physical_source_id=source, entity_id=self.profiles[source].entity,
             quality=state.quality, reasons=state.reasons, profile_version=self.profiles[source].version,
             location=self.profiles[source].location, placement=self.profiles[source].placement,
             installation_height_m=self.profiles[source].installation_height_m, reporting=self.profiles[source].reporting,
@@ -257,8 +260,14 @@ class SensorQualityEngine:
             context=contexts.get(source, "unknown"), distinct_sample_count=len(self.history[source].samples),
             recovery_samples=self.history[source].recovery_count, evidence_refs=state.evidence_refs, simulated=state.simulated)
             for source, state in source_states.items()]
-        self.source_states = source_states
-        return [self._select(group, source_states, now) for group in self.groups.values()]
+        if selected_sources is None:
+            self.last_sources, self.source_states = updated, source_states
+        else:
+            # 此次未采样的独立传感器保留原有恢复历史和证据时刻。
+            self.last_sources = [s for s in self.last_sources if s.physical_source_id not in selected_sources] + updated
+            self.source_states.update(source_states)
+        return [self._select(group, source_states, now) for group in self.groups.values()
+                if selected_sources is None or group.primary in selected_sources]
 
     def _unknown(self, group, now, excluded, reasons, interval=None):
         return CanonicalState(id=group.entity+":"+self.profiles[group.primary].capability,

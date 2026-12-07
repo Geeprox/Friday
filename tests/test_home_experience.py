@@ -43,7 +43,7 @@ async def test_preference_write_failure_never_resumes_execution(tmp_path,monkeyp
 
 @pytest.mark.asyncio
 async def test_product_controls_execute_once_without_second_approval(tmp_path):
-    core,rows,calls,fault,path,authority=rig(tmp_path)
+    core,rows,calls,fault,path,authority=await rig(tmp_path)
     settings=SimpleNamespace(path=tmp_path/'settings.json',config=SimpleNamespace(nas_url=None,nas_path=None))
     app=FastAPI();app.include_router(create_router(core,asyncio.Lock(),settings,Embodied(),None,Runtime()))
     try:
@@ -62,14 +62,26 @@ async def test_product_controls_execute_once_without_second_approval(tmp_path):
 
 @pytest.mark.asyncio
 async def test_overview_reports_latched_values_and_normalized_rooms(tmp_path):
-    core,*_=rig(tmp_path);settings=SimpleNamespace(path=tmp_path/'settings.json')
-    owner=HomeExperience(core,settings,Embodied(),None,Runtime())
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    core,*_=await rig(tmp_path);settings=SimpleNamespace(path=tmp_path/'settings.json')
+    router = create_router(core, asyncio.Lock(), settings, Embodied(), None, Runtime())
+    owner = router.home_owner
     try:
         result=await owner.overview()
         assert result['devices']and result['control_count']>0
         assert all(isinstance(d['room'], str) for d in result['devices'])
         assert room_name('Imported area name')=='Imported area name'
         assert any(c['available']for d in result['devices']for c in d['controls'])
+        result['preferences'] = {**result['preferences'], '_sa_example': True}
+        expected = JSONResponse(jsonable_encoder(result))
+        owner.overview = AsyncMock(return_value=result)
+        app = FastAPI()
+        app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            reply = await client.get('/api/home/overview')
+        assert reply.content == expected.body and reply.headers['content-type'] == expected.media_type
     finally:core.actions.close();await core.adapter.close();core.store.close()
 
 
@@ -77,7 +89,7 @@ async def test_overview_reports_latched_values_and_normalized_rooms(tmp_path):
 async def test_camera_overview_distinguishes_recognition_recovery_from_disconnection(tmp_path,monkeypatch):
     from homeplane.embodied import paths
 
-    core,*_=rig(tmp_path)
+    core,*_=await rig(tmp_path)
     camera=dict(id='cam_1111111111',name='示例镜头',room='示例房间',model='synthetic')
     monkeypatch.setattr(paths,'configuration',
                         lambda:{'cameras':[dict(camera,device={'did':'synthetic'})]})
@@ -150,19 +162,20 @@ def test_product_selects_physical_channels_instead_of_configuration_switches():
 
 @pytest.mark.asyncio
 async def test_unavailable_devices_and_door_state_are_not_filtered_out(tmp_path):
-    core,rows,*_=rig(tmp_path)
+    core, _, calls, _, _, home = await rig(tmp_path)
     settings=SimpleNamespace(path=tmp_path/'settings.json')
     owner=HomeExperience(core,settings,Embodied(),None,Runtime())
-    sensor=next(r for r in rows if r['entity_id'].startswith('sensor.'))
-    sensor['state']='unavailable'
+    sensor = home.row('sensor')
+    sensor['online'] = False
     try:
         result=await owner.overview()
-        d=next(d for d in result['devices'] if d['kind']=='sensor')
+        d = next(d for d in result['devices'] if d['name'] == sensor['name'])
         assert d['available'] is False and d['readings'][0]['available'] is False
-        sensor['state']='已上锁'
-        sensor['attributes']={'friendly_name':'SIMULATED 门锁  门 门状态'}
+        door = home.row('contact')
+        door['values']['prop.7.1'] = '已上锁'
         result=await owner.overview()
-        assert any(r['value']=='已上锁' for d in result['devices'] for r in d['readings'])
+        d = next(d for d in result['devices'] if d['name'] == door['name'])
+        assert any(r['value'] == '已上锁' and r['available'] for r in d['readings']) and not calls
     finally:
         core.actions.close();await core.adapter.close();core.store.close()
 
@@ -215,27 +228,37 @@ def test_presentation_separates_power_supply_from_emitting_light_and_panel_circu
 
 
 @pytest.mark.asyncio
-async def test_synced_selected_cover_keeps_one_card_and_unreliable_slat_semantics(tmp_path, monkeypatch):
-    from homeplane.contracts import Binding as SourceBinding
-    import homeplane.embodied.miot_spec as spec
-    core,*_=rig(tmp_path)
+async def test_saved_cloud_cover_never_appears_or_dispatches_in_simulator(tmp_path, monkeypatch):
+    from homeplane.api import create_app
+    from homeplane.embodied import miot_spec
+    from homeplane.embodied.service import EmbodiedService
+    from homeplane.simulator import Simulator
+    from tests.test_publication import config, spec_for
+    import httpx
+
+    binding = miot_spec.cover_binding(config(spec_for(7)))
+    binding.update(position_semantics="slat_angle", feedback_quality="unreliable")
+    monkeypatch.setattr(miot_spec, "optional_cover", lambda: binding)
+    monkeypatch.setattr(EmbodiedService, "configured", lambda self: True)
+    monkeypatch.setattr(EmbodiedService, "cameras", lambda self: [])
+    child = AsyncMock(side_effect=AssertionError("模拟家庭启动了真实子进程"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", child)
+    app = create_app(Simulator(), db_path=tmp_path / "sim.sqlite", settings_path=tmp_path / "settings.json")
+    origin = "http://127.0.0.1:8740"
     try:
-        snapshot=await core.snapshot()
-        device=next(d for d in snapshot.devices if any(e.id in d.function_ids and e.kind=='cover' for e in snapshot.entities))
-        device.bindings.append(SourceBinding(source='xiaomi-identity',external_id='cn_123456'))
-        core.snapshot=AsyncMock(return_value=snapshot)
-        cover=dict(did='123456',name='SIMULATED slats',room='SIMULATED room',feedback_quality='unreliable',position_semantics='slat_angle')
-        monkeypatch.setattr(spec,'optional_cover',lambda:cover)
-        monkeypatch.setattr(spec,'cover_revision',lambda value:'a'*64)
-        embodied=SimpleNamespace(configured=lambda:True,cameras=lambda:[],miot_cover=AsyncMock(return_value={'fault':0,'status':'ready','position':99}))
-        result=await HomeExperience(core,SimpleNamespace(path=tmp_path/'settings.json'),embodied,None,Runtime()).overview()
-        assert not any(d['id']==device.id for d in result['devices'])
-        selected=next(d for d in result['devices'] if d['id']=='friday:configured-cover')
-        assert selected['controls'][0]['attributes']['current_position'] is None
-        assert selected['controls'][0]['attributes']['position_semantics']=='slat_angle'
-        assert selected['controls'][0]['value']=='unconfirmed'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin,
+                                     headers={"Origin": origin}) as client:
+            for path in ["/api/home/overview", "/api/embodied/devices"]:
+                items = (await client.get(path)).json()["devices"]
+                assert "friday:configured-cover" not in {d["id"] for d in items}
+            result = await client.post("/api/home/control", json={"target": "friday:configured-cover",
+                "expected_state_version": "a" * 64, "event_id": "expired-cover", "operation": "cover.position",
+                "desired": {"position": 50}})
+            assert result.status_code in {404, 409} or result.json()["status"] == "rejected"
+            child.assert_not_awaited()
     finally:
-        core.actions.close();await core.adapter.close();core.store.close()
+        app.state.core.actions.close()
+        app.state.core.store.close()
 
 
 @pytest.mark.asyncio
@@ -245,10 +268,18 @@ async def test_synced_selected_cover_keeps_one_card_and_unreliable_slat_semantic
 ])
 async def test_media_state_remains_visible_without_control_authority(tmp_path,state,label,available):
     """只读设备状态不得依赖控制授权，也不能把离线读数显示为正常。"""
-    core,rows,calls,*_=rig(tmp_path)
-    core.actions.pause()
-    media=next(row for row in rows if row['entity_id'].startswith('media_player.'))
-    media['state']=state
+    from homeplane.contracts import Capability, Entity
+    from homeplane.core import HomeCore
+    from homeplane.simulator import Simulator
+    from homeplane.store import TraceStore
+
+    source = Simulator()
+    media = Entity(id="simulated-media", name="示例播放器", kind="media_player", simulated=True,
+                   physical_source_id="simulated-media", capabilities=[
+                       Capability(name="media_player.state", access="read", support="supported")])
+    source.entities.append(media)
+    source.managed_values[(media.id, "media_player.state")] = state
+    core = HomeCore(source, TraceStore(tmp_path / "sim.sqlite"))
     owner=HomeExperience(core,SimpleNamespace(path=tmp_path/'settings.json'),Embodied(),None,Runtime())
     try:
         result=await owner.overview()
@@ -257,6 +288,7 @@ async def test_media_state_remains_visible_without_control_authority(tmp_path,st
         assert reading['value']==label and reading['available'] is available
         assert device['available'] is available
         assert device['controls']==[] and result['control_count']==0
-        assert calls==[]
+        assert source.managed_actions == []
     finally:
-        core.actions.close();await core.adapter.close();core.store.close()
+        await source.close()
+        core.store.close()

@@ -1,13 +1,16 @@
-"""Workspace-contained supervisor. No cloud images, credentials, or media in process arguments."""
+"""启动独立规划页，仅为旧版内置 Miloco 管理本次子进程。"""
 
 import asyncio
 import json
 import os
+import shutil
 import signal
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BUNDLED_BACKEND = ROOT / "data/miloco-venv/bin/miloco-backend"
 
 
 def environment():
@@ -40,10 +43,11 @@ async def main():
                 pass
             raise SystemExit(f"Port {port} is occupied. Stop the existing service before starting Friday.")
     commands = {
-        "miloco": [str(ROOT / "data/miloco-venv/bin/miloco-backend")],
+        "miloco": [str(BUNDLED_BACKEND)],
         "friday": [sys.executable, "-m", "friday.launch"],
     }
     processes, tasks = {}, []
+    exit_status = 0
     shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -66,19 +70,36 @@ async def main():
         for name, process in processes.items():
             if process.returncode is not None:
                 print(f"{name}: exited ({process.returncode}); see data/logs/{name}.log", flush=True)
+                code = process.returncode
+                exit_status = exit_status or (128 - code if code < 0 else code)
     finally:
         for process in processes.values():
             if process.returncode is None:
-                process.terminate()
+                with suppress(ProcessLookupError):
+                    process.terminate()
         for process in processes.values():
             try:
                 await asyncio.wait_for(process.wait(), 10)
             except TimeoutError:
-                process.kill()
+                with suppress(ProcessLookupError):
+                    process.kill()
                 await process.wait()
         for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return exit_status
+
+
+def start():
+    os.environ.setdefault("FRIDAY_CONFIG", str(ROOT / "friday.home.json"))
+    cli = shutil.which("miloco-cli") or shutil.which(str(Path.home() / ".local/bin/miloco-cli"))
+    if not cli and shutil.which(str(BUNDLED_BACKEND)):
+        return asyncio.run(main())
+
+    from .launch import main as launch
+
+    return launch()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(start())

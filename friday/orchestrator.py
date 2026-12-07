@@ -8,12 +8,12 @@ import re
 import time
 from dataclasses import dataclass, replace
 from typing import Callable, Literal
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from homeplane.attention_policy import attention_policy
 from homeplane.arl import current_model_task, model_task
+from homeplane.attention_policy import attention_policy
 from homeplane.interaction_contracts import AttentionAdmission, InteractionBinding
 from homeplane.interaction_sessions import FocusFence, InteractionSessions
 
@@ -211,6 +211,11 @@ class Orchestrator:
     def alive(self, generation):
         return self.lifecycle.running and generation == self.lifecycle.generation
 
+    def configured_id(self, device):
+        if hasattr(self.home, "configured_id"):
+            return self.home.configured_id(device)
+        return device.entity_id
+
     def fast_plan(self, text, camera_id, session, evidence, resolution=None, admission=None):
         action, name, _ = parse_command(text)
         if not action:
@@ -219,7 +224,7 @@ class Orchestrator:
         generic = name in ("", "这个", "那个", "它", "灯", "这个灯", "那个灯")
         candidates = []
         if not generic:
-            mapped = [d.entity_id for d in self.settings.devices if name in (d.name, *d.aliases)]
+            mapped = [self.configured_id(d) for d in self.settings.devices if name in (d.name, *d.aliases)]
             candidates = [e for e in entities if e.name == name or e.id in mapped]
         elif evidence and evidence.pointing:
             if not admission or not admission.pointing_admitted:
@@ -232,7 +237,7 @@ class Orchestrator:
                     summary="指向不明确", clarification="请先固定摄像头视角并绑定设备，或说出设备名称。"
                 )
             ids = [
-                d.entity_id
+                self.configured_id(d)
                 for d in self.settings.devices
                 if d.id == evidence.target_id and any(a.camera_id == camera_id for a in d.anchors)
             ]
@@ -354,7 +359,7 @@ class Orchestrator:
                 ):
                     pointed = next(
                         (
-                            d.entity_id
+                            self.configured_id(d)
                             for d in self.settings.devices
                             if d.id == evidence.target_id and any(a.camera_id == camera_id for a in d.anchors)
                         ),
@@ -509,7 +514,7 @@ class Orchestrator:
                 "humidity",
                 "preset_mode",
             }
-            if current["state"] != old["state"] or any(
+            if current.get("identity") != old.get("identity") or current["state"] != old["state"] or any(
                 current["attributes"].get(k) != old["attributes"].get(k) for k in relevant
             ):
                 return self.result(pending.event_id, "cancelled", "设备状态已变化，请重新发出指令")
@@ -555,7 +560,12 @@ class Orchestrator:
                 "action", "dispatch", pending.event_id, device_id=step.entity_id, action=step.service
             )
             try:
-                await self.home.execute(step)
+                if hasattr(self.home, "execute_current"):
+                    await self.home.execute_current(step, guard=lambda: self.current(pending),
+                                                    request_id=uuid5(NAMESPACE_URL, f"{pending.event_id}/{len(outcomes)}"),
+                                                    identity=pending.snapshots[step.entity_id].get("identity"))
+                else:
+                    await self.home.execute(step)
                 verified = False
                 for attempt in range(8):
                     if not self.current(pending):

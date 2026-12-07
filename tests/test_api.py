@@ -51,6 +51,7 @@ def test_live_disables_demo(tmp_path, monkeypatch):
 
     runtime, counts = isolated_runtime(tmp_path / 'synthetic-arl')
     monkeypatch.setattr(importlib.import_module('friday.app'), 'runtime_for', lambda _settings: runtime)
+    monkeypatch.setenv("MILOCO_HOME", str(tmp_path / "unbound-synthetic-miloco"))
     example = json.loads(Path("friday.example.json").read_text())
     example["mode"] = "live"
     monkeypatch.chdir(tmp_path)

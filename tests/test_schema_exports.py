@@ -17,11 +17,9 @@ EXISTING_DIFFERENCES = {
     "DevicePlanRequest.json",
     "GeekBackgroundRequest.json",
     "HomeDeviceAuthority.json",
-    "LightExecutionTrace.json",
     "RuleAnalysisResult.json",
     "RuleTextResult.json",
     "RuleTrial.json",
-    "Snapshot.json",
 }
 
 

@@ -9,20 +9,8 @@ import pytest
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node unavailable")
 def test_explicit_media_start_stop_and_late_result_rejection():
     script = r"""
-const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),nodes=new Map(),calls=[];
-class Element{
- constructor(tag){this.tag=tag;this.children=[];this.handlers={};this.attrs={};this._text='';this.value='';this.isConnected=true;}
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this._text+this.children.map(c=>c.textContent??'').join('');}
- set innerHTML(_){throw Error('Unsafe HTML');}
- setAttribute(k,v){this.attrs[k]=String(v);if(k==='id')nodes.set(String(v),this);if(k==='value')this.value=String(v);}
- getAttribute(k){return this.attrs[k];}
- removeAttribute(k){delete this.attrs[k];}
- append(...c){this.children.push(...c);if(this.tag==='select'&&!this.value&&this.children.length)this.value=this.children[0].value;}
- replaceChildren(...c){this._text='';this.children=[];this.append(...c);}
- addEventListener(k,v){this.handlers[k]=v;}
-}
-for(const id of ['navigation','developer-mode','mode','snapshot-time','page-title','content','notification','refresh']){const n=new Element('div');n.setAttribute('id',id);}
+const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),calls=[];
+const {Element, nodes} = require('./tests/copy_layout_dom.cjs').createConsoleElements();
 const fixture={mode:'simulator',version:'SIMULATED',generated_at:new Date().toISOString(),entities:[],devices:[],states:[],events:[],rules:[],observations:[],limitations:[]};
 const config={camera_service_url:'http://127.0.0.1:1810',camera_id_configured:true,camera_media_source:'miloco_service',ha_url:null};
 let report={status:'not_requested',simulated:true},delayed=false,release=null;

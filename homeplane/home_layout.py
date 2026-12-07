@@ -169,14 +169,18 @@ class Room(Region):
         )
 
 
+# 米家桥接子设备的 DID 可以包含斜线。此值只作 JSON 标识，不参与路径拼接。
+DeviceRef = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
+
+
 class Device(Contract):
-    id: Ref
+    id: DeviceRef
     room_id: Ref
     position: Point
 
 
 class UnplacedDevice(Contract):
-    id: Ref
+    id: DeviceRef
     room_id: Ref | None = None
     reason: Literal["missing_position", "unknown_room", "ambiguous_room", "outside_room"] = "missing_position"
 
@@ -186,6 +190,7 @@ _SOURCE_KEYS = {
     "floor_id",
     "floor_sha1",
     "floor_name",
+    "miloco_scope",
     "coordinate_basis",
     "units",
     "content_sha256",
@@ -268,7 +273,7 @@ class Layout(Contract):
         visit(value)
         if len(json.dumps(value, allow_nan=False).encode()) > 4096:
             raise ValueError("layout_source_budget")
-        for field, length in (("floor_sha1", 40), ("content_sha256", 64), ("texture_sha256", 64)):
+        for field, length in (("floor_sha1", 40), ("content_sha256", 64), ("texture_sha256", 64), ("miloco_scope", 64)):
             digest = value.get(field)
             if digest is not None and (
                 not isinstance(digest, str)
@@ -662,9 +667,18 @@ class LayoutStore:
             )
 
     @staticmethod
-    def _merge(current, incoming):
+    def _merge(current, incoming, legacy_floor):
         if current is None:
             return incoming, [], []
+        owner, selected = current.source.get("miloco_scope"), incoming.source.get("miloco_scope")
+        if selected and selected != owner:
+            if owner or not legacy_floor or legacy_floor != current.source.get("floor_id") or legacy_floor != incoming.source.get("floor_id"):
+                return incoming, [], []
+        if owner and owner != selected:
+            floor = incoming.source.get("floor_id")
+            if not floor or floor != current.source.get("floor_id"):
+                return incoming, [], []
+            incoming = incoming.model_copy(update={"source": {**incoming.source, "miloco_scope": owner}})
         previous = {device.id: device for device in current.devices}
         devices = {device.id: device for device in incoming.devices}
         unplaced = {device.id: device for device in incoming.unplaced_devices}
@@ -727,9 +741,9 @@ class LayoutStore:
             "layout": merged.model_dump(),
         }
 
-    def preview(self, layout: Layout | dict) -> dict:
+    def preview(self, layout: Layout | dict, *, legacy_floor=None) -> dict:
         incoming, current = normalize_layout(layout), self.current()
-        merged, conflicts, preserved = self._merge(current, incoming)
+        merged, conflicts, preserved = self._merge(current, incoming, legacy_floor)
         return self._diff(current, incoming, merged, conflicts, preserved)
 
     @staticmethod
@@ -766,13 +780,13 @@ class LayoutStore:
         return result
 
     def apply(
-        self, layout: Layout | dict, expected_revision: int, *, accept_device_changes: bool = False
+        self, layout: Layout | dict, expected_revision: int, *, accept_device_changes: bool = False, legacy_floor=None
     ) -> Layout:
         incoming = normalize_layout(layout)
         with self._locked():
             current = self.current()
             self._expected(current, expected_revision)
-            merged, conflicts, preserved = self._merge(current, incoming)
+            merged, conflicts, preserved = self._merge(current, incoming, legacy_floor)
             diff = self._diff(current, incoming, merged, conflicts, preserved)
             if conflicts and (
                 not accept_device_changes or any(c["kind"] != "device_position_changed" for c in conflicts)
@@ -780,7 +794,7 @@ class LayoutStore:
                 raise LayoutError("layout_import_conflict", diff)
             return self._save(current, merged)
 
-    def replace_devices(self, devices: list[Device | dict], expected_revision: int) -> Layout:
+    def replace_devices(self, devices: list[Device | dict], expected_revision: int, *, replaced_ids=()) -> Layout:
         """Explicit user placement edit. The supplied list is the complete placed set."""
         if not isinstance(devices, list) or len(devices) > MAX_DEVICES:
             raise LayoutError("layout_device_budget")
@@ -792,7 +806,7 @@ class LayoutStore:
             placed = [
                 device if isinstance(device, Device) else Device.model_validate(device) for device in devices
             ]
-            ids = {device.id for device in placed}
+            ids = {device.id for device in placed} | set(replaced_ids)
             unplaced = {device.id: device for device in current.unplaced_devices if device.id not in ids}
             for old in current.devices:
                 if old.id not in ids:

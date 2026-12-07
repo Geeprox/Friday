@@ -55,12 +55,12 @@ async def test_editor_sequence_survives_original_review_persistence_and_register
         await runtime.set_mode("awake")
         incoming = event(core)
         assert (await runtime.ingest(core.adapter, incoming))["accepted"]
-        assert [call.url.path for call in calls] == ["/api/services/light/turn_on"]
+        assert [call.url.path for call in calls] == ["/api/miot/devices/light/control"]
         await asyncio.sleep(0.06)
         await runtime.tick()
         assert [call.url.path for call in calls] == [
-            "/api/services/light/turn_on",
-            "/api/services/light/turn_off",
+            "/api/miot/devices/light/control",
+            "/api/miot/devices/light/control",
         ]
         assert runtime.status()["runs"][0]["status"] == "completed"
         assert not runtime.status()["runs"][0]["physically_confirmed"]

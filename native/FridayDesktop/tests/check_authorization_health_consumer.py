@@ -13,31 +13,18 @@ spec.loader.exec_module(fixture)
 
 
 class AuthorizationConsumerChecks(fixture.LocalConsumerChecks):
-    async def test_current_health_failure_reaches_actual_authorization_page(self):
+    async def test_current_health_failure_reaches_authorization_status(self):
         await self.connect()
         old_health = self.wrapper.adapter.health()
-        with patch.object(self.wrapper.adapter, 'health', return_value={**old_health, 'authentication_available':False}):
+        failure = 'miloco_authorization_required'
+        with patch.object(self.wrapper.adapter, 'health', return_value={**old_health, 'transport': 'offline', 'failure': failure}):
             report = (await self.client.get('/desktop/status')).json()
-            self.assertEqual(report['connection'],'failed')
-            self.assertEqual(report['failure'],'ha_authorization_rejected')
-            self.assertIsNone(self.wrapper.failure)  # Successful original construction.
-            page = await self.client.get('/desktop/authorization')
-        self.assertEqual(page.status_code,200)
-        description = page.text.split('<p>',1)[1].split('</p>',1)[0]
-        self.assertIn('家庭授权暂不可用',description)
-        self.assertIn('尚不能断定 token 过期',description)
-        self.assertNotIn('拒绝了现有授权',description)  # No captured 401/403 here.
-        self.assertFalse((self.data/'absent-new-ha-credential.json').exists())
-
-    async def test_actual_rejection_evidence_keeps_precise_authorization_description(self):
-        self.wrapper.failure = 'ha_authorization_rejected'
-        self.wrapper.failure_evidence = {'httpReads':[{'status':401}]}
-        page = await self.client.get('/desktop/authorization')
-        description = page.text.split('<p>',1)[1].split('</p>',1)[0]
-        self.assertIn('Home Assistant 拒绝了现有授权',description)
-        self.assertIn('尚不能断定 token 过期',description)
-        self.assertIn('摄像头、语音和家居控制按本机配置与当前授权启用',page.text)
-        self.assertIn('其余设备写入仍关闭',page.text)
+            public = (await self.client.get('/api/settings/miloco/status')).json()
+            self.assertEqual(report['connection'], 'failed')
+            self.assertEqual(report['failure'], failure)
+            self.assertFalse(public['home_readable'])
+            self.assertEqual(public['server_acceptance'], 'unavailable')
+        self.assertFalse((self.data / 'miloco/config.json').exists())
 
     async def test_production_asgi_serves_changed_resource_bytes_without_effects(self):
         await self.connect()
@@ -53,18 +40,15 @@ class AuthorizationConsumerChecks(fixture.LocalConsumerChecks):
         self.assertIn('data-console-read-only="true"',entry.text)
         self.assertIn('/static/copy-layout.js',entry.text)
         self.assertEqual((await self.client.post('/api/actions/execute',json={})).status_code,409)
-        self.assertFalse((self.data/'absent-new-ha-credential.json').exists())
+        self.assertFalse((self.data/'miloco/config.json').exists())
 
-    async def test_malformed_diagnostic_evidence_does_not_claim_rejection_or_fail_page(self):
-        self.wrapper.failure = 'ha_authorization_rejected'
-        for evidence in [None, {'httpReads':None}, {'httpReads':[{'status':{'SYNTHETIC':'private'}}]},
-                         {'httpReads':[{'status':'401'}]}, {'httpReads':[None]}]:
+    async def test_malformed_diagnostics_return_no_private_evidence(self):
+        for evidence in [None, {'phase': {'SYNTHETIC-PRIVATE': []}}, {'httpReads': ['SYNTHETIC-PRIVATE']}]:
             self.wrapper.failure_evidence = evidence
-            page = await self.client.get('/desktop/authorization')
-            self.assertEqual(page.status_code,200)
-            description = page.text.split('<p>',1)[1].split('</p>',1)[0]
-            self.assertIn('家庭授权暂不可用',description)
-            self.assertNotIn('拒绝了现有授权',description)
+            public = await self.client.get('/api/settings/miloco/status')
+            self.assertEqual(public.status_code, 200)
+            self.assertIsNone(public.json()['connection_phase'])
+            self.assertNotIn('SYNTHETIC-PRIVATE', public.text)
 
 
 if __name__ == '__main__':

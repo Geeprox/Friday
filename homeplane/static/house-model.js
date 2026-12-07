@@ -56,7 +56,7 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  scene.add(new T.HemisphereLight(0xffffff,0x9f9b91,2.2));const sun=new T.DirectionalLight(0xffffff,2.8);sun.position.set(-5,18,6);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);Object.assign(sun.shadow.camera,{left:-18,right:18,top:18,bottom:-18});sun.shadow.bias=-.001;scene.add(sun);
  const group=new T.Group();scene.add(group);const floors=[],interactive=[],labels=[],markers=[],walls=[],roomInfo=new Map();
  function box(parent,w,height,d,x,y,z,color){const mesh=new T.Mesh(new T.BoxGeometry(w,height,d),new T.MeshStandardMaterial({color,roughness:.85}));mesh.position.set(x,y,z);mesh.castShadow=true;mesh.receiveShadow=true;parent.add(mesh);return mesh;}
- function label(text,p,y,kind,action){
+ function label(text,p,y,kind,action,roomId=null){
   const isRoom=kind==='room-label',n=document.createElement(isRoom?'div':'button');n.className='model-label '+kind;
   let wire=null;
   if(isRoom){
@@ -68,14 +68,14 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
    const actions=document.createElement('div');actions.className='model-room-actions';n.append(title,actions);n.dataset.room=text;
    wire=document.createElementNS('http://www.w3.org/2000/svg','line');links.append(wire);
   }else{n.type='button';n.textContent=text;n.onclick=action;}
-  container.append(n);labels.push({node:n,room:isRoom?text:null,wire,point:new T.Vector3(p.x,y,p.z)});return n;
+  container.append(n);labels.push({node:n,room:roomId,wire,point:new T.Vector3(p.x,y,p.z)});return n;
  }
  const links=document.createElementNS('http://www.w3.org/2000/svg','svg');links.classList.add('model-room-links');links.setAttribute('aria-hidden','true');container.append(links);
  function updateRoomControls(next){
   const active=document.activeElement,focusKey=active?.dataset.quickKey;
   for(const info of roomInfo.values()){
    const actions=info.label.querySelector('.model-room-actions');actions.replaceChildren();
-   for(const entry of roomQuickControls(next,info.room.name)){
+   for(const entry of roomQuickControls(next,info.room)){
     const b=document.createElement('button');b.type='button';b.className='model-quick'+(entry.on?' on':'');
     const name={light:'灯光',cover:'窗帘',climate:'空调',camera:'摄像头',lock:'门锁'}[entry.kind]||entry.name;
     const text=entry.control?name+'·'+(!entry.available?'离线':entry.on?'开':'关'):name;
@@ -86,7 +86,7 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
     if(entry.control){b.setAttribute('role','switch');b.setAttribute('aria-checked',String(entry.on));b.dataset.quickControl=entry.control;b.dataset.offline=String(!entry.available);b.disabled=writeBusy||!entry.available;}
     b.onclick=()=>onQuick?.(entry);actions.append(b);
    }
-   const more=document.createElement('button');more.type='button';more.className='model-room-more';more.dataset.quickKey='room:'+info.room.id;const moreIcon=document.createElement('span');moreIcon.className='icon icon-chevron-right';moreIcon.setAttribute('aria-hidden','true');more.append(moreIcon);more.setAttribute('aria-label',info.room.name+'全部设备');more.onclick=()=>onRoomDevices?.(info.room.name);actions.append(more);
+   const more=document.createElement('button');more.type='button';more.className='model-room-more';more.dataset.quickKey='room:'+info.room.id;const moreIcon=document.createElement('span');moreIcon.className='icon icon-chevron-right';moreIcon.setAttribute('aria-hidden','true');more.append(moreIcon);more.setAttribute('aria-label',info.room.name+'全部设备');more.onclick=()=>onRoomDevices?.(info.room.name,info.room.id);actions.append(more);
   }
   if(focusKey&&container.contains(active)===false)for(const b of container.querySelectorAll('[data-quick-key]'))if(b.dataset.quickKey===focusKey){b.focus({preventScroll:true});break;}
  }
@@ -109,8 +109,8 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
     }
    }
   }
-  const c=world(center(room.polygon)),bounds=new T.Box3().setFromPoints(points),size=bounds.getSize(new T.Vector3()),node=label(room.name,c,.08,'room-label',()=>onRoom(room.name));
-  roomInfo.set(room.name,{room,center:c,size,floors:roomFloors,label:node});
+  const c=world(center(room.polygon)),bounds=new T.Box3().setFromPoints(points),size=bounds.getSize(new T.Vector3()),node=label(room.name,c,.08,'room-label',()=>onRoom(room.name,room.id),room.id);
+  roomInfo.set(room.id,{room,center:c,size,floors:roomFloors,label:node});
  }
  function fixture(d,p){
   const node=new T.Group(),kind=d.presentation?.fixture;node.position.set(p.x,0,p.z);group.add(node);
@@ -167,14 +167,14 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
 
  }
  function lighting(next,animated=true){
-  const key=JSON.stringify(next.map(d=>[d.id,d.name,d.room,d.kind,d.available,d.presentation,d.bindings,d.controls]));
+  const key=JSON.stringify(next.map(d=>[d.id,d.name,d.room,d.room_id,d.kind,d.available,d.presentation,d.bindings,d.controls]));
   if(key===sceneDevicesKey)return;
   sceneDevicesKey=key;
   updateRoomControls(next);const changes=[];
   for(const info of roomInfo.values()){
-   const state=roomLighting(next,info.room.name),energy=new T.Vector4(state.main,state.strip,state.downlight,state.spotlight),tint=new T.Color(0xffc56e).lerp(new T.Color(0xe7efff),T.MathUtils.clamp((state.kelvin-2700)/4300,0,1));
+   const state=roomLighting(next,info.room),energy=new T.Vector4(state.main,state.strip,state.downlight,state.spotlight),tint=new T.Color(0xffc56e).lerp(new T.Color(0xe7efff),T.MathUtils.clamp((state.kelvin-2700)/4300,0,1));
    info.label.classList.toggle('lit',state.lights.length>0);
-   const summary=roomDeviceSummary(next,info.room.name);info.label.querySelector('.model-room-summary').textContent=summary.text;
+   const summary=roomDeviceSummary(next,info.room);info.label.querySelector('.model-room-summary').textContent=summary.text;
    info.label.querySelector('.model-room-name').setAttribute('aria-label','查看'+info.room.name+'设备，'+summary.label);
    info.label.dataset.hasOffline=String(summary.unavailable>0);
    for(const f of info.floors){
@@ -187,9 +187,13 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   lightMotion={started:animated&&changes.some(c=>!c.from.equals(c.energy)||c.fromAccent!==c.accent||!c.fromTint.equals(c.tint))?performance.now():-Infinity,changes};
   requestPaint();
  }
- function focus(name,animated=true){
-  focusedRoom=name;
-  const info=roomInfo.get(name);
+ function namedRoom(name){
+  const matches=[...roomInfo.values()].filter(info=>info.room.name===name);
+  return matches.length===1?matches[0]:null;
+ }
+ function focus(name,animated=true,id=null){
+  const info=id?roomInfo.get(id):namedRoom(name);
+  focusedRoom=info?.room.id;
   container.classList.toggle('model-focused-room',Boolean(info));
   for(const x of roomInfo.values())for(const f of x.floors)f.uniforms.fridaySelected.value=x===info?1:0;
   const destination=info?info.center:fullTarget,size=info?Math.max(info.size.x,info.size.z)*1.55:fullSize;
@@ -219,8 +223,8 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   angle=down.angle-dx*.006;elevation=T.MathUtils.clamp(down.elevation+dy*.004,.35,1.6);requestPaint();
  });
  renderer.domElement.addEventListener('lostpointercapture',e=>{if(down?.id===e.pointerId)down=null;});
- renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name);});
+ renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name,hit.object.userData.room.id);});
  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();focusMotion=null;zoom=T.MathUtils.clamp(zoom-e.deltaY*.001,.7,2);requestPaint();},{passive:false});
  const observer=new ResizeObserver(requestPaint);observer.observe(container);focus(selectedRoom,false);lighting(devices,false);
- return{focus,updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=.9;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(roomInfo.get(device.room)?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){alive=false;cancelAnimationFrame(frame);observer.disconnect();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});renderer.dispose();renderer.forceContextLoss();container.replaceChildren();}};
+ return{focus,updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=.9;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){alive=false;cancelAnimationFrame(frame);observer.disconnect();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});renderer.dispose();renderer.forceContextLoss();container.replaceChildren();}};
 }

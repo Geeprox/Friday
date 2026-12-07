@@ -1,0 +1,145 @@
+"""接收受管 Miloco 的状态变更，重连空档保持可见。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from contextlib import aclosing
+from uuid import uuid4
+
+import httpx
+
+from .miloco_protocol import MilocoError, valid_miot_value
+
+
+def event_specifications(frame):
+    """采用指定服务下的事件和参数 IID，保留能力绑定所需的原始规格。"""
+    rows = frame.get("events")
+    if not isinstance(rows, list) or not isinstance(frame.get("urn"), str) or not frame["urn"]:
+        raise MilocoError("invalid_frame")
+    result = {}
+    for row in rows:
+        iid = row.get("iid") if isinstance(row, dict) else None
+        match = re.fullmatch(r"event\.([1-9][0-9]*)\.[1-9][0-9]*", iid or "") if isinstance(iid, str) else None
+        if (not match or iid in result or not isinstance(row.get("name"), str) or not row["name"]
+                or not isinstance(row.get("type"), str) or not isinstance(row.get("arguments"), list)):
+            raise MilocoError("invalid_frame")
+        arguments = {}
+        for arg in row["arguments"]:
+            key = arg.get("iid") if isinstance(arg, dict) else None
+            if (not isinstance(key, str) or not re.fullmatch(rf"prop\.{match[1]}\.[1-9][0-9]*", key)
+                    or key in arguments or not isinstance(arg.get("format"), str)):
+                raise MilocoError("invalid_frame")
+            arguments[key] = {k: arg.get(k) for k in ("format", "name", "unit")}
+        result[iid] = {"type_name": row["name"], "description": row.get("description"), "type": row["type"],
+                       "service_type_name": row.get("service"), "arguments": arguments, "urn": frame["urn"]}
+    return result
+
+
+async def _frames(service, catalog):
+    origin, scope, home = service.settings.miloco_origin, catalog["scope"], catalog["home_id"]
+    timeout = httpx.Timeout(15.0, read=40.0)
+    stream_id, seq, previous = None, 0, None
+    raw_events = {}
+    challenge = uuid4().hex
+    current_events = False
+    if not scope or not home:
+        raise MilocoError("scope_unselected")
+    async with service._client(expected_origin=origin) as client:
+        async with client.stream("GET", "/api/miot/friday/changes", params={"home_id": home, "scope": scope,
+                                                                           "event_session": challenge},
+                                 timeout=timeout, headers={"Accept": "text/event-stream"}) as response:
+            if response.status_code == 404:
+                raise MilocoError("bridge_unavailable")
+            if response.status_code in {401, 403}:
+                raise MilocoError("authorization_changed")
+            if response.status_code == 409:
+                raise MilocoError("scope_changed")
+            response.raise_for_status()
+            if response.headers.get("content-type", "").split(";")[0] != "text/event-stream":
+                raise MilocoError("bridge_unavailable")
+            async for line in response.aiter_lines():
+                if service._scope != scope or service.settings.miloco_origin != origin:
+                    raise MilocoError("scope_changed")
+                if not line.startswith("data: "):
+                    continue
+                frame = json.loads(line[6:])
+                if not isinstance(frame, dict) or frame.get("scope") != scope or type(frame.get("seq")) is not int:
+                    raise MilocoError("invalid_frame")
+                if stream_id is not None and frame.get("stream_id") == stream_id and frame == previous:
+                    continue
+                if frame["seq"] != seq + 1:
+                    raise MilocoError("sequence_gap")
+                seq, previous = frame["seq"], frame
+                kind = frame.get("kind")
+                if stream_id is None:
+                    stream_id = frame.get("stream_id")
+                    if not isinstance(stream_id, str) or not stream_id or kind not in ("open", "gap"):
+                        raise MilocoError("invalid_frame")
+                    if kind == "open" and frame.get("delivery") == "state_changes":
+                        current_events = frame.get("raw_events") == "local_central" and frame.get("event_session") == challenge
+                        yield frame
+                        continue
+                if frame.get("stream_id") != stream_id:
+                    raise MilocoError("sequence_gap")
+                if kind == "gap":
+                    yield {"kind": "gap", "reason": frame.get("reason", "stream_interrupted"), "scope": scope}
+                    return
+                device = service._devices.get(frame.get("did"))
+                if not device or device["home_id"] != home:
+                    raise MilocoError("catalog_changed")
+                if kind == "event_catalog":
+                    if (not current_events or frame.get("model") != device.get("model")
+                            or frame.get("room_id") != device.get("room_id")):
+                        raise MilocoError("catalog_changed")
+                    entries = raw_events.setdefault(device["did"], {})
+                    additions = event_specifications(frame)
+                    if entries.keys() & additions.keys():
+                        raise MilocoError("invalid_frame")
+                    entries.update(additions)
+                    yield frame
+                    continue
+                if type(frame.get("received_at_ms")) is not int:
+                    raise MilocoError("invalid_frame")
+                if kind == "property":
+                    entry = device["spec"].get(frame.get("iid"), {})
+                    if (not entry.get("notify") and not entry.get("readable")
+                            or frame.get("source") not in {"iot_push", "iot_align", "iot_reconcile"}
+                            or "value" not in frame):
+                        raise MilocoError("catalog_changed")
+                elif kind == "device_event":
+                    spec = raw_events.get(device["did"], {}).get(frame.get("iid"))
+                    arguments = frame.get("arguments")
+                    if (not spec or frame.get("source") != "local_central" or not isinstance(arguments, dict)
+                            or type(frame.get("live_packet")) is not bool
+                            or any(key not in spec["arguments"] or not valid_miot_value(spec["arguments"][key]["format"], value)
+                                   for key, value in arguments.items())):
+                        raise MilocoError("invalid_frame")
+                elif kind != "availability" or type(frame.get("online")) is not bool:
+                    raise MilocoError("invalid_frame")
+                yield frame
+    raise MilocoError("stream_interrupted")
+
+
+async def changes(service):
+    delay = .5
+    last_gap = None
+    while True:
+        scope = None
+        try:
+            catalog = await service.catalog()
+            scope = catalog["scope"]
+            async with aclosing(_frames(service, catalog)) as frames:
+                async for frame in frames:
+                    if frame["kind"] == "gap":
+                        last_gap = (scope, frame["reason"])
+                    else:
+                        last_gap, delay = None, .5
+                    yield frame
+        except (httpx.HTTPError, TypeError, ValueError, TimeoutError) as exc:
+            reason = str(exc) if isinstance(exc, MilocoError) else "stream_interrupted"
+            if last_gap != (scope, reason):
+                last_gap = (scope, reason)
+                yield {"kind": "gap", "reason": reason, "scope": scope}
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30.0)

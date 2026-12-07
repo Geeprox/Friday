@@ -35,11 +35,23 @@ def identity_material(entity, snapshot):
     ]
     if len(devices) != 1:
         return None
+    if snapshot.mode == "miloco":
+        device = devices[0]
+        home = [b.external_id for b in device.bindings if b.source == "miloco-home"]
+        did = [b.external_id for b in device.bindings if b.source == "miloco-device"]
+        if (device.id == entity.physical_source_id and len(home) == len(did) == 1 and home[0] and did[0]):
+            return ["miloco_device", home[0], did[0]]
+        return None
     identifiers = sorted(b.external_id for b in devices[0].bindings if b.source == "xiaomi-identity")
     return ["upstream_xiaomi_identifiers", identifiers] if len(identifiers) == 1 else None
 
 
 def contextual_device(entity, snapshot):
+    if snapshot.mode == "miloco" and any(
+        item.kind == "climate" and item.physical_source_id == entity.physical_source_id
+        and any(b.source == "miloco-service" for b in item.bindings) for item in snapshot.entities
+    ):
+        return True
     return (
         entity.kind == "climate"
         or any(c.name == "climate.set" for c in entity.capabilities)

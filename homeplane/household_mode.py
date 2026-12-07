@@ -14,7 +14,6 @@ from typing import Literal
 from pydantic import AwareDatetime, Field
 
 from .contracts import Contract
-from .ha import HAReadOnlyAdapter
 from .rule_contracts import digest
 
 
@@ -57,7 +56,7 @@ class HouseholdMode:
 
     def binding(self):
         manager, adapter = self.runtime.manager, self.core.adapter
-        if not isinstance(adapter, HAReadOnlyAdapter) or not manager.available():
+        if not manager.available():
             return None
         return digest(['household-mode/1', adapter.url, adapter.instance_id,
                        self.core.actions.policy_report()['revision']])

@@ -253,20 +253,6 @@
           "title": "Transport",
           "type": "string"
         },
-        "version": {
-          "anyOf": [
-            {
-              "maxLength": 32,
-              "pattern": "^\\d{1,4}\\.\\d{1,4}(?:\\.\\d{1,4})?(?:(?:a|b|rc)\\d{1,4})?$",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Version"
-        },
         "continuous_subscription": {
           "anyOf": [
             {
@@ -302,6 +288,20 @@
           ],
           "default": null,
           "title": "Journal Available"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "pattern": "^\\d{1,4}\\.\\d{1,4}(?:\\.\\d{1,4})?(?:(?:a|b|rc)\\d{1,4})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version"
         }
       },
       "title": "HAConnectionSummary",
@@ -372,6 +372,72 @@
       "title": "JournalSummary",
       "type": "object"
     },
+    "MilocoConnectionSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "transport": {
+          "default": "unavailable",
+          "enum": [
+            "online",
+            "offline",
+            "unknown",
+            "unavailable"
+          ],
+          "title": "Transport",
+          "type": "string"
+        },
+        "continuous_subscription": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Continuous Subscription"
+        },
+        "observation_gap": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observation Gap"
+        },
+        "journal_available": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Journal Available"
+        },
+        "registry_available": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Registry Available"
+        }
+      },
+      "title": "MilocoConnectionSummary",
+      "type": "object"
+    },
     "QualityCounts": {
       "additionalProperties": false,
       "properties": {
@@ -421,6 +487,7 @@
           "enum": [
             "simulator",
             "ha-read-only",
+            "miloco",
             "unavailable"
           ],
           "title": "Mode",
@@ -538,6 +605,17 @@
     },
     "ha": {
       "$ref": "#/$defs/HAConnectionSummary"
+    },
+    "miloco": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MilocoConnectionSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "geek": {
       "$ref": "#/$defs/GeekConnectionSummary"

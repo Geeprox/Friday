@@ -7,14 +7,16 @@ from test_homeplane_interaction_sessions import admitted, bound
 
 from friday.config import Settings
 from friday.core import Evidence
-from friday.home import Action, Entity, capabilities, validate_action
+from friday.home import Action, Entity, validate_action
 from friday.journal import Journal
 from friday.orchestrator import Orchestrator, state_matches
 
 
 class Home:
     def __init__(self):
-        services = {"light": {"turn_on": {}, "turn_off": {}}, "lock": {"lock": {}, "unlock": {}}}
+        lights = {"turn_on": {"parameters": {"brightness_pct": {"type": "number", "min": 1, "max": 100}}, "confirm": False},
+                  "turn_off": {"parameters": {}, "confirm": False}}
+        locks = {s: {"parameters": {}, "confirm": True} for s in ("lock", "unlock")}
         self.entities = {
             "light.living": Entity(
                 id="light.living",
@@ -23,7 +25,7 @@ class Home:
                 domain="light",
                 state="off",
                 attributes={"brightness": 100},
-                capabilities=capabilities("light", {"supported_color_modes": ["brightness"]}, services),
+                capabilities=lights,
             ),
             "light.study": Entity(
                 id="light.study",
@@ -32,14 +34,14 @@ class Home:
                 domain="light",
                 state="on",
                 attributes={"brightness": 255},
-                capabilities=capabilities("light", {"supported_color_modes": ["brightness"]}, services),
+                capabilities=lights,
             ),
             "lock.front": Entity(
                 id="lock.front",
                 name="大门",
                 domain="lock",
                 state="locked",
-                capabilities=capabilities("lock", {}, services),
+                capabilities=locks,
             ),
             "sensor.temperature": Entity(id="sensor.temperature", name="温度", domain="sensor", state="26"),
         }

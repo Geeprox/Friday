@@ -4,9 +4,6 @@ import AppKit
 struct ContentView: View {
     @ObservedObject var service: ServiceManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var presentation: HomeConnectionPresentation {
-        HomeConnectionPresentation(status: service.status, readable: service.statusReadAvailable, phase: service.phase)
-    }
     var body: some View {
         Group {
             #if DEBUG
@@ -23,13 +20,18 @@ struct ContentView: View {
     }
     private var liveContent: some View {
         Group {
-            if service.phase == .running && presentation.retainsConsole {
-                ConsoleView(url: FridayPaths.endpoint)
-            } else if service.phase == .starting {
+            if service.phase == .starting {
                 FridayServiceState(title: "正在打开你的家", detail: "正在启动本机家庭服务。", busy: true)
                     .transition(.opacity)
             } else if service.phase == .running {
-                ConsoleView(url: FridayPaths.endpoint.appendingPathComponent("desktop/setup"))
+                ConsoleView(url: service.status?.homeReadable == true
+                    ? FridayPaths.endpoint
+                    : FridayPaths.endpoint.appendingPathComponent("desktop/setup"))
+                    .safeAreaInset(edge: .top) {
+                        if !service.statusReadAvailable, let message = service.message {
+                            Text(message).font(.callout).foregroundStyle(.secondary).padding(6)
+                        }
+                    }
             } else {
                 FridayServiceState(
                     title: service.phase == .stopping ? "正在停止服务" : service.phase == .stopped ? "家庭服务已暂停" : "Friday 暂时无法启动",

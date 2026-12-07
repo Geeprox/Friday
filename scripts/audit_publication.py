@@ -23,6 +23,15 @@ FORBIDDEN_SUFFIXES = {'.sqlite', '.sqlite3', '.db', '.pem', '.key', '.p12', '.mp
                       '.m4a', '.aiff', '.zip', '.tar', '.gz', '.bundle', '.patch', '.ses', '.onnx', '.safetensors'}
 # Exact reviewed artwork and synthetic assets; household photos and changed bytes still fail closed.
 SYNTHETIC_MEDIA = {
+    # 米家接口示例图已逐张核对，只含示例设备、模拟房间或通用界面。
+    'docs/screenshots/miloco-button-channels.png': 'c67648cb2dee6717a73be92f95845649ef20c447ac7ea6580d240429d8fff1f1',
+    'docs/screenshots/miloco-console-action.png': '11be664177c4508891e883afad48d0f918ab20312c74e309e1a0dcab38304807',
+    'docs/screenshots/miloco-device-capabilities.png': 'bc5194d91f6b6b0ed82a8dcf9eba179e0835e0f2e1f9f73f1d1455678b8332c2',
+    'docs/screenshots/miloco-device-events.png': 'ac7f69040d9ab5f61e250c6730b3d9ca607ca63de156c84cb3040b1b93441b02',
+    'docs/screenshots/miloco-device-routes.png': '55814289612e1aeb7700752901a599137c2c70d43ff26fce956f074ce9bda671',
+    'docs/screenshots/miloco-property-reports.png': '94b85c9fd6fa65dccf436369678fd13a46e00763de4ae65abc9334d3ee1a504d',
+    'docs/screenshots/miloco-panel-speech.png': '31d1baf8b04f44d0559411a740ed7a1c6e6b495d9e6c852e7c98448880f6c3da',
+    'docs/screenshots/miloco-planner-connection.png': 'd9f1b9fb568b7bba05d33bed641aa5fa6d4778f08f6d85774c912dc6a8a36bc6',
     # 从隔离浏览器的模拟家庭与房间截取，按本次确认的字节放行。
     'docs/screenshots/console-dark-device.png':
         '4065116d4829e4ff30986f6f4c99ecffc707bec51c3d4fc90f9c39a02da01195',

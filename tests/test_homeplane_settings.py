@@ -3,13 +3,11 @@ import json
 import stat
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from homeplane import ha_configured, ha_setup
 from homeplane.api import create_app
 from homeplane.settings import SettingsService, resolve_smb_path
 
@@ -18,18 +16,16 @@ ORIGIN = "http://127.0.0.1:8740"
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    # These source/transport tests must not register against a real ARL host when
-    # the simulated HA candidate is explicitly activated.
+    # 只使用当前用例的米家来源。模拟激活不启动 ARL 宿主。
     monkeypatch.setattr('homeplane.arl.ARLRuntime.start_application', AsyncMock(return_value=None))
-    monkeypatch.setattr(ha_setup, "CREDENTIAL_PATH", tmp_path / "credentials/ha.json")
-    service = SettingsService(tmp_path / "settings/settings.json", token_path=tmp_path / "camera.json")
+    monkeypatch.setenv('MILOCO_HOME', str(tmp_path / 'miloco'))
     exchanges = []
     def handler(request):
         exchanges.append(request)
-        return httpx.Response(200, json={"access_token": "SIMULATED-access", "refresh_token": "SIMULATED-refresh",
-                                        "expires_in": 3600, "token_type": "Bearer"})
-    app = create_app(db_path=tmp_path / "traces.sqlite", settings_service=service,
-                     oauth_transport=httpx.MockTransport(handler))
+        return httpx.Response(503)
+    service = SettingsService(tmp_path / "settings/settings.json", token_path=tmp_path / "camera.json",
+                              transport=httpx.MockTransport(handler))
+    app = create_app(db_path=tmp_path / "traces.sqlite", settings_service=service)
     with TestClient(app, base_url=ORIGIN, follow_redirects=False) as client:
         yield client, service, app, exchanges
 
@@ -42,14 +38,31 @@ def test_saved_settings_private_partial_and_masked(setup):
     assert "SIMULATED-private-did" not in response.text
     assert response.json()["config"]["camera_id_configured"] is True
     assert stat.S_IMODE(service.path.stat().st_mode) == 0o600
-    client.put("/api/settings", json={"ha_url": "http://simulated-ha.invalid:8123"}, headers={"origin": ORIGIN})
+    assert client.put("/api/settings", json={"miloco_url": "http://127.0.0.1:1812"},
+                      headers={"origin": ORIGIN}).status_code == 200
     assert service.config.camera_id == "SIMULATED-private-did"
     assert service.config.nas_url
     assert SettingsService(service.path).config.camera_id == "SIMULATED-private-did"
     assert not SettingsService(service.path).checks
 
 
+def test_retired_source_is_preserved_only_in_existing_private_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    legacy = {"ha_url": "http://synthetic.invalid:8123", "ha_instance": "synthetic-instance"}
+    path.write_text(json.dumps({"schema_version": 1, "config": {**legacy, "camera_id": "private-id"}}))
+    service = SettingsService(path)
+    assert service.config.camera_id == "private-id"
+    for key in legacy:
+        assert key not in service.get_public()["config"]
+    assert "ha" not in service.get_public()["credentials"]
+    service.update({"miloco_url": "http://127.0.0.1:1812"})
+    saved = json.loads(path.read_text())["config"]
+    assert {key: saved[key] for key in legacy} == legacy
+    assert SettingsService(path).miloco_origin == "http://127.0.0.1:1812"
+
+
 @pytest.mark.parametrize("patch", [
+    {"ha_url": "http://retired.invalid"}, {"ha_instance": "old-instance"},
     {"ha_url": "http://user:SIMULATED-secret@host/"}, {"nas_url": "smb://server/share/../private"},
     {"nas_path": "relative"}, {"camera_service_url": "http://192.168.50.1:1810"},
     {"nas_path": "/tmp/fixtures", "nas_url": "smb://server/share"}, {"ha_token": "SIMULATED-secret"},
@@ -70,26 +83,22 @@ def test_settings_mutations_require_origin_and_no_crosssite_reads(setup):
     assert not service.path.exists()
 
 
-def test_console_localhost_alias_redirects_before_oauth_and_never_uses_forwarded_host(setup):
+def test_console_localhost_alias_redirects_before_setup_and_never_uses_forwarded_host(setup):
     client, _, _, _ = setup
     response = client.get("/", headers={"host": "localhost:8740", "x-forwarded-host": "evil.invalid"})
     assert response.status_code == 303
     assert response.headers["location"] == ORIGIN + "/"
     assert "no-store" in response.headers["cache-control"]
-    assert client.post("/api/settings/ha/connect", headers={"host": "localhost:8740",
+    assert client.post("/api/settings/miloco/activate", headers={"host": "localhost:8740",
                        "origin": "http://localhost:8740"}).status_code == 403
 
 
-def test_ha_discovery_endpoint_is_readonly_and_does_not_change_saved_url(setup):
-    client, service, app, _ = setup
-    async def scanner():
-        return [{"instance_id": "simulated-instance", "name": "Simulated",
-                 "url": "http://192.168.10.40:8123", "authenticated": False}]
-    app.state.discovery.scanner = scanner
-    assert client.get("/api/settings/ha/discover", headers={"sec-fetch-site": "cross-site"}).status_code == 403
-    result = client.get("/api/settings/ha/discover")
-    assert result.status_code == 200 and result.json()["instances"][0]["authenticated"] is False
-    assert service.config.ha_url is None and not service.path.exists()
+def test_miloco_status_is_passive_and_does_not_change_saved_url(setup):
+    client, service, _, requests = setup
+    assert client.get("/api/settings/miloco/status", headers={"sec-fetch-site": "cross-site"}).status_code == 403
+    result = client.get("/api/settings/miloco/status")
+    assert result.status_code == 200 and result.json()["credential_available"] is False
+    assert not requests and not service.path.exists()
 
 
 def test_chunked_body_budget_and_password_validation_never_echo(setup):
@@ -113,43 +122,30 @@ def test_geek_passcode_private_and_never_returned(setup):
     assert client.post("/api/settings/geek/probe", headers={"origin": ORIGIN}).json()["status"] == "pairing_required"
 
 
-def test_primary_settings_oauth_callback_only_exception_to_crosssite(setup):
-    client, service, _, calls = setup
-    client.put("/api/settings", json={"ha_url": "http://simulated-ha.invalid:8123"}, headers={"origin": ORIGIN})
-    begin = client.post("/api/settings/ha/connect", headers={"origin": ORIGIN})
-    nonce = parse_qs(urlsplit(begin.json()["authorization_url"]).query)["state"][0]
-    result = client.get("/auth/ha/callback", params={"code": "SIMULATED-code", "state": nonce},
+def test_retired_ha_callback_cannot_use_an_external_origin(setup):
+    client, _, _, requests = setup
+    result = client.get("/auth/ha/callback", params={"code": "fixture", "state": "fixture"},
                         headers={"sec-fetch-site": "cross-site"})
-    assert result.status_code == 303
-    assert client.get("/api/settings/ha/status").json()["credential_available"] is True
-    assert len(calls) == 1 and calls[0].url.path == "/auth/token"
-    assert service.config.ha_url
+    assert result.status_code == 403 and not requests
 
 
-def test_failed_activation_preserves_source_and_success_is_explicit(setup, monkeypatch):
-    client, _, app, _ = setup
-    from homeplane.simulator import Simulator
-    class Candidate(Simulator):
-        closed = False
-        online = False
-        def health(self):
-            return {"transport": "online" if self.online else "offline"}
-        async def close(self):
-            self.closed = True
-    candidate = Candidate()
-    async def build(_):
-        return candidate
-    monkeypatch.setattr(ha_configured, "build", build)
+def test_failed_activation_preserves_source_and_success_is_explicit(setup, monkeypatch, tmp_path):
+    from test_miloco_devices import Upstream
+
+    client, settings, app, _ = setup
     original = app.state.core.adapter
-    failure = client.post("/api/settings/ha/activate", headers={"origin": ORIGIN})
-    assert failure.status_code == 503 and failure.json()["source_unchanged"]
-    assert app.state.core.adapter is original and candidate.closed
-    candidate = Candidate()
-    candidate.online = True
-    assert client.post("/api/settings/ha/activate", headers={"origin": ORIGIN}).status_code == 200
-    assert app.state.core.adapter is candidate
+    failure = client.post("/api/settings/miloco/activate", headers={"origin": ORIGIN})
+    assert failure.status_code >= 400 and failure.json()["source_unchanged"]
+    assert app.state.core.adapter is original
+    mock = Upstream(tmp_path)
+    monkeypatch.setenv("MILOCO_HOME", str(tmp_path))
+    settings.transport = mock.settings.transport
+    success = client.post("/api/settings/miloco/activate", headers={"origin": ORIGIN})
+    assert success.status_code == 200 and success.json()["mode"] == "miloco"
+    candidate = app.state.core.adapter
+    assert candidate is not original and not mock.controls
     assert client.post("/api/source/simulator", headers={"origin": ORIGIN}).status_code == 200
-    assert app.state.core.adapter is not candidate and candidate.closed
+    assert candidate.health()["transport"] == "offline"
 
 
 def test_exact_smb_mount_resolution_not_assumed_volume_name():

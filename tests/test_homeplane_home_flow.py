@@ -234,8 +234,8 @@ async def test_actual_app_original_mock_action_approval_and_fresh_brightness_rea
 
     # All authority and transport data are the existing synthetic fixture in
     # this test's private /tmp directory. No network or household grant is used.
-    core, row, _, posts, _, path, _ = rig(tmp_path.resolve())
-    row["attributes"]["friendly_name"] = "客厅灯"
+    core, row, _, posts, _, path, _ = await rig(tmp_path.resolve())
+    row["name"] = "客厅灯"
     adapter = core.adapter
     core.actions.close()
     core.store.close()
@@ -256,25 +256,25 @@ async def test_actual_app_original_mock_action_approval_and_fresh_brightness_rea
         assert saved.status == 'reported_match' and saved.real_write_attempted is True
         assert saved.physically_confirmed is False
         assert app.state.core_rule_runtime.status()['manual_hold_active'] is True
-        row['attributes']['brightness'] = 80
+        row["values"]["prop.7.2"] = 32
         follow = await turn(client, request(ready['session_id'], operation='control:2',
                                            lane='control', text='亮一点'))
         assert follow['phase'] == 'preview', follow
-        assert domain(follow)['request']['desired']['brightness'] == 131
+        assert domain(follow)['request']['desired']['brightness'] == 132
         assert len(posts) == 1
         done = await turn(client, request(ready['session_id'], operation='control:2', kind='approve',
             expected_context=follow['context_token'], plan_id=follow['plan_id'],
             approval_digest=follow['approval_digest']))
         assert domain(done)['status'] == 'reported_match' and len(posts) == 2
-        assert row['attributes']['brightness'] == 131
+        assert row["values"]["prop.7.2"] == 52
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault_kind,expected', [('timeout','unknown_outcome'), ('deny','failed')])
 async def test_live_control_adapter_failure_never_retries_or_reports_physical_success(tmp_path, fault_kind, expected):
     from test_homeplane_actions import rig
-    core, row, _, posts, fault, path, _ = rig(tmp_path.resolve())
-    row['attributes']['friendly_name'] = '客厅灯'
+    core, row, _, posts, fault, path, _ = await rig(tmp_path.resolve())
+    row["name"] = '客厅灯'
     adapter = core.adapter
     core.actions.close()
     core.store.close()
@@ -297,8 +297,8 @@ async def test_live_control_adapter_failure_never_retries_or_reports_physical_su
 @pytest.mark.asyncio
 async def test_live_control_authority_revocation_after_preview_never_dispatches(tmp_path):
     from test_homeplane_actions import rig
-    core, row, _, posts, _, path, _ = rig(tmp_path.resolve())
-    row['attributes']['friendly_name'] = '客厅灯'
+    core, row, _, posts, _, path, _ = await rig(tmp_path.resolve())
+    row["name"] = '客厅灯'
     adapter = core.adapter
     core.actions.close()
     core.store.close()
@@ -318,8 +318,8 @@ async def test_live_control_authority_revocation_after_preview_never_dispatches(
 async def test_late_repeated_old_control_cancel_keeps_new_reused_focus_fence(tmp_path, monkeypatch):
     from test_homeplane_actions import rig
 
-    core, row, _, posts, _, path, _ = rig(tmp_path.resolve())
-    row["attributes"]["friendly_name"] = "客厅灯"
+    core, row, _, posts, _, path, _ = await rig(tmp_path.resolve())
+    row["name"] = "客厅灯"
     adapter = core.adapter
     core.actions.close()
     core.store.close()

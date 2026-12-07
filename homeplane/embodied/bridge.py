@@ -94,6 +94,34 @@ async def discard_task(reference):
                           headers={'Origin':origin,'X-Friday-Worker':key},json={})
 
 
+async def cover_status(camera_id):
+    """只读取 Friday 当前为该摄像头所在房间提供的窗帘状态。"""
+    from urllib.parse import quote
+
+    config = configuration()
+    origin = config["main_origin"].rstrip("/")
+    address = urlsplit(origin)
+    if (address.scheme != "http" or address.hostname != "127.0.0.1"
+            or address.path or address.query or address.fragment or address.username or address.password):
+        raise ValueError("cover_owner_origin_invalid")
+    selected = camera(camera_id)
+    path = "/api/embodied/cameras/" + quote(selected["id"], safe="") + "/cover-status"
+    async with httpx.AsyncClient(trust_env=False, timeout=8, follow_redirects=False) as client:
+        reply = await client.get(origin + path)
+        reply.raise_for_status()
+        if len(reply.content) > 1024:
+            raise ValueError("cover_status_invalid")
+        value = reply.json()
+    if configuration()["main_origin"].rstrip("/") != origin or camera(camera_id) != selected:
+        raise ValueError("cover_context_changed")
+    if not isinstance(value, dict) or value.get("status") not in {"ready", "moving", "unavailable", "fault", "unconfirmed"}:
+        raise ValueError("cover_status_invalid")
+    position = value.get("position")
+    if position is not None and (type(position) not in (int, float) or not 0 <= position <= 100):
+        raise ValueError("cover_status_invalid")
+    return {"status": value["status"], "position": position}
+
+
 async def command(device, action, event_id, target=None, camera_id=None, gesture=None):
     config = configuration()
     async with httpx.AsyncClient(trust_env=False, timeout=35, follow_redirects=False) as client:

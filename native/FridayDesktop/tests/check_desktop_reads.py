@@ -130,11 +130,12 @@ class ReadChecks(unittest.IsolatedAsyncioTestCase):
         async def send(event):
             messages.append(event)
         try:
+            observe.state = real_inner.state
             self.wrapper.inner = observe
             await self.wrapper(scope, events.get, send)
             self.assertEqual(forwarded, [body])
             self.assertEqual(messages[0]['status'], 200)
-            self.wrapper.inner = AsyncMock()
+            self.wrapper.inner = AsyncMock(state=real_inner.state)
             events.put_nowait({'type': 'http.request', 'body': body[:5], 'more_body': True})
             events.put_nowait({'type': 'http.disconnect'})
             messages.clear()
@@ -194,21 +195,21 @@ class ReadChecks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.inner.state.queries.core.adapter.managed_actions)
 
     async def test_full_mutation_registry_origin_budget_and_held_gets(self):
-        flow = {'/api/home-flow/bootstrap', '/api/home-flow/context', '/api/home-flow/turn',
-                '/api/home-flow/cancel', '/api/home-flow/dispose'}
-        checked = 0
+        checked = set()
         for route in self.inner.routes:
             path = getattr(route, 'path', '')
-            if (not path.startswith('/api/') or path in flow
-                    or path in backend.READ_ONLY_PREPARATION_PATHS or path in self.wrapper.authorization_paths):
+            if not path.startswith('/api/'):
                 continue
-            path = path.replace('{name}', 'SYNTHETIC').replace('{plan_id}', 'a'*64)
             for method in (getattr(route, 'methods', set()) or set()) - {'GET', 'HEAD', 'OPTIONS'}:
-                response = await self.client.request(method, path, json={})
-                self.assertEqual(response.status_code, 409, (method, path, response.text))
-                self.assertEqual(response.json()['code'], 'desktop_read_only')
-                checked += 1
-        self.assertGreater(checked, 0)  # Every current held route was asserted individually above.
+                response = await self.client.request(method, path, json={}, headers={'Origin': 'https://other.invalid'})
+                self.assertEqual(response.status_code, 403, (method, path, response.text))
+                checked.add((method, path))
+        for method, path in [('POST', '/api/actions/execute'), ('POST', '/api/rules/core/plans/apply'),
+                             ('POST', '/api/settings/camera/media'), ('PUT', '/api/settings')]:
+            self.assertIn((method, path), checked)
+            response = await self.client.request(method, path, json={})
+            self.assertEqual(response.status_code, 409, (method, path, response.text))
+            self.assertEqual(response.json()['code'], 'desktop_read_only')
         for path in sorted(backend.READ_ONLY_PREPARATION_PATHS):
             response = await self.client.post(path, content=b'{}')
             self.assertEqual(response.status_code, 422, (path, response.text))
@@ -216,7 +217,8 @@ class ReadChecks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 413, path)
             response = await self.client.post(path, json={}, headers={'Origin': 'https://example.invalid'})
             self.assertEqual(response.status_code, 403, path)
-        for path in ['/api/settings/ha/discover', '/api/settings/miloco/models',
+        self.assertEqual((await self.client.get('/api/settings/ha/discover')).status_code, 404)
+        for path in ['/api/settings/miloco/models',
                      '/api/archive/media/'+'a'*64, '/api/family-media/originals/'+'a'*64]:
             for method in ['GET', 'HEAD']:
                 self.assertEqual((await self.client.request(method, path)).status_code, 409)

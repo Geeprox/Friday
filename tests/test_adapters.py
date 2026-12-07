@@ -1,76 +1,39 @@
-import httpx
+from uuid import uuid4
+
 import pytest
+from test_miloco_household_controls import House, prop
 
-from friday.adapters import HomeAssistantAdapter, MilocoAdapter
-from friday.config import Device, Settings
-
-
-async def test_ha_brightness_and_service_contract(monkeypatch):
-    monkeypatch.setenv("FRIDAY_HA_TOKEN", "test-token")
-    calls = []
-
-    def handle(r):
-        calls.append(r)
-        assert r.headers["authorization"] == "Bearer test-token"
-        if r.method == "GET":
-            return httpx.Response(200, json={"state": "on", "attributes": {"brightness": 128}})
-        return httpx.Response(200, json=[])
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        a = HomeAssistantAdapter(Settings(), client)
-        d = Device(id="lamp", name="灯", room="客厅", entity_id="light.lamp")
-        assert (await a.read(d))["brightness"] == 50
-        await a.write(d, "brightness", 30)
-        assert calls[-1].url.path == "/api/services/light/turn_on"
-        assert b'"brightness_pct":30' in calls[-1].content
+from friday.adapters import MilocoAdapter
+from friday.config import Device
+from friday.home import PlannerHome
 
 
-async def test_ha_unavailable_not_off(monkeypatch):
-    monkeypatch.setenv("FRIDAY_HA_TOKEN", "x")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"state": "unavailable"}))
-    ) as client:
-        a = HomeAssistantAdapter(Settings(), client)
+async def test_configured_lamp_reads_native_scale_and_checks_last_dispatch_guard(tmp_path):
+    house = House(
+        tmp_path,
+        "light",
+        [(prop("on", "bool"), True), (prop("brightness", "uint8", unit="percentage", scale=[10, 90, 1]), 50)],
+    )
+    try:
+        await house.grant_all()
+        adapter = MilocoAdapter(PlannerHome(house.devices))
+        lamp = Device(id="lamp", name="灯", room="书房", did=house.did, power_siid=7, power_piid=1)
+        state = await adapter.read(lamp)
+        assert state["on"] is True and state["brightness"] == 50
+        answers = iter([True, False])
         with pytest.raises(ValueError):
-            await a.read(Device(id="a", name="a", room="a", entity_id="light.a"))
-
-
-async def test_miloco_contract_and_failure(monkeypatch):
-    monkeypatch.setenv("FRIDAY_MILOCO_TOKEN", "x")
-
-    def handle(r):
-        if r.method == "GET":
-            assert r.url.params["iid"] == "prop.2.1,prop.2.2"
-            return httpx.Response(
-                200,
-                json={
-                    "code": 0,
-                    "data": {
-                        "properties": [
-                            {"iid": "prop.2.1", "value": True, "code": 0},
-                            {"iid": "prop.2.2", "value": 70, "code": 0},
-                        ]
-                    },
-                },
+            await adapter.write_current(
+                lamp, "on", False, request_id=uuid4(), guard=lambda: next(answers), state=state
             )
-        return httpx.Response(200, json={"code": 0, "data": {"results": [{"code": -1}]}})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        a = MilocoAdapter(Settings(), client)
-        d = Device(
-            id="lamp",
-            name="灯",
-            room="客厅",
-            did="123",
-            power_siid=2,
-            power_piid=1,
-            brightness_siid=2,
-            brightness_piid=2,
-        )
-        assert await a.read(d) == {"on": True, "brightness": 70}
+        assert not house.controls
+        request = uuid4()
+        for _ in range(2):
+            await adapter.write_current(
+                lamp, "on", False, request_id=request, guard=lambda: True, state=state
+            )
+        assert len(house.controls) == 1 and (await adapter.read(lamp))["on"] is False
+        house.readings[0].update(code=-1, value=True)
         with pytest.raises(ValueError):
-            await a.write(d, "on", False)
-
-
-def test_miloco_property_errors_are_not_values():
-    assert MilocoAdapter.values({"properties": [{"iid": "prop.2.1", "value": False, "code": -1}]}) == {}
+            await adapter.read(lamp)
+    finally:
+        house.close()

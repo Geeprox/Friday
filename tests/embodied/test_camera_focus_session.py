@@ -24,7 +24,6 @@ def camera(voice, monkeypatch):
     h.camera_session = "source-a"
     h.ensure_voice = Mock()
     h.refresh_voice = Mock()
-    h.curtain.close = AsyncMock()
     h.visible_tracks = {7}
     return voice
 

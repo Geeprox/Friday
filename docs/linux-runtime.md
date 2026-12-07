@@ -59,14 +59,9 @@ Linux 手部模型同时估计 21 个三维关节。二维手型未命中或仅�
 
 ### 官方 SDK 的固定输入
 
-当前旧版摄像头适配对应 [Miloco v2026.9.11 发行包](https://github.com/XiaoMi/xiaomi-miloco/releases/tag/v2026.9.11)，不能用另一个版本的库冒充通过校验：
+Linux amd64 容器默认使用 Miloco 2026.10.16。构建时可选的私有 wheel 和首次启动下载共用 [SDK 锁](../docker/camera-sdk-lock.json)，其中记录官方归档、wheel 和许可证的摘要。SDK 会安装到私有卷的 `data/camera-sdk/2026.10.16/`。[小米官方发行包](https://github.com/XiaoMi/xiaomi-miloco/releases/tag/v2026.10.16)
 
-- 包：`miloco-linux-x86_64-2026.9.11.tar.gz`
-- 整包 SHA-256：`f73065a839f1343a9ff698b3fa2de8b228a992e71aab8227dc9a84e28e97d6ee`
-- MIoT wheel：`miloco_miot-2026.9.11-py3-none-manylinux_2_28_x86_64.whl`
-- wheel SHA-256：`146fc1b51f6434a78e467fff46e9e4e8c5548d38f37378124f5013f41188a6eb`
-
-由操作者按官方授权安装匹配 wheel 到 `data/embodied/runtime`。旧版有界媒体适配另检查 `data/miloco-venv`；Python 3.12、Miloco 2026.9.11 分发元数据及每个 SDK 文件必须匹配 `homeplane/native_media_sdk_linux.json`，实际媒体调用仍受原所有权与生命周期约束。本次只验证固定包内容和合成 SDK，未启动官方后台。较新的插件式 Miloco 安装见[部署说明](deployment.md)，不是上述旧适配的自动兼容替代品。
+旧版有界媒体适配另行使用 `data/miloco-venv`。其 Python 3.12、Miloco 2026.9.11 分发元数据及文件摘要须匹配 [Linux 原生媒体清单](../homeplane/native_media_sdk_linux.json)。这套校验和摄像头所有权约束继续适用于使用该适配器的部署。米家插件安装见[部署说明](deployment.md)。
 
 Linux 视频默认 CPU 解码。旧配置的 `camera_interface=en0` 等字段须移除，改由 Linux 系统路由选择接口；指定不支持的覆盖会明确拒绝。云台库不匹配时不会中断视频，但方向控制会明确拒绝。Linux 的函数地址由固定 ELF 调用链单独核对，并检查完整 SHA-256、ELF 架构及加载后的代码字节，见 [Linux 云台 ABI 证据](linux-motor-abi.md)。
 
@@ -183,7 +178,7 @@ ONNX、声音、KTV 和 Linux 运行时回归 49 项通过；转发器、fortify
 
 ### 容器首次启动 SDK 安装
 
-`docker/camera_sdk.py` 在不可变基础解释器中运行，按 `docker/camera-sdk-lock.json` 固定 v2026.9.11 的官方 HTTPS 地址、69 MB 发行包摘要及 wheel 摘要。只读取归档内指定的普通 wheel 文件，拒绝路径穿越和链接，不执行下载来的安装脚本。安装使用容器 uid 1000，在私有卷加排他锁，经完整校验后原子提交；应用进程随后使用该环境，并复用镜像内固定的第三方依赖。启动失败不启动应用或连接设备。
+`docker/camera_sdk.py` 在不可变基础解释器中运行，按 `docker/camera-sdk-lock.json` 固定 v2026.10.16 的官方 HTTPS 地址、发行包摘要及 wheel 摘要。只读取归档内指定的普通 wheel 文件，拒绝路径穿越和链接，不执行下载来的安装脚本。安装使用容器 uid 1000，在私有卷加排他锁，经完整校验后原子提交；应用进程随后使用该环境，并复用镜像内固定的第三方依赖。启动失败不启动应用或连接设备。
 
 缓存保留 wheel、原始 LICENSE.md、非商业及授权边界 NOTICE.txt 和安装清单；重启复核安装文件、解释器和环境路径，不只看成功标记。`FRIDAY_CAMERA_SDK=disabled` 用于显式跳过安装的隔离检查。新镜像的普通首次启动无需操作者准备 SDK 文件，账号、模型、HA 配置和原有权限仍按各自入口配置。安装验收与真实摄像头连接、识别和云台动作分别报告。原家庭服务不由构建或 CI 更新。
 

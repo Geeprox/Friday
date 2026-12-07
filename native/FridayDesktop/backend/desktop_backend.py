@@ -1,24 +1,13 @@
-"""Friday desktop service: existing Console over explicit real read-only ingress.
-
-No Simulator fallback, credential export, new grant, device control or runtime bootstrap.
-Only the current saved grant can renew its access token at the configured HA token endpoint.
-The login agent owns persistent mode. Compatibility callers may still use stdin EOF.
-"""
+"""Friday 桌面服务。通过本机 Miloco 读写当前米家家庭。"""
 import argparse
-import contextvars
 import asyncio
-import functools
 import json
-import math
 import os
 import re
 import sqlite3
 import stat
 import sys
-import time
 from pathlib import Path
-from types import SimpleNamespace
-from urllib.parse import parse_qs
 
 PRODUCT = Path(__file__).resolve().parent.parent / 'product'
 if not PRODUCT.exists():
@@ -34,19 +23,17 @@ import httpx
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, HTMLResponse, FileResponse, RedirectResponse
 from homeplane.arl import ARLRuntime
-from homeplane.ha import HAReadOnlyAdapter
+from homeplane.miloco_devices import MilocoDevices
+from homeplane.miloco_home import MilocoHome
+from homeplane.onboarding import miloco_authorization
 from homeplane.ktv_game_api import OWNER_PREFIX, accepts_owner_operation, create_router as ktv_owner_router
-from homeplane.settings import SettingsConfig, SettingsService
-from friday.home import Credentials
+from homeplane.settings import SettingsService
 
 from homeplane.runtime_log import RuntimeLog, SafeServerHandler, asgi_observed, observe
 
 CONFIG = Path(os.environ.get('FRIDAY_SETTINGS', BASE / 'data/homeplane/settings.json'))
-CREDENTIAL = BASE / 'data/credentials/home-assistant.json'
-NEW_CREDENTIAL = BASE / 'data/desktop/credentials/home-assistant.json'
 STATE = BASE / 'data/desktop'
 ORIGIN = 'http://127.0.0.1:8740'
-_device_control = contextvars.ContextVar('friday_desktop_embodied_control',default=False)
 READ_ONLY_PREPARATION_PATHS = frozenset({
     '/api/query', '/api/actions/plan', '/api/actions/dry-run',
     '/api/rules/core/plans', '/api/rules/core/plans/trial',
@@ -66,7 +53,7 @@ READ_ONLY_REQUEST_BYTES = {'/api/rules/core/plans': 16384}
 PEOPLE_WRITE_PATHS = frozenset('/api/people/' + name for name in (
     'name', 'merge', 'split', 'correct', 'undo', 'voice-review', 'live/register', 'live/forget', 'live/name-candidate',
     'live/candidate-group','live/candidate-group/undo'))
-HELD_GET_PATHS = frozenset({'/api/settings/ha/discover', '/api/settings/miloco/models'})
+HELD_GET_PATHS = frozenset({'/api/settings/miloco/models'})
 HELD_GET_PREFIXES = ('/api/archive/media/', '/api/home/recordings/media/', '/api/family-media/originals/',
                      '/api/family-media/photos/content/')
 
@@ -75,238 +62,55 @@ CONNECTION_PHASES = frozenset({'configuration', 'saved_login', 'home_read', 'wor
 
 
 class RealHomeFailure(RuntimeError):
-    def __init__(self, code, http_reads, phase='home_read'):
-        self.http_reads = http_reads
+    def __init__(self, code, phase='home_read'):
         self.connection_phase = phase if phase in CONNECTION_PHASES else 'home_read'
         super().__init__(code)
 
 
-def config():
-    if CONFIG.is_symlink() or CONFIG.stat().st_size > 16384:
-        raise ValueError('invalid_config')
-    return SettingsConfig.model_validate(json.loads(CONFIG.read_text()).get('config', {}))
-
-
-def credentials(settings, client):
-    saved = Credentials(SimpleNamespace(ha_url=settings.ha_url,
-                                        ha_token_env='FRIDAY_NO_ENV_CREDENTIALS'), client)
-    saved.path = NEW_CREDENTIAL if NEW_CREDENTIAL.exists() else CREDENTIAL
-    return saved
-
-
-def saved_authorization(settings):
-    """One bounded, private projection for native and embedded Settings consumers.
-
-    Presence is not current server acceptance. Never expose file names, token
-    values or private exception text; this function does no refresh or network IO.
-    """
-    saved = credentials(settings, None)
-    try:
-        generation = SameGrantRenewal.generation(saved.path)
-        value = json.loads(saved.path.read_text())
-        if generation != SameGrantRenewal.generation(saved.path) or not isinstance(value, dict):
-            return False, 'unavailable'
-        if value.get('ha_url') != settings.ha_url:
-            return False, 'unavailable'
-        expiry = value.get('expires_at')
-        if (not isinstance(value.get('access_token'), str) or not value['access_token']
-                or type(expiry) not in {int, float} or not math.isfinite(expiry)):
-            return False, 'unavailable'
-        if expiry < time.time() + 60 and not all(
-                isinstance(value.get(key), str) and value[key] for key in ('refresh_token', 'client_id')):
-            return False, 'login_required'
-        return True, 'saved_record_available'
-    except FileNotFoundError:
-        return False, 'login_required'
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False, 'unavailable'
+def home_settings():
+    return SettingsService(CONFIG, token_path=BASE / 'data/miloco/config.json')
 
 
 def connection_configuration():
     try:
-        settings = config()
-        available, authorization = saved_authorization(settings)
-        return {'configurationAvailable': bool(settings.ha_url),
-                'credentialAvailable': available,
-                'authorizationState': authorization,
-                'authorizationRevision': authorization_revision(),
-                'networkHost': httpx.URL(settings.ha_url).host if settings.ha_url else None,
-                'networkPort': httpx.URL(settings.ha_url).port or (443 if settings.ha_url and settings.ha_url.startswith('https:') else 80)}
-    except (OSError, ValueError, KeyError, TypeError):
+        settings = home_settings()
+        available, authorization, revision = miloco_authorization(settings)
+        endpoint = httpx.URL(settings.miloco_origin)
+        return {'configurationAvailable': True, 'credentialAvailable': available,
+                'authorizationState': authorization, 'authorizationRevision': revision,
+                'networkHost': endpoint.host, 'networkPort': endpoint.port or (443 if endpoint.scheme == 'https' else 80)}
+    except (OSError, ValueError, TypeError):
         return {'configurationAvailable': False, 'credentialAvailable': False,
-                'authorizationState': 'configuration_required',
-                'networkHost': None, 'networkPort': 80}
-
-
-def authorization_revision():
-    """Change hint only; the real provider read still validates authorization."""
-    try:
-        if NEW_CREDENTIAL.is_symlink():
-            return None
-        info = NEW_CREDENTIAL.stat()
-        return f'{info.st_mtime_ns:x}-{info.st_ino:x}'
-    except OSError:
-        return None
+                'authorizationState': 'configuration_required', 'authorizationRevision': None,
+                'networkHost': None, 'networkPort': 1810}
 
 
 def failure_code(error):
-    if isinstance(error, RuntimeError) and str(error) in {
-            'ha_authorization_rejected', 'ha_unreachable', 'ha_read_timeout',
-            'ha_http_error', 'ha_configuration_or_protocol_error'}:
+    if str(error) in {'miloco_invalid_credentials', 'miloco_authorization_required',
+                      'miloco_scope_changed', 'miloco_unavailable'}:
         return str(error)
-    if isinstance(error, httpx.HTTPStatusError):
-        return 'ha_authorization_rejected' if error.response.status_code in {401, 403} else 'ha_http_error'
-    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
-        return 'ha_read_timeout'
-    if isinstance(error, (OSError, httpx.RequestError)):
-        return 'ha_unreachable'
-    return 'ha_configuration_or_protocol_error'
+    if isinstance(error, (TimeoutError, OSError, httpx.RequestError)):
+        return 'miloco_unavailable'
+    return 'miloco_configuration_or_protocol_error'
 
 
-class SameGrantRenewal:
-    """Renew only the current saved grant; suppress failed refresh bursts."""
-    def __init__(self):
-        self.lock = asyncio.Lock()
-        self.failure = None
-        self.active_generation = None
-        self.refresh_attempted = False
-        self.refresh_suppressed = False
-
-    @staticmethod
-    def generation(path):
-        info = path.stat()
-        if path.is_symlink() or info.st_size > 16384 or info.st_mode & 0o077:
-            raise ValueError('invalid_saved_credential')
-        return (str(path.absolute()), info.st_ino, info.st_mtime_ns, info.st_size)
-
-    @observe('ha.auth', upstream='ha')
-    async def token(self, saved):
-        async with self.lock:
-            generation = self.generation(saved.path)
-            self.active_generation = generation
-            self.refresh_suppressed = False
-            if self.failure and self.failure[0] == generation:
-                _, code, retry_at = self.failure
-                if retry_at is None or time.monotonic() < retry_at:
-                    self.refresh_suppressed = True
-                    raise RuntimeError(code)
-            value = json.loads(saved.path.read_text())
-            expiry = value.get('expires_at')
-            if type(expiry) not in {int, float} or not math.isfinite(expiry):
-                raise ValueError('invalid_saved_credential_expiry')
-            if expiry < time.time()+60 and not (value.get('refresh_token') and value.get('client_id')):
-                self.failure = (generation, 'ha_authorization_rejected', None)
-                raise RuntimeError('ha_authorization_rejected')
-            try:
-                token = await saved.token(allow_refresh=True)
-                if not isinstance(token, str) or not token:
-                    raise ValueError('invalid_saved_token')
-            except httpx.HTTPStatusError as error:
-                rejected = error.response.status_code in {400, 401, 403}
-                code = 'ha_authorization_rejected' if rejected else 'ha_http_error'
-                self.failure = (generation, code, None if rejected else time.monotonic()+60)
-                raise RuntimeError(code) from None
-            except (httpx.RequestError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
-                code = failure_code(error)
-                self.failure = (generation, code, time.monotonic()+60)
-                raise RuntimeError(code) from None
-            self.failure = None
-            return token
-
-
-@observe('ha.connect', upstream='ha')
-async def real_adapter(renewal=None):
-    device_control=_device_control.get()
-    settings = config()
-    if not settings.ha_url:
-        raise ValueError('ha_not_configured')
-    client = httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False)
-    renewal = renewal or SameGrantRenewal()
-    saved = credentials(settings, client)
-    reads = []
-    refresh_url = httpx.URL(settings.ha_url.rstrip('/')+'/auth/token')
-    async def only_read_or_renew(request):
-        if request.method == 'GET':
-            return
-        if device_control and request.method=='POST':
-            permitted={'/api/services/light/turn_on','/api/services/light/turn_off','/api/services/switch/turn_on','/api/services/switch/turn_off','/api/services/cover/set_cover_position','/api/services/cover/open_cover','/api/services/cover/close_cover','/api/services/climate/set_hvac_mode','/api/services/climate/set_temperature',
-                       '/api/services/fan/turn_on','/api/services/fan/turn_off','/api/services/fan/set_percentage',
-                       '/api/services/lock/lock','/api/services/lock/unlock','/api/services/number/set_value','/api/services/select/select_option',
-                       '/api/services/climate/set_fan_mode','/api/services/climate/turn_on','/api/services/climate/turn_off',
-                       '/api/services/cover/stop_cover','/api/services/cover/set_cover_tilt_position',
-                       '/api/services/media_player/turn_on','/api/services/media_player/turn_off',
-                       '/api/services/media_player/volume_set','/api/services/media_player/volume_mute',
-                       '/api/services/media_player/media_play','/api/services/media_player/media_pause'}
-            if request.url.path in permitted and str(request.url).startswith(settings.ha_url.rstrip('/')+'/api/services/') and len(request.content)<=4096:
-                payload=json.loads(request.content)
-                if isinstance(payload,dict) and isinstance(payload.get('entity_id'),str):return
-        if (request.method != 'POST' or request.url != refresh_url
-                or request.headers.get('content-type') != 'application/x-www-form-urlencoded'
-                or len(request.content) > 16384):
-            raise ValueError('grant_or_external_write_forbidden')
-        form = parse_qs(request.content.decode(), strict_parsing=True, keep_blank_values=True)
-        current = json.loads(saved.path.read_text())
-        if (set(form) != {'grant_type', 'refresh_token', 'client_id'}
-                or form['grant_type'] != ['refresh_token']
-                or any(len(values) != 1 or not values[0] for values in form.values())
-                or form['refresh_token'] != [current.get('refresh_token')]
-                or form['client_id'] != [current.get('client_id')]
-                or renewal.active_generation != renewal.generation(saved.path)):
-            raise ValueError('grant_or_external_write_forbidden')
-        renewal.refresh_attempted = True
-        request.extensions['friday_credential_generation'] = renewal.active_generation
-    async def record(response):
-        reads.append({'resource': response.request.url.path if response.request.url.path in {'/api/states', '/api/services', refresh_url.path} else 'other',
-                      'status': response.status_code, 'method': response.request.method})
-        if response.request.method == 'POST' and response.request.url == refresh_url and 200 <= response.status_code < 300:
-            if response.status_code != 200:
-                raise ValueError('invalid_refresh_response')
-            await response.aread()
-            if len(response.content) > 16384:
-                raise ValueError('invalid_refresh_response')
-            value = response.json()
-            if (not isinstance(value, dict)
-                    or set(value)-{'access_token', 'refresh_token', 'token_type', 'expires_in'}
-                    or not isinstance(value.get('access_token'), str) or not value['access_token']
-                    or type(value.get('expires_in')) is not int or not 60 < value['expires_in'] <= 86400
-                    or not isinstance(value.get('token_type', 'Bearer'), str)
-                    or value.get('token_type', 'Bearer').lower() != 'bearer'
-                    or ('refresh_token' in value and (not isinstance(value['refresh_token'], str) or not value['refresh_token']))
-                    or response.request.extensions['friday_credential_generation'] != renewal.generation(saved.path)):
-                raise ValueError('invalid_refresh_response')
-    client.event_hooks = {'request': [only_read_or_renew], 'response': [record]}
-    phase = 'saved_login'
+@observe('miloco.connect', upstream='miloco')
+async def real_adapter():
+    settings = home_settings()
+    adapter = MilocoHome(MilocoDevices(settings))
     try:
-        if not saved.connected():
-            raise ValueError('ha_credentials_unavailable')
-        token = await renewal.token(saved)
-        if not isinstance(token, str) or not token:
-            raise ValueError('invalid_saved_token')
-        phase = 'home_read'
-        instance = settings.ha_instance
-        if not instance:
-            import hashlib
-            instance = 'configured-' + hashlib.sha256(settings.ha_url.encode()).hexdigest()[:16]
-        adapter = HAReadOnlyAdapter(settings.ha_url, token, instance, client=client,
-                                   token_provider=functools.partial(renewal.token, saved))
-        adapter._owned_client = True
-        async with asyncio.timeout(15):
-            snapshot = await adapter.snapshot()
-        adapter._desktop_http_reads = reads
-        if snapshot.mode != 'ha-read-only' or adapter.health()['transport'] != 'online':
-            failure = 'ha_authorization_rejected' if any(item['status'] in {401, 403} for item in reads) else 'ha_unreachable'
-            raise RealHomeFailure(failure, reads)
-        return settings, adapter, snapshot
-    except BaseException as error:
-        await client.aclose()
-        if not isinstance(error, (RealHomeFailure, asyncio.CancelledError)):
-            raise RealHomeFailure(failure_code(error), reads, phase=phase) from None
-        raise
+        snapshot = await adapter.snapshot()
+    except Exception as error:
+        await adapter.close()
+        code = failure_code(error)
+        phase = 'saved_login' if code == 'miloco_invalid_credentials' else 'home_read'
+        raise RealHomeFailure(code, phase) from None
+    return settings.config, adapter, snapshot
 
 
 def arl_runtime():
     try:
-        location = config().arl_home
+        location = home_settings().config.arl_home
     except (OSError, ValueError, KeyError, TypeError):
         location = None
     return ARLRuntime(lambda: Path(location) if location else USER_SUPPORT / 'ARL',
@@ -450,18 +254,6 @@ class DesktopService:
         self._cleanup_task = None
         self._cleanup_state = 'idle'
         self.provider_reads = []
-        self.renewal = SameGrantRenewal()
-        try:
-            previous = json.loads((BASE / 'READ-ONLY-HA-STATUS.json').read_text())
-            if (not NEW_CREDENTIAL.exists()
-                    and previous['credentialMtimeNS'] == CREDENTIAL.stat().st_mtime_ns
-                    and previous['configMtimeNS'] == CONFIG.stat().st_mtime_ns
-                    and previous['failure'] == 'ha_authorization_rejected'):
-                self.connection = 'failed'
-                self.failure = previous['failure']
-                self.failure_evidence = previous['evidence']
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
         self.entity_count = 0
         self.gate = asyncio.Lock()
         self.arl_runtime = arl_runtime()
@@ -481,18 +273,10 @@ class DesktopService:
         self.metadata.add_api_route('/desktop/setup/assets/{name}', self.setup_asset, methods=['GET'])
         self.metadata.add_api_route('/api/settings/setup', self.setup_status, methods=['GET'])
         self.metadata.add_api_route('/api/settings/setup', self.setup_save, methods=['POST'])
-        self.metadata.add_api_route('/api/settings/ha/discover', self.setup_discover, methods=['GET'])
         self.metadata.add_api_route('/api/settings/camera/probe', self.setup_camera_probe, methods=['POST'])
-        from homeplane.discovery import HADiscovery
-        self.setup_discovery = HADiscovery()
         self.metadata.add_api_route('/api/diagnostics/runtime', self.runtime_diagnostics, methods=['GET'])
-        from homeplane import ha_setup
-        ha_setup.CREDENTIAL_PATH = NEW_CREDENTIAL
-        self.metadata.add_api_route('/api/settings/ha/status', self.authorization_status, methods=['GET'])
-        ha_setup.install_oauth(self.metadata, CONFIG)
-        self.authorization_paths = {'/api/settings/ha/connect', '/api/settings/ha/status',
-                                    '/api/settings/setup', '/api/settings/ha/discover',
-                                    '/api/settings/camera/probe', ha_setup.CALLBACK}
+        self.metadata.add_api_route('/api/settings/miloco/status', self.authorization_status, methods=['GET'])
+        self.authorization_paths = {'/api/settings/miloco/status', '/api/settings/setup', '/api/settings/camera/probe'}
         self.runtime_log.record('service.construct', 'result')
 
     async def setup_page(self):
@@ -507,20 +291,20 @@ class DesktopService:
         return FileResponse(Path(onboarding.__file__).with_name('static') / name, headers={'Cache-Control': 'no-store'})
 
     def setup_settings(self):
-        return SettingsService(CONFIG, token_path=BASE / 'data/miloco/config.json')
+        return home_settings()
 
     async def setup_status(self):
         from homeplane.onboarding import setup_report
         settings = self.setup_settings()
-        health = {'transport': 'offline'}
+        health = {'mode': 'miloco', 'transport': 'offline'}
         camera = False
         if self.inner:
             health = self.inner.state.home_experience.connection_health()
-            if getattr(self.inner.state.core.adapter, 'url', None) != (settings.config.ha_url or '').rstrip('/'):
-                health = {'transport': 'configuration_changed'}
+            if getattr(self.inner.state.core.adapter, 'url', None) != settings.miloco_origin:
+                health = {**health, 'transport': 'configuration_changed'}
             camera = self.inner.state.embodied.configured()
         return JSONResponse(setup_report(settings, health, camera_configured=camera, desktop=True,
-                            control_enabled=bool(self.inner and self.inner.state.core.actions.policy_report()['enabled'])),
+                            control_enabled=bool(self.adapter and self.adapter.grants())),
                             headers={'Cache-Control': 'no-store'})
 
     async def setup_save(self, request: Request):
@@ -542,9 +326,6 @@ class DesktopService:
         except (ValueError, OSError):
             return JSONResponse({'code': 'setup_configuration_invalid'}, status_code=400)
         return await self.setup_status()
-
-    async def setup_discover(self):
-        return await self.setup_discovery.discover()
 
     async def setup_camera_probe(self):
         return await self.setup_settings().probe_camera()
@@ -589,14 +370,15 @@ class DesktopService:
 
     async def authorization_status(self):
         facts = connection_configuration()
+        phase = self.failure_evidence.get("phase") if isinstance(self.failure_evidence, dict) else None
         return JSONResponse({
             'configured': facts['configurationAvailable'],
             'credential_available': facts['credentialAvailable'],
             'authorization_state': facts['authorizationState'],
             'home_readable': self.inner is not None and self.connection_failure() is None and self.connection == 'connected',
-            'connection_phase': self.failure_evidence.get('phase') if isinstance(self.failure_evidence, dict) and self.failure_evidence.get('phase') in CONNECTION_PHASES else None,
+            'connection_phase': phase if isinstance(phase, str) and phase in CONNECTION_PHASES else None,
             'server_acceptance': 'unavailable' if (
-                self.connection_failure() or self.failure) == 'ha_authorization_rejected' else (
+                self.connection_failure() or self.failure) == 'miloco_authorization_required' else (
                     'not_checked' if self.inner is None else 'previously_observed'),
             'source_activation': 'explicit_required', 'device_writes': 'disabled',
         }, headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
@@ -605,57 +387,21 @@ class DesktopService:
         return JSONResponse(self.runtime_log.export(), headers={'Cache-Control':'no-store'})
 
     async def authorization_page(self):
-        current_failure = self.connection_failure() or self.failure
-        evidence = self.failure_evidence if isinstance(self.failure_evidence, dict) else {}
-        reads = evidence.get('httpReads', [])
-        recorded_rejection = isinstance(reads, list) and any(
-            isinstance(row, dict) and type(row.get('status')) is int
-            and row['status'] in {401, 403} for row in reads[-16:])
-        if current_failure == 'ha_authorization_rejected':
-            description = ('Home Assistant 拒绝了现有授权。请重新登录并确认授权；尚不能断定 token 过期。'
-                           if recorded_rejection else
-                           '当前家庭授权暂不可用。请重新登录并确认 Friday 的连接授权；尚不能断定 token 过期。')
-        elif evidence.get('phase') in {'workspace', 'startup'}:
-            description = '家庭读取之后，本机工作区准备未完成。重新登录通常不能解决此问题；请重试连接或查看本机诊断。'
-        elif evidence.get('phase') == 'saved_login':
-            description = '本机保存的登录记录暂不可用。请重新登录并确认授权；已有记录保留，不会自动删除。'
-        elif current_failure in {'ha_unreachable', 'ha_read_timeout'}:
-            description = '家庭网关暂时无法读取。请核对网络后重试；连接失败不代表需要重新登录。'
-        else:
-            description = '请在已配置的 Home Assistant 中登录并确认 Friday 的连接授权。'
-        page = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<title>Friday · 连接已有家庭</title>
-<style>body{font:16px -apple-system,BlinkMacSystemFont,sans-serif;max-width:680px;margin:64px auto;padding:24px;line-height:1.7}button{font:inherit;padding:10px 18px}p{color:#555}</style>
-<h1>Friday · 连接已有家庭</h1>
-<p>__AUTHORIZATION_DESCRIPTION__</p>
-<p>下面的按钮会打开你已配置的 Home Assistant 登录与授权页面。由你亲自确认后，原有程序才交换授权，并将其存到本机新的 0600 私密文件。旧配置和旧凭据保留；不在聊天中提交密钥。</p>
-<p>Friday 只读家庭状态和设备清单。已配置的同一 grant 可在正常到期窗口由原有程序有界续期 access token，不增加授权范围。游戏库的摄像头、语音和家居控制按本机配置与当前授权启用；其余设备写入仍关闭。</p>
-<button id="retry">重新读取家庭</button> <button id="login">在 Home Assistant 中登录并授权</button><p id="result" role="status"></p>
-<p><a href="/api/diagnostics/runtime">查看本机安全诊断</a></p>
-<p>授权完成后回到 Friday 应用，点击“连接已有家庭”；若出现 Friday 本地网络权限弹窗，由你确认。</p>
-<script>document.getElementById('retry').onclick=async()=>{const b=document.getElementById('retry');b.disabled=true;try{const r=await fetch('/desktop/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const v=await r.json();document.getElementById('result').textContent=v.homeReadable?'家庭只读连接已恢复，可以回到 Friday。':'家庭尚未可读，请核对连接状态或查看诊断。';}catch(e){document.getElementById('result').textContent='本机连接请求未完成，请稍后重试。';}finally{b.disabled=false;}};document.getElementById('login').onclick=async()=>{const b=document.getElementById('login');b.disabled=true;try{const r=await fetch('/api/settings/ha/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const v=await r.json();if(!r.ok||!v.authorization_url)throw Error();location.assign(v.authorization_url);}catch(e){document.getElementById('result').textContent='无法开始授权；旧凭据未删除。请检查已有家庭配置。';b.disabled=false;}};</script></html>'''
-        return HTMLResponse(page.replace('__AUTHORIZATION_DESCRIPTION__', description),
-                            headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
+        return RedirectResponse('/desktop/setup', status_code=303,
+                                headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
 
     def connection_failure(self):
-        """Project already-observed health; status never probes or renews HA."""
+        """读取已记录的连接结果，不建立新的设备会话。"""
         if self.inner is None:
             return None
         try:
             health = self.adapter.health()
-            if not isinstance(health, dict) or health.get('mode') != 'ha-read-only':
-                return 'ha_configuration_or_protocol_error'
-            if (type(health.get('authentication_available')) is not bool
-                    or type(health.get('observation_gap')) is not bool):
-                return 'ha_configuration_or_protocol_error'
-            if health.get('authentication_available') is False:
-                return 'ha_authorization_rejected'
+            if health.get('mode') != 'miloco':
+                return 'miloco_configuration_or_protocol_error'
             if health.get('transport') != 'online':
-                return 'ha_unreachable'
-            if health.get('observation_gap') is True:
-                return 'subscription_disconnected'
-        except Exception:
-            return 'ha_configuration_or_protocol_error'
+                return health.get('failure') or 'miloco_unavailable'
+        except (ValueError, AttributeError, KeyError):
+            return 'miloco_configuration_or_protocol_error'
         return None
 
     async def status(self):
@@ -668,13 +414,13 @@ class DesktopService:
             self._last_health_result = health_result
             self.runtime_log.record('desktop.health', 'result',
                                     result='unavailable' if failure else 'ok',
-                                    code=failure or 'none', upstream='ha' if self.inner else 'local')
+                                    code=failure or 'none', upstream='miloco' if self.inner else 'local')
         return {**facts, 'service': 'running', 'connection': connection,
-                'failure': failure, 'source': 'ha-read-only' if self.inner else 'not_connected',
+                'failure': failure, 'source': 'miloco' if self.inner else 'not_connected',
                 'failureEvidence': self.failure_evidence,
                 'homeReadable': self.inner is not None and not observed_failure and self.connection == 'connected',
                 'providerReads': self.provider_reads,
-                'entityCount': self.entity_count, 'deviceWrites': 'scoped' if self.inner and self.inner.state.core.actions.policy_report()['enabled'] else 'disabled',
+                'entityCount': self.entity_count, 'deviceWrites': 'scoped' if self.adapter and self.adapter.grants() else 'disabled',
                 'arl': self.arl, 'simulated': False, 'pid': os.getpid(),
                 'lifetime': 'persistent' if self.persistent else 'parent'}
 
@@ -684,17 +430,13 @@ class DesktopService:
             await asyncio.sleep(3)
             self.arl = await arl_status(self.arl_runtime)
 
-    @observe('desktop.connect', upstream='ha')
+    @observe('desktop.connect', upstream='miloco')
     async def connect(self):
         (STATE / 'connection-paused').unlink(missing_ok=True)
         return await self._connect()
 
     async def restore_home(self):
-        """Restore saved intent without a UI; failed authentication waits for change.
-
-        Existing HA streams own their reconnect. Never churn camera sessions or
-        replay commands to recover an upstream transport gap.
-        """
+        """根据现有授权恢复米家读取。账号拒绝后等待本机凭据变化。"""
         attempt = 0
         rejected_revision = None
         while True:
@@ -709,7 +451,7 @@ class DesktopService:
                     raise
                 except Exception:
                     self.runtime_log.record('desktop.health', 'result', result='unavailable', code='service_unavailable')
-                if self.failure == 'ha_authorization_rejected':
+                if self.failure in {'miloco_authorization_required', 'miloco_invalid_credentials'}:
                     rejected_revision = revision
                 attempt = 0 if self.inner is not None else min(attempt + 1, 6)
             await asyncio.sleep(min(60, 2 ** attempt) if attempt else 5)
@@ -719,7 +461,7 @@ class DesktopService:
             return JSONResponse({'code': 'connection_in_progress'}, status_code=409)
         async with self.gate:
             if self.inner is not None:
-                selected_url = (self.setup_settings().config.ha_url or '').rstrip('/')
+                selected_url = self.setup_settings().miloco_origin
                 current_url = getattr(self.adapter, 'url', None)
                 if self.connection_failure() is None and current_url == selected_url:
                     return await self.status()
@@ -735,23 +477,18 @@ class DesktopService:
             self.connection, self.failure = 'connecting', None
             self.failure_evidence = None
             self.provider_reads = []
-            self.renewal.refresh_attempted = False
             adapter = lifespan = people = None
             phase = 'configuration'
             lifespan_entered = False
             try:
                 from homeplane.embodied.service import EmbodiedService
                 integration=EmbodiedService()
-                # Household control is independent from optional camera/ML setup.
-                controls=(Path(os.environ['FRIDAY_EMBODIED_DATA'])/'private/action-authority.json').is_file()
-                grant_context=_device_control.set(controls)
-                try:settings, adapter, snapshot = await real_adapter(self.renewal)
-                finally:_device_control.reset(grant_context)
+                settings, adapter, snapshot = await real_adapter()
                 phase = 'workspace'
                 from homeplane.api import create_app
                 prepare_private_workspace()
                 local_settings = SettingsService(
-                    STATE / 'settings.json', token_path=STATE / 'camera-not-configured.json',
+                    STATE / 'settings.json', token_path=BASE / 'data/miloco/config.json',
                     nas_credential_resolver=self.nas_credential_resolver,
                 )
                 # Keep the saved NAS and camera sources on real-home entry.
@@ -759,14 +496,14 @@ class DesktopService:
                     local_settings.config = settings.model_copy()
                 else:
                     local_settings.config = local_settings.config.model_copy(update={
-                        'ha_url': settings.ha_url, 'ha_instance': settings.ha_instance})
+                        'miloco_url': settings.miloco_url, 'camera_service_url': settings.camera_service_url})
                 def closed_geek(*_args, **_kwargs):
                     raise RuntimeError('desktop_read_only')
                 people = local_people_catalog()
                 from homeplane.intelligence.settings import default_directory
                 inner = create_app(adapter, db_path=STATE / 'traces.sqlite', settings_service=local_settings,
                                    intelligence_directory=default_directory(),
-                                   authority_path=Path(os.environ['FRIDAY_EMBODIED_DATA'])/'private/action-authority.json' if controls else STATE/'no-device-authority.json', geek_launcher=closed_geek,
+                                   geek_launcher=closed_geek,
                                    geek_readonly_directory=Path(os.environ['FRIDAY_EMBODIED_DATA']).parent/'homeplane',
                                    arl_runtime=self.arl_runtime,
                                    arl_planning_authorizer=self.planning_authorizer,
@@ -775,7 +512,7 @@ class DesktopService:
                                    people_catalog=people, file_steward_enabled=True,
                                    family_media_indexed_kinds=('image', 'video', 'audio', 'other'),
                                    nas_credential_resolver=local_settings.resolve_nas_credential,
-                                   console_read_only=not controls, ktv_owner_writes=True,
+                                   console_read_only=True, miloco_owner_writes=True, ktv_owner_writes=True,
                                    runtime_log=self.runtime_log, embodied_service=integration,
                                    background_enabled=self.persistent)
                 lifespan = inner.router.lifespan_context(inner)
@@ -785,7 +522,7 @@ class DesktopService:
                 self.inner, self.lifespan, self.adapter = inner, lifespan, adapter
                 self._cleanup_task, self._cleanup_state = None, 'idle'
                 self.entity_count = len(snapshot.entities)
-                self.provider_reads = getattr(adapter, '_desktop_http_reads', [])
+                self.provider_reads = [{'source': 'miloco', 'operation': 'household_snapshot', 'status': 'received'}]
                 self.connection = 'connected'
             except BaseException as error:
                 if lifespan_entered:
@@ -798,12 +535,8 @@ class DesktopService:
                         await adapter.close()
                 self.inner = self.lifespan = self.adapter = None
                 self.connection, self.failure = 'failed', failure_code(error)
-                self.failure_evidence = {'source': 'cached_credential_failure' if self.renewal.refresh_suppressed else
-                                                   'provider_http' if isinstance(error, RealHomeFailure) else 'domain_or_transport',
-                                         'httpReads': error.http_reads if isinstance(error, RealHomeFailure) else [],
-                                          'phase': error.connection_phase if isinstance(error, RealHomeFailure) else phase,
-                                          'credentialRefreshAttempted': self.renewal.refresh_attempted,
-                                          'credentialRefreshSuppressed': self.renewal.refresh_suppressed}
+                self.failure_evidence = {'source': 'miloco' if isinstance(error, RealHomeFailure) else 'local',
+                                         'phase': error.connection_phase if isinstance(error, RealHomeFailure) else phase}
                 if isinstance(error, asyncio.CancelledError):
                     raise
             return await self.status()
@@ -1059,7 +792,7 @@ class DesktopService:
                 await JSONResponse({'code': 'invalid_local_origin'}, status_code=403)(scope, receive, send)
                 return
             if path == '/' and self.inner is None:
-                await RedirectResponse('/desktop/setup' + ('?ha=failed' if b'ha=failed' in scope.get('query_string', b'') else ''))(scope, receive, send)
+                await RedirectResponse('/desktop/setup')(scope, receive, send)
                 return
             if path.startswith('/desktop/') or path in self.authorization_paths or path == '/api/diagnostics/runtime':
                 if scope['method'] != 'GET' and origin != ORIGIN.encode():
@@ -1075,6 +808,9 @@ class DesktopService:
                     await JSONResponse({'code':'home_not_connected'},status_code=503)(scope,receive,send)
                     return
                 await self.inner(scope,receive,send)
+                return
+            if path.startswith('/api/home/miloco/') and self.inner is not None:
+                await self.inner(scope, receive, send)
                 return
             ktv_prefix = OWNER_PREFIX + '/'
             if path.startswith(ktv_prefix) and accepts_owner_operation(scope['method'], path[len(ktv_prefix):]):
@@ -1156,25 +892,18 @@ class DesktopService:
 
 
 async def probe():
-    renewal = SameGrantRenewal()
     result = {'configuration': connection_configuration(), 'arl': await arl_status(),
-              'credentialValuesExported': False, 'grantRefreshAttempted': False,
-              'deviceControlAttempted': False, 'originalRepositoryWrites': 0}
+              'credentialValuesExported': False, 'deviceControlAttempted': False}
     adapter = None
     try:
-        _, adapter, snapshot = await real_adapter(renewal)
+        _, adapter, snapshot = await real_adapter()
         result['home'] = {'status': 'connected_read_only', 'entityCount': len(snapshot.entities),
-                          'mode': snapshot.mode, 'health': adapter.health(), 'httpReads': adapter._desktop_http_reads}
-        assert snapshot.mode == 'ha-read-only'
+                          'mode': snapshot.mode, 'health': adapter.health()}
     except Exception as error:
-        result['home'] = {'status': 'failed', 'code': failure_code(error), 'simulated': False,
-                          'errorSource': 'provider_http' if isinstance(error, RealHomeFailure) else 'domain_or_transport',
-                          'httpReads': error.http_reads if isinstance(error, RealHomeFailure) else []}
+        result['home'] = {'status': 'failed', 'code': failure_code(error), 'simulated': False}
     finally:
         if adapter is not None:
             await adapter.close()
-        result['grantRefreshAttempted'] = renewal.refresh_attempted
-        result['grantRefreshSuppressed'] = renewal.refresh_suppressed
     print(json.dumps(result))
 
 

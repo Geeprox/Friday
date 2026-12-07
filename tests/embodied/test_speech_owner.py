@@ -6,7 +6,6 @@ import os
 import sys
 import threading
 import time
-from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,97 +14,73 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from homeplane.embodied import airplay, speech, synthesis
-from homeplane.embodied.speech_http import AsyncHA
+from homeplane.embodied import airplay, panel_speech, speech, synthesis
 from homeplane.werewolf_effects import HostEffects
 from homeplane.werewolf_service import Join, WerewolfService
+from tests.test_miloco_devices import Upstream
 from tests.test_werewolf_service import SilentLights
 
 
 @pytest.fixture
-def rig(tmp_path, monkeypatch):
-    config = dict(
-        speech_output="panel",
-        speaker_notify="notify.synthetic",
-        speaker_entity="media_player.synthetic",
-        viewer_host="127.0.0.1",
-        viewer_port=12345,
-    )
-    for module in (speech, synthesis, airplay):
+async def rig(tmp_path, monkeypatch):
+    fixture = Upstream(tmp_path)
+    fixture.spec["action.7.1"].update(type_name="play-text", service_type_name="intelligent-speaker")
+    fixture.spec["action.7.2"] = {**fixture.spec["action.7.1"], "type_name": "execute-text-directive"}
+    await fixture.grant(await fixture.devices.catalog(), "action.7.1")
+    [choice] = await panel_speech.panels(fixture.devices)
+    config = {"speech_output": "panel", "speaker_miloco": choice["target"]}
+    for module in (speech, synthesis, airplay, panel_speech):
         monkeypatch.setattr(module, "PRIVATE", tmp_path)
+    for module in (speech, airplay):
         monkeypatch.setattr(module, "configuration", lambda: dict(config))
     monkeypatch.setattr(speech, "VOICE_PAUSED", tmp_path / "voice-paused")
     monkeypatch.setattr(synthesis, "DATA", tmp_path)
     monkeypatch.setattr(synthesis, "_SLOTS", threading.BoundedSemaphore(1))
     monkeypatch.setattr(airplay, "_play_lock", asyncio.Lock())
-    session = tmp_path / "ha-session.json"
-    session.write_text(
-        json.dumps(
-            dict(
-                ha_url="http://ha.invalid",
-                client_id="SYNTHETIC",
-                access_token="SYNTHETIC-access",
-                refresh_token="SYNTHETIC-refresh",
-                expires_at=time.time() + 3600,
-            )
-        )
-    )
-    session.chmod(0o600)
-    (tmp_path / "viewer-key").write_text("SYNTHETIC-viewer-key")
     state = SimpleNamespace(
         config=config,
         private=tmp_path,
-        session=session,
+        fixture=fixture,
+        active=fixture.devices,
         calls=[],
         hook=None,
-        states=deque(),
-        synth=0,
-        audio=tmp_path / "SYNTHETIC.m4a",
+        audio=tmp_path / "SYNTHETIC.wav",
     )
 
     async def handle(request):
-        state.calls.append(request)
-        if state.hook:
-            result = await state.hook(request)
-            if result is not None:
-                return result
-        if request.url.path == "/auth/token":
-            return httpx.Response(200, json=dict(access_token="SYNTHETIC-fresh", expires_in=3600))
-        if request.url.path.startswith("/api/states/"):
-            value = state.states.popleft() if state.states else "idle"
-            return httpx.Response(200, json=dict(state=value, attributes=dict(volume_level=0.01)))
-        return httpx.Response(200, json=[])
+        if request.method == "POST":
+            state.calls.append(request)
+            if state.hook:
+                result = await state.hook(request)
+                if result is not None:
+                    return result
+        return await fixture.serve(request)
 
-    transport = httpx.MockTransport(handle)
-
-    def speaker():
-        owner = speech.Speaker()
-        owner.ha.request = Mock(side_effect=AssertionError("speech may not queue synchronous HA work"))
-        owner.ha.asynchronous = AsyncHA(
-            lambda: tmp_path,
-            client_factory=lambda **options: httpx.AsyncClient(transport=transport, **options),
-        )
-        return owner
+    fixture.settings.transport = httpx.MockTransport(handle)
+    state.speaker = lambda: speech.Speaker(lambda: state.active)
 
     async def synth(text, **options):
-        state.synth += 1
         state.audio.write_bytes(b"SYNTHETIC audio")
-        return state.audio, "SYNTHETIC"
+        return state.audio, "fixture"
 
-    state.speaker = speaker
     state.synthesizer = synth
     return state
 
 
 @pytest.mark.asyncio
-async def test_notify_uses_cancellable_transport_and_never_executor_sends(rig, monkeypatch):
+async def test_panel_dispatches_only_native_granted_play_text(rig, monkeypatch):
     monkeypatch.setattr(asyncio, "to_thread", Mock(side_effect=AssertionError("unowned thread")))
-    owner = rig.speaker()
-    result = await owner.say("合成主持语句")
+    result = await rig.speaker().say("合成主持语句")
     assert result["status"] == "accepted" and result["physical_audio_verified"] is False
-    assert [r.url.path for r in rig.calls] == ["/api/services/notify/send_message"]
-    assert json.loads(rig.calls[0].content)["entity_id"] == "notify.synthetic"
-    owner.ha.request.assert_not_called()
+    assert json.loads(rig.calls[0].content) == {
+        "type": "call_action",
+        "iid": "action.7.1",
+        "params": ["合成主持语句"],
+    }
+    assert len(rig.calls) == 1
+    rig.fixture.spec["action.7.1"]["type_name"] = "execute-text-directive"
+    assert (await rig.speaker().say("下一句"))["status"] == "unavailable"
+    assert len(rig.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -115,56 +90,20 @@ async def test_expired_scope_never_starts_an_output(rig):
 
 
 @pytest.mark.asyncio
-async def test_revocation_while_waiting_for_transport_lock_cannot_send_later(rig):
-    owner = rig.speaker()
+@pytest.mark.parametrize("change", ["scope", "selection", "owner"])
+async def test_revoked_owner_or_changed_selection_cannot_send_after_discovery(rig, change):
     current = [True]
-    await owner.ha.asynchronous.lock.acquire()
-    try:
-        task = asyncio.create_task(owner.say("合成主持语句", current=lambda: current[0]))
+    async with rig.fixture.devices._catalog_lock:
+        work = asyncio.create_task(rig.speaker().say("合成主持语句", current=lambda: current[0]))
         await asyncio.sleep(0.02)
-        current[0] = False
-        assert (await asyncio.wait_for(task, 1))["status"] == "expired"
-    finally:
-        owner.ha.asynchronous.lock.release()
-    await asyncio.sleep(0.02)
-    assert not rig.calls
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["scope", "selection", "oauth"])
-async def test_no_device_send_after_source_selection_or_login_changes_during_refresh(rig, change):
-    raw = json.loads(rig.session.read_text())
-    raw["expires_at"] = 0
-    rig.session.write_text(json.dumps(raw))
-    before = rig.session.read_bytes()
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def hook(request):
-        if request.url.path == "/auth/token":
-            entered.set()
-            await release.wait()
-
-    rig.hook = hook
-    current = [True]
-    task = asyncio.create_task(rig.speaker().say("合成主持语句", current=lambda: current[0]))
-    try:
-        await asyncio.wait_for(entered.wait(), 1)
         if change == "scope":
             current[0] = False
-        elif change == "selection":
-            rig.config["speaker_notify"] = "notify.other"
-        else:
-            rig.session.write_text(json.dumps({**raw, "access_token": "SYNTHETIC-new-login"}))
-        expected_session = rig.session.read_bytes()
-        release.set()
-        assert (await asyncio.wait_for(task, 1))["status"] == "expired"
-        assert [r.url.path for r in rig.calls] == ["/auth/token"]
-        assert rig.session.read_bytes() == expected_session
-        if change != "oauth":
-            assert expected_session == before
-    finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
+        if change == "selection":
+            rig.config["speaker_miloco"] = {**rig.config["speaker_miloco"], "did": "other"}
+        if change == "owner":
+            rig.active = None
+    assert (await asyncio.wait_for(work, 1))["status"] == "expired"
+    assert not rig.calls
 
 
 @pytest.mark.asyncio
@@ -200,27 +139,54 @@ async def test_cancelled_send_retains_output_slot_until_actual_transport_cleanup
 
 
 @pytest.mark.asyncio
-async def test_oversize_device_response_is_bounded_and_not_reported_as_completed(rig):
-    async def hook(request):
-        return httpx.Response(200, content=b"x" * 262145)
+async def test_partial_device_response_is_not_reported_as_completed(rig):
+    async def broken(request):
+        return httpx.Response(200, json={"code": 0, "data": {}})
 
-    rig.hook = hook
+    rig.hook = broken
     result = await rig.speaker().say("合成主持语句")
-    assert result["status"] == "unconfirmed" and result["error_class"] == "ValueError"
+    assert result["status"] == "unconfirmed"
     assert "http" not in str(result) and "合成主持语句" not in str(result)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy", [True, False])
-async def test_media_rechecks_occupancy_after_tts_and_never_changes_volume(rig, monkeypatch, busy):
-    rig.config["speech_output"] = "media_player"
-    rig.states.extend(["idle", "playing" if busy else "idle", "playing", "idle"])
+async def test_old_notify_and_media_targets_cannot_enable_different_speaker(rig):
+    del rig.config["speaker_miloco"]
+    rig.config["speaker_notify"] = "notify.synthetic"
+    for mode in ("panel", "jbl", "media_player"):
+        rig.config["speech_output"] = mode
+        assert (await rig.speaker().say("合成主持语句"))["status"] == "unavailable"
+    assert not rig.calls
+
+
+@pytest.mark.asyncio
+async def test_local_speech_completion_releases_owned_wav(rig, monkeypatch):
+    rig.config["speech_output"] = "local"
     monkeypatch.setattr(synthesis, "synthesize", rig.synthesizer)
+    monkeypatch.setattr(synthesis, "SPEECH_PLATFORM", "darwin")
+    calls = []
+
+    class Child:
+        reaper = None
+
+        def __init__(self, command, slots):
+            calls.append(command)
+
+        async def start(self):
+            return SimpleNamespace(wait=AsyncMock(return_value=0))
+
+        async def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(synthesis, "LocalChild", Child)
     result = await rig.speaker().say("合成主持语句")
-    assert result["status"] == ("busy" if busy else "accepted")
-    writes = [r.url.path for r in rig.calls if r.method == "POST"]
-    assert writes == ([] if busy else ["/api/services/media_player/play_media"])
-    assert not rig.audio.exists()
+    assert (
+        result["status"] == "accepted"
+        and result["backend_completed"]
+        and not result["physical_audio_verified"]
+    )
+    assert calls == [("/usr/bin/afplay", str(rig.audio)), "closed"] and not rig.audio.exists()
+    assert not rig.calls
 
 
 @pytest.mark.asyncio

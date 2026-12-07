@@ -1,5 +1,6 @@
 """Controlled actions are separate from dry-run/replay contracts."""
 
+import math
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
@@ -60,6 +61,60 @@ DeviceOperation = Literal[
 ]
 
 
+DEVICE_PARAMETER = {
+    "switch.set": "power",
+    "fan.set": "power",
+    "fan.percentage": "percentage",
+    "climate.mode": "hvac_mode",
+    "climate.power": "power",
+    "climate.temperature": "temperature",
+    "climate.fan_mode": "fan_mode",
+    "light.color_temperature": "color_temp_kelvin",
+    "cover.position": "position",
+    "cover.tilt": "tilt_position",
+    "cover.state": "state",
+    "lock.set": "lock",
+    "number.value": "value",
+    "select.option": "option",
+    "media_player.power": "power",
+    "media_player.volume": "volume_level",
+    "media_player.mute": "is_volume_muted",
+    "media_player.playback": "state",
+    "humidifier.power": "power",
+    "humidifier.humidity": "humidity",
+    "humidifier.mode": "mode",
+    "water_heater.power": "power",
+    "water_heater.mode": "operation_mode",
+}
+
+
+def parameter_error(capability, operation, desired):
+    if capability is None:
+        return "unsupported"
+    if operation == "light.set":
+        if "brightness" in desired:
+            if capability.minimum is None or capability.maximum is None:
+                return "unsupported"
+            if not capability.minimum <= desired["brightness"] <= capability.maximum:
+                return "unsupported_parameters"
+        return None
+    value = desired[DEVICE_PARAMETER[operation]]
+    if capability.choices and value not in capability.choices:
+        return "unsupported_parameters"
+    if type(value) in (int, float) and math.isfinite(value):
+        if (
+            capability.minimum is None
+            or capability.maximum is None
+            or not capability.minimum <= value <= capability.maximum
+        ):
+            return "unsupported_parameters"
+        if capability.step:
+            ratio = (value - capability.minimum) / capability.step
+            if not math.isclose(ratio, round(ratio), abs_tol=1e-6):
+                return "unsupported_parameters"
+    return None
+
+
 class DevicePlanRequest(Contract):
     target: str = Field(min_length=1, max_length=256)
     operation: DeviceOperation
@@ -71,33 +126,10 @@ class DevicePlanRequest(Contract):
 
     @model_validator(mode="after")
     def typed_parameters(self):
-        import math
-
         if self.operation == "light.set":
             LightPlanRequest.light_parameters(self.desired)
             return self
-        key = {
-            "switch.set": "power",
-            "fan.set": "power",
-            "fan.percentage": "percentage",
-            "climate.mode": "hvac_mode",
-            "climate.power": "power",
-            "climate.temperature": "temperature",
-            "climate.fan_mode": "fan_mode",
-            "light.color_temperature": "color_temp_kelvin",
-            "cover.position": "position",
-            "cover.tilt": "tilt_position",
-            "cover.state": "state",
-            "lock.set": "lock",
-            "number.value": "value",
-            "select.option": "option",
-            "media_player.power": "power",
-            "media_player.volume": "volume_level",
-            "media_player.mute": "is_volume_muted",
-            "media_player.playback": "state",
-            "humidifier.power":"power", "humidifier.humidity":"humidity", "humidifier.mode":"mode",
-            "water_heater.power":"power", "water_heater.mode":"operation_mode",
-        }[self.operation]
+        key = DEVICE_PARAMETER[self.operation]
         if set(self.desired) != {key}:
             raise ValueError("unsupported_parameters")
         value = self.desired[key]
@@ -180,7 +212,7 @@ class LightExecutionTrace(Contract):
         "planned", "rejected", "expired", "sent", "accepted", "reported_match", "failed", "unknown_outcome"
     ]
     code: str
-    route: Literal["ha-scoped-light", "ha-scoped-device"] = "ha-scoped-light"
+    route: Literal["ha-scoped-light", "ha-scoped-device", "miloco-scoped-device", "unavailable"] = "ha-scoped-light"
     reasons: list[str]
     events: list[Event] = Field(default_factory=list)
     real_write_attempted: bool = False

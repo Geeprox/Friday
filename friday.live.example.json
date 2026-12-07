@@ -1,9 +1,8 @@
 {
   "mode": "live",
   "wake_mode": "optional",
-  "backend": "home_assistant",
+  "backend": "miloco",
   "whole_home": true,
-  "ha_url": "http://homeassistant.local:8123",
   "camera_id": "living-room",
   "camera_did": null,
   "camera_fixed_view": false,

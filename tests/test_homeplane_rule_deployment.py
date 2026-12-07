@@ -236,7 +236,8 @@ async def test_detect_verified_configuration_drift_without_toggling_or_losing_pe
 def test_api_simulator_rule_diff_approval_roundtrip_and_real_source_boundary(tmp_path):
     import httpx
 
-    from homeplane.ha import HAReadOnlyAdapter
+    from homeplane.miloco_home import MilocoHome
+    from tests.test_miloco_home import Household
 
     app = create_app(db_path=tmp_path / "SIMULATED-api.sqlite",settings_path=tmp_path / "SIMULATED-settings.json")
     headers = {"Origin":"http://testserver"}
@@ -264,8 +265,7 @@ def test_api_simulator_rule_diff_approval_roundtrip_and_real_source_boundary(tmp
         assert client.post('/api/rules/plans/rollback',headers=headers,json=ref).json()['status'] == 'rolled_back'
         invalid = client.post('/api/rules/compile',headers=headers,json={**old['rule'],'script':'SIMULATED-secret-do-not-echo'})
         assert invalid.status_code == 422 and 'secret' not in invalid.text
-        app.state.core.adapter = HAReadOnlyAdapter('http://simulated.invalid','SIMULATED-token','SIMULATED-instance',
-            transport=httpx.MockTransport(lambda _: httpx.Response(503)))
+        app.state.core.adapter = MilocoHome(Household())
         assert client.get('/api/rules/managed').json()['available'] is False
         assert client.post('/api/rules/plans/remove-action',headers=headers,json=request).status_code == 403
         assert client.post('/api/rules/plans/rollback',headers=headers,json=ref).status_code == 403

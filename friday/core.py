@@ -259,7 +259,12 @@ class Controller:
             self.recent[key] = now
             self.journal.record("action", "dispatch", obs.event_id, device_id=device.id, action=action)
             result.status, result.reason = "unverified", "dispatch_result_unknown"
-            await self.adapter.write(device, prop, value)
+            if hasattr(self.adapter, "write_current"):
+                await self.adapter.write_current(device, prop, value, request_id=obs.event_id,
+                                                 guard=lambda: self.current(obs, generation, fence, deadline),
+                                                 state=state)
+            else:
+                await self.adapter.write(device, prop, value)
             result.status, result.reason = "unverified", "state_not_confirmed"
             for attempt in range(4):
                 if attempt:

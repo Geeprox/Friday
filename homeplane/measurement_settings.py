@@ -43,9 +43,8 @@ class MeasurementSettings:
     def _realm(self, adapter, snapshot):
         if isinstance(adapter, Simulator) and snapshot.mode == "simulator":
             return digest(["simulated-fixture", sorted((e.id, e.physical_source_id) for e in adapter.entities)])
-        from .ha import HAReadOnlyAdapter
-        if isinstance(adapter, HAReadOnlyAdapter) and snapshot.mode == "ha-read-only":
-            return digest(["ha-read-only", adapter.instance_id, adapter.url])
+        if snapshot.mode == "miloco" and adapter.scope is not None:
+            return adapter.scope
         raise ValueError("unsupported_measurement_source")
 
     def _config(self, realm):
@@ -175,9 +174,42 @@ class MeasurementSettings:
                          "calibration_invalidated":operation in {"edit", "group"}})
             self.db.execute("INSERT INTO events VALUES (?,?,?)", (event.event_id, event.wall_time.isoformat(), event.model_dump_json()))
 
-    def apply(self, adapter, snapshot):
+    def query_inputs(self, realm, includes, locations):
+        """按来源和测量组的共同成员展开实际依赖，保留跨来源的冻结检测与回退。"""
         try:
-            return self._apply(adapter, snapshot)
+            config = self._config(realm)
+        except (ValueError, sqlite3.DatabaseError):
+            return None, None
+        profiles = {row.profile.source: row.profile for row in config.sources}
+        groups = [row.group for row in config.groups]
+        needed = {p.source for p in profiles.values() if includes(p.entity, locations.get(p.source, p.location))}
+        for group in groups:
+            if includes(group.entity, group.location):
+                needed.update(group.sources)
+        active = [g for g in groups if all(locations.get(source) == g.location for source in g.sources)]
+        previous = -1
+        while len(needed) != previous:
+            previous = len(needed)
+            for group in active:
+                if needed.intersection(group.sources):
+                    needed.update(group.sources)
+        return config.revision, {key: profiles[key] for key in needed if key in profiles}
+
+    def registered_state_ids(self, realm):
+        """保留已登记的规范测量标识，包括原绑定改变后仍报告未知的来源。"""
+        try:
+            config = self._config(realm)
+        except (ValueError, sqlite3.DatabaseError):
+            return [], []
+        if any(s.profile.capability != "temperature" or s.profile.unit != "°C" or s.profile.simulated
+               for s in config.sources):
+            return [], []
+        return ([s.profile.entity + ":" + s.profile.capability for s in config.sources],
+                [g.group.entity for g in config.groups])
+
+    def apply(self, adapter, snapshot, *, selected_sources=None):
+        try:
+            return self._apply(adapter, snapshot, selected_sources=selected_sources)
         except (ValueError, sqlite3.DatabaseError):
             # A broken numeric configuration cannot disable unrelated latch
             # controls. Fail temperature rules closed and keep raw evidence.
@@ -191,7 +223,7 @@ class MeasurementSettings:
             return snapshot.model_copy(update={"states":states,"quality_sources":[],
                 "version":snapshot.version+":quality:configuration-unavailable"})
 
-    def _apply(self, adapter, snapshot):
+    def _apply(self, adapter, snapshot, *, selected_sources=None):
         realm = self._realm(adapter, snapshot)
         config = self._config(realm)
         fixture = self._fixture(adapter)
@@ -263,20 +295,24 @@ class MeasurementSettings:
         contexts = adapter.measurements.contexts if isinstance(adapter, Simulator) else {}
         diagnostics = adapter.measurements.diagnostics if isinstance(adapter, Simulator) else {}
         canonical = engine.evaluate(observations, snapshot.generated_at, contexts=contexts, diagnostics=diagnostics,
-                                    excluded_sources=(exclusions | invalid) & profiles.keys())
+                                    excluded_sources=(exclusions | invalid) & profiles.keys(),
+                                    selected_sources=selected_sources)
         canonical += [CanonicalState(id=g.entity+":"+profiles[g.primary].capability,
             unit=profiles[g.primary].unit, quality="unknown", reasons=["measurement_group_binding_changed" if g.entity in configured else "measurement_group_location_changed"],
             as_of=snapshot.generated_at, inferred=True, simulated=snapshot.mode == "simulator")
-            for g in all_groups.values() if g not in groups]
-        for source in invalid:
+            for g in all_groups.values() if g not in groups and (selected_sources is None or g.primary in selected_sources)]
+        present_invalid = invalid & engine.source_states.keys()
+        for source in present_invalid if selected_sources is None else present_invalid & selected_sources:
             state = engine.source_states[source]
             state.reasons = ["measurement_binding_changed"]
             next(e for e in engine.last_sources if e.physical_source_id == source).reasons = state.reasons
         replace_ids = {p.entity+":"+p.capability for p in profiles.values()} | {s.id for s in canonical}
-        states = [s for s in snapshot.states if s.id not in replace_ids]+list(engine.source_states.values())+canonical
-        quality_sources = [s for s in snapshot.quality_sources if s.physical_source_id not in profiles]+engine.last_sources
+        observed_states = [s for key, s in engine.source_states.items() if selected_sources is None or key in selected_sources]
+        evidence = [s for s in engine.last_sources if selected_sources is None or s.physical_source_id in selected_sources]
+        states = [s for s in snapshot.states if s.id not in replace_ids]+observed_states+canonical
+        quality_sources = [s for s in snapshot.quality_sources if s.physical_source_id not in profiles]+evidence
         events = [e for e in snapshot.events if not (e.source == "simulator-quality" and e.payload.get("entity_id") in replace_ids)]
-        for state in list(engine.source_states.values())+canonical:
+        for state in observed_states+canonical:
             key = (realm, state.id)
             current = digest([state.quality, state.reasons, state.selected_source, state.calibration_version, state.excluded_sources])
             if self.event_signatures.get(key) != current:
