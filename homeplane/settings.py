@@ -11,6 +11,8 @@ import ipaddress
 import json
 import os
 import re
+import shlex
+import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -157,6 +159,32 @@ def scan_directory(path: str) -> dict:
         return {"status": "path_unavailable", "mounted": True, "readable": False}
 
 
+def _miloco_profile_home(path: Path) -> Path | None:
+    # 官方指针是环境文件格式，只解析路径，不执行 shell。
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return None
+            raw = stream.read(8193)
+        if len(raw) > 8192:
+            return None
+        homes = []
+        for line in raw.decode("utf-8").splitlines():
+            key, separator, value = line.strip().partition("=")
+            if separator and key == "MILOCO_HOME":
+                fields = shlex.split(value)
+                if len(fields) != 1:
+                    return None
+                homes.append(Path(fields[0]).expanduser())
+        if len(homes) == 1 and homes[0].is_absolute() and ".." not in homes[0].parts:
+            return homes[0]
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 class SettingsService:
     @property
     def nas_connection_state_path(self) -> Path:
@@ -243,6 +271,12 @@ class SettingsService:
             return Path(directory).expanduser() / "config.json"
         if self.token_path.exists() or self.token_path.is_symlink():
             return self.token_path
+        profiles = [Path.home() / ".config/miloco/default.env"]
+        if runtime := os.environ.get("MILOCO_RUNTIME_ENV"):
+            profiles.insert(0, Path(runtime).expanduser())
+        for profile in profiles:
+            if directory := _miloco_profile_home(profile):
+                return directory / "config.json"
         if hermes := os.environ.get("HERMES_HOME"):
             return Path(hermes).expanduser() / "miloco/config.json"
         return Path.home() / ".openclaw/miloco/config.json"

@@ -167,6 +167,7 @@ class Room:
         if self.floor is None:
             self.config.update(copy.deepcopy(DEFAULT))
         self.reference = reference
+        self.view_reference = self.room_coverage = None
         self.orb = cv2.ORB_create(nfeatures=1000, fastThreshold=12)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
         self.ref_points, self.ref_desc = self.features(decode_luma(reference), [])
@@ -189,7 +190,7 @@ class Room:
     def expect_motion(self, now, seconds=1.5):
         self.command_until = now + seconds
         self.motion_at = now
-        self.registration = None
+        self.registration = self.room_coverage = None
         self.holds.clear()
         self.gestures = GestureStabilizer()
 
@@ -288,14 +289,17 @@ class Room:
         if not due and not check_visibility:
             return
         image = decode_luma(picture)
-        if due:
-            self._register_luma(image, people, now)
-        if check_visibility:
+        visible = None
+        if check_visibility or self.view_reference is not None:
             from .camera_director import visible_scene_luma
 
-            return visible_scene_luma(image)
+            visible = visible_scene_luma(image)
+        if due:
+            self._register_luma(image, people, now, visible=visible)
+        if check_visibility:
+            return visible
 
-    def _register_luma(self, image, people, now):
+    def _register_luma(self, image, people, now, *, visible=None):
         self.reg_checked = now
         self.registration = None
         pts, desc = self.features(image, people)
@@ -311,6 +315,11 @@ class Room:
                         self.motion_at = now
         self.previous_features = (pts, desc)
         self.previous_at = now
+        if self.view_reference is not None:
+            self.room_coverage = self.view_reference.observe(
+                self, pts, desc, visible is True, now,
+                stable=now >= self.command_until and now - self.motion_at >= 0.8,
+            )
         if desc is None or self.ref_desc is None or len(desc) < 16:
             self.reg_info = {"status": "background_unavailable"}
             return

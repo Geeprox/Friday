@@ -8,6 +8,7 @@ import math
 import numpy as np
 
 from .camera_audio import WakeCameraCue
+from .camera_view_recovery import CameraViewRecovery, ViewRecall
 from .camera_intent import CAMERA_MODES, PET_MODES, TARGET_MODES, finish_camera_survey
 from .catalog import MOTION_GAME_MODES
 from .pose_rules import iou
@@ -61,7 +62,8 @@ class CameraDirector:
     SURVEY_ROUTE = ('right', 'right', 'down', 'left', 'left', 'left', 'left', 'up', 'right', 'right')
     PATROL_AXES = {'right': (0, 1), 'left': (0, -1), 'down': (1, 1), 'up': (1, -1)}
 
-    def __init__(self):
+    def __init__(self, *, presets=()):
+        self.view_recovery = CameraViewRecovery(presets)
         self.phase = 'waiting_video'
         self.last_move = -100.0
         self.last_person = None
@@ -446,7 +448,12 @@ class CameraDirector:
 
     def decision_current(self, sample, now, direction, *, focus=None, occupied_elsewhere=False,
                          review_pending=False, fall_pending=False, sound_cue=None):
-        """Recheck the pending purpose without consuming evidence or survey budget."""
+        """在派发前重新核对用途，不消耗巡视或回位的观察样本。"""
+        if isinstance(direction, ViewRecall):
+            return self.view_recovery.current(
+                direction, sample, now, self._reference_scope(sample),
+                idle=not occupied_elsewhere and self._reference_idle(sample, now, review_pending, fall_pending, sound_cue),
+            )
         pending = self.pending_decision
         if (not pending or direction != self.pending_direction or self.mode == 'hold'
                 or self._game_holds(sample)
@@ -780,12 +787,38 @@ class CameraDirector:
         identity = person.get('identity') or {}
         return identity.get('person_id') if identity.get('state') in {'matched', 'tracked'} else None
 
+    def _reference_scope(self, sample):
+        return self.intent, sample.get('session_id'), self._camera_window(sample), sample.get('room_view_source')
+
+    def _reference_idle(self, sample, now, review_pending, fall_pending, sound_cue):
+        return (self.mode == 'auto' and not self._game_holds(sample) and self._fresh(sample, now)
+                and sample.get('tracking_current') is True and not sample.get('people')
+                and not review_pending and not fall_pending and sound_cue is None
+                and self.sound_search_cue is None and self.patrol_confirmation is None
+                and (self.reframe_started is None or now - self.reframe_started >= self.FOLLOW_REACQUIRE_SECONDS)
+                and (not self.followed_person or self.last_person is None
+                     or now - self.last_person >= self.FOLLOW_REACQUIRE_SECONDS)
+                and now - self.last_move >= 2)
+
+    def reference_dispatched(self, now):
+        self.view_recovery.dispatched(now)
+        self._discard_patrol(uncertain_dispatch=True)
+        self.pending_direction = self.pending_decision = None
+        self.last_move, self.clear, self.clear_since = now, False, None
+        self.visible_samples = self.obscured_samples = 0
+        self.obscured_since = None
+        self.phase = 'verifying_room_view'
+
     def choose(self, sample, now, *, focus=None, occupied_elsewhere=False, review_pending=False, fall_pending=False,
                sound_cue=None):
         # 镜头稳定等待期间也要撤销单人前提，避免两人交错后误跟。
         if self.reframe_started is not None and len(sample.get('people') or []) > 1:
             self.single_person_move = False
         self.sound_confirmed_view = None
+        reference = self.view_recovery.observe(
+            sample, now, self._reference_scope(sample),
+            idle=not occupied_elsewhere and self._reference_idle(sample, now, review_pending, fall_pending, sound_cue),
+        )
         if self.mode == 'hold':
             self.phase = 'held'
             self.tilt_observation = None
@@ -863,6 +896,10 @@ class CameraDirector:
         if now-self.last_move < 2:
             self.phase = 'settling'
             return None
+        if reference is not None or self.view_recovery.waiting:
+            self.phase = ('verifying_room_view' if self.view_recovery.state == 'verifying'
+                          else 'room_view_unconfirmed')
+            return reference
         if self.mode == 'survey' and self.sound_search_cue is None and not self._survey_source_current(sample):
             self._interrupt_survey()
             self.phase = 'survey_finished'
@@ -1061,7 +1098,8 @@ class CameraDirector:
         if self.mode == 'auto' and self.followed_person:
             self.phase = 'target_lost'
             return None
-        if occupied_elsewhere or now-self.last_person < 15 or now-self.last_move < 12:
+        if (occupied_elsewhere or self.mode == 'auto' and self.view_recovery.holding(now)
+                or now-self.last_person < 15 or now-self.last_move < 12):
             self.phase = 'observing'
             return None
         return self._patrol(sample, now)
@@ -1135,7 +1173,8 @@ class CameraDirector:
     def public(self):
         reason = {'waiting_video':'等待画面', 'settling':'镜头稳定中',
                   'checking_view':'确认视野', 'uncovering':'镜头唤醒中',
-                  'recovering_view':'调整视野',
+                  'recovering_view':'调整视野', 'verifying_room_view':'检查回位后的房间画面',
+                  'room_view_unconfirmed':'房间视野待确认',
                   'view_obscured':'视野受阻', 'motor_unavailable':'云台待恢复',
                   'following':'跟随人物', 'target_ambiguous':'等待确认目标',
                   'target_reacquiring':'正在确认原目标', 'target_lost':'未找到原目标', 'target_selecting':'等待选择目标',
@@ -1165,7 +1204,8 @@ class CameraDirector:
             reason = '巡视中，观察当前视角'
         report = dict(owner='friday', phase=self.phase, reason=reason, native_tracking=False,
                     intent_revision=self.intent[1] if self.intent else None,
-                    native_patrol=False, view_usable=self.clear and self.phase in {
+                    native_patrol=False, room_view=self.view_recovery.state,
+                    view_usable=self.clear and self.view_recovery.state in (None, 'covered') and self.phase in {
                         'following','target_ambiguous','patrolling','sound_search','observing','game_held','pet_unavailable',
                         'review_held','patrol_waiting_view','target_reacquiring','target_lost'},
                     uncover_steps=self.uncover_steps, recovery_steps=self.recovery_steps,

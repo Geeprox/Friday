@@ -45,7 +45,7 @@ class RoomSession:
         self.command_until = 0
         self.reset_pending = False
         self.registration = None
-        self.patrol_view = None
+        self.patrol_view = self.room_coverage = None
         self.reg_info = {"status": "checking"}
         self.scene_visible = False
         self.draft = None
@@ -63,7 +63,7 @@ class RoomSession:
         self.epoch += 1
         self.command_until = now + seconds
         self.registration = None
-        self.patrol_view = None
+        self.patrol_view = self.room_coverage = None
         self.reg_info = {"status": "moving"}
         self.draft = None
 
@@ -118,7 +118,7 @@ class RoomSession:
         self.ready = False
         self.reason = reason
         self.registration = None
-        self.patrol_view = None
+        self.patrol_view = self.room_coverage = None
         self.reg_info = {"status": "unavailable"}
         self.scene_visible = False
         self.draft = None
@@ -233,6 +233,7 @@ class RoomSession:
             if self.registration is not None else None
         )
         self.reg_info = dict(result["info"])
+        self.room_coverage = self.reg_info.pop("room_coverage", None)
         self.command_until = result["command_until"]
         self.scene_visible = result["visible"]
         self.frame = frame
