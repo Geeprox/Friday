@@ -52,14 +52,14 @@ def test_missing_preference_is_read_only_and_uses_the_callers_default(tmp_path):
 def test_explicit_choices_survive_new_instances_and_survey_never_replays(tmp_path):
     path = tmp_path / 'camera'
     revisions = []
-    for mode in ('hold', 'auto', 'pets', 'survey'):
+    for mode in ('hold', 'auto', 'pets', 'survey', 'cruise'):
         saved = store_at(path).save(mode)
         revisions.append(saved.revision)
         assert saved.mode == mode and saved.status == 'saved'
         loaded = store_at(path).load()
         assert loaded.mode == ('hold' if mode == 'survey' else mode)
         assert loaded.revision == saved.revision and loaded.status == 'saved'
-    assert len(set(revisions)) == 4
+    assert len(set(revisions)) == 5
     assert stat.S_IMODE(path.stat().st_mode) == 0o700
     assert stat.S_IMODE((path / 'director-intent.json').stat().st_mode) == 0o600
     assert CAMERA['device']['did'] not in (path / 'director-intent.json').read_text()
@@ -266,7 +266,7 @@ async def test_primary_public_and_legacy_manual_paths_save_hold_before_send(tmp_
 @pytest.mark.asyncio
 async def test_primary_mode_resume_and_survey_restart_preference(tmp_path):
     scope = primary_scope(tmp_path)
-    for mode in ('hold', 'auto', 'pets', 'survey'):
+    for mode in ('hold', 'auto', 'pets', 'survey', 'cruise'):
         accepted = await scope['camera_control'](request({'mode': mode}))
         assert accepted == {'mode': mode, 'intent_revision': scope['camera_planner'].intent_revision}
         assert scope['camera_planner'].mode == mode
@@ -297,7 +297,7 @@ async def test_survey_readback_and_stop_are_bound_to_the_current_round(tmp_path,
                  recorder=SimpleNamespace(public=lambda: {}), safety=SimpleNamespace(recording_status=lambda: {}),
                  home=SimpleNamespace(public=lambda: {}), secondary_homes={}, fleet=SimpleNamespace(public=lambda _: {}),
                  PRIVATE=tmp_path, previews=pool, configuration=config, PET_MODES=PET_MODES,
-                 wall=SimpleNamespace(frame=lambda _: None),
+                 wall=SimpleNamespace(frame=lambda _: None, capture_gaps={}),
                  camera_intent_readback=camera_intent_readback)
     from homeplane.embodied.interaction import recent_preview_gestures
     observed_hands = [{'gesture':'thumb_down'}, {'gesture':'hand_visible', 'raw_gesture':'thumb_up'}]
@@ -354,6 +354,17 @@ async def test_survey_readback_and_stop_are_bound_to_the_current_round(tmp_path,
         readback = (await client.get(base+'/preview')).json()['camera_control']
         assert readback['mode'] == 'hold' and readback['intent_revision'] == stopped.json()['intent_revision']
         assert readback['survey_result'] is None and not readback['view_usable']
+
+        state['status'] = item['state'] = 'live'
+        item['control'] = motor
+        cruise = await client.post(base+'/control', json={'mode': 'cruise'})
+        assert cruise.status_code == 200 and cruise.json()['mode'] == 'cruise'
+        cruise_revision = cruise.json()['intent_revision']
+        item['control'] = None
+        stale = await client.post(base+'/control', json={'mode': 'hold', 'survey_revision': current})
+        assert stale.status_code == 409
+        stopped_cruise = await client.post(base+'/control', json={'mode': 'hold', 'survey_revision': cruise_revision})
+        assert stopped_cruise.status_code == 200 and stopped_cruise.json()['mode'] == 'hold'
     motor.assert_not_awaited()
     scope['motor_step'].assert_not_awaited()
     service.manual_previews.command.assert_not_awaited()

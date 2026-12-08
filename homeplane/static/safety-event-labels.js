@@ -4,7 +4,12 @@ export const isRapidMovementReview=event=>event.kind==='visual_review'&&event.vi
 export function safetyEventTitle(event,{includePerson=true}={}){
  if(isSafetyOutputTest(event))return '播报测试';
  if(isRapidMovementReview(event))return '快速搬动';
- if(event.kind==='visual_review')return event.visual_kind==='prone_posture'?'疑似趴卧':'画面待复核';
+ if(event.kind==='visual_review'){
+  const labels={prone_posture:'疑似趴卧',possible_fall:'疑似跌落',mouth_nose_covered:'宝宝口鼻疑似被盖住',
+   unidentified_item_added:'喂养容器疑似加入不明物品',feeding:'观察到喂养',diaper_change:'观察到更换尿布',
+   soothing:'观察到安抚动作',rollover:'观察到自主翻身'};
+  return labels[event.visual_kind]||'画面待复核';
+ }
  if(event.kind==='sound_review'){
   if(event.sound_kind==='crying'&&event.sound_evidence?.pattern==='sustained_infant_cry')return '疑似持续婴儿哭声';
   return soundReviewNames[event.sound_kind]||'声音待核对';

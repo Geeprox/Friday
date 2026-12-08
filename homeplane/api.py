@@ -151,6 +151,7 @@ def create_app(
     console_read_only=False,
     miloco_owner_writes=False,
     ktv_owner_writes=False,
+    care_owner_writes=False,
     runtime_log=None,
     embodied_service=None,
     background_enabled=False,
@@ -279,6 +280,8 @@ def create_app(
         capture_cameras=configured_camera_sources,
     )
     archive_player = ArchivePlayer(archive)
+    from .care_archive import CareOriginalArchive
+    care_originals = CareOriginalArchive(archive, store.path.parent)
     home_flow = HomeFlow(core, settings, rules, rule_text, queries, archive, archive_player,
                          rule_runtime, core_rule_runtime, nas_status=nas_status,
                          household_timezone=flow_household_timezone,household_mode=household_mode,
@@ -287,6 +290,34 @@ def create_app(
     from .embodied.service import EmbodiedService
     from .embodied.api import create_router as embodied_router
     embodied = embodied_service or EmbodiedService()
+    care_writable = not console_read_only or care_owner_writes
+    from .care_coverage import CareCoverage
+    from .care_daily import CareDaily, report_timezone
+    care_coverage = CareCoverage(store.path.parent)
+    from .care_notes import care_message_lines
+    from .wechat_sensing import WeChatSensing
+    wechat_sensing = WeChatSensing(store.path.parent, extract=care_message_lines)
+    care_daily = CareDaily(care_coverage, care_originals, sensing=wechat_sensing)
+    from .care_reviews import CareReviews
+    care_reviews = CareReviews(store.path.parent, care_originals, intelligence)
+    care_daily.reviews = care_reviews
+
+    async def care_timezone():
+        adapter = core.adapter
+        candidate = flow_household_timezone
+        if candidate is None and callable(provider := getattr(adapter, 'household_timezone', None)):
+            try:
+                proposed = await asyncio.wait_for(provider(), 2)
+                if adapter is core.adapter and isinstance(proposed, str):
+                    candidate = proposed
+            except (OSError, TimeoutError, ValueError, httpx.HTTPError):
+                pass
+        return report_timezone(candidate)
+
+    from .care_delivery import CareDelivery
+    care_delivery = CareDelivery(store.path.parent, care_daily, care_timezone)
+    if isinstance(embodied, EmbodiedService):
+        embodied.care_recording_database = care_originals.database if background_enabled and care_writable else None
     from .infrastructure import HouseholdInfrastructure, ServicePolicy
     async def prepare_household_interactions():
         from .embodied.paths import PRIVATE
@@ -297,9 +328,15 @@ def create_app(
         inventory = {d['id']:d for d in await DeviceCommands(core, lock, embodied).inventory()}
         ensure_defaults(inventory, {c['id'] for c in embodied.cameras()})
 
+    from .care_recovery import suggest_retry
+
+    async def advise_recovery(snapshot, request_id):
+        return await suggest_retry(care_reviews.settings, intelligence, snapshot, request_id)
+
     infrastructure = HouseholdInfrastructure(
         embodied, settings.path.with_name("infrastructure.json"),
-        admitted=lambda: background_enabled and isinstance(core.adapter, MilocoHome), people=people_catalog, prepare=prepare_household_interactions,
+        admitted=lambda: background_enabled and isinstance(core.adapter, MilocoHome), people=people_catalog,
+        prepare=prepare_household_interactions, advisor=advise_recovery if care_writable else None,
     )
 
     def ingress(active, events):
@@ -324,11 +361,22 @@ def create_app(
             core_rule_runtime.start()
             await app.state.home_experience.start()
             await infrastructure.start()
+            if background_enabled and care_writable:
+                care_originals.start()
+                care_coverage.start(embodied, configured_camera_sources, infrastructure.admitted)
+                care_delivery.start(infrastructure.admitted)
+                care_reviews.start(infrastructure.admitted)
+                wechat_sensing.start(lambda: not isinstance(core.adapter, Simulator))
             if query_adoption:
                 query_adoption.bind_loop()
             yield
         finally:
             await intelligence_router.backgrounds.close()
+            await care_delivery.close()
+            await care_reviews.close()
+            await wechat_sensing.close()
+            await care_coverage.close()
+            await care_originals.close()
             await infrastructure.close()
             await app.state.home_experience.close()
             await app.state.werewolf.close()
@@ -393,7 +441,11 @@ def create_app(
         except ValueError:
             raise HTTPException(409, detail="source_conflict") from None
     app.include_router(embodied_router(embodied, core, lock, infrastructure, arl_runtime=intelligence, archive=archive,
-                                     home_flow=home_flow, miloco_read_only=console_read_only and not miloco_owner_writes))
+                                     originals=care_originals, home_flow=home_flow,
+                                     miloco_read_only=console_read_only and not miloco_owner_writes))
+    from .care_archive_api import create_router as care_archive_router
+    app.include_router(care_archive_router(care_originals, daily=care_daily, timezone=care_timezone,
+                                           delivery=care_delivery, sensing=wechat_sensing, read_only=not care_writable))
     from .werewolf_api import create_router as werewolf_router
     party_router = werewolf_router(core, lock, embodied, settings.path.parent)
     app.include_router(party_router)
@@ -526,11 +578,13 @@ def create_app(
         return response
 
     @app.middleware("http")
-    async def intelligence_connections(request, call_next):
-        """仅为主动语音添加当前 Console 的固定本机连接来源。"""
+    async def console_resource_policy(request, call_next):
+        """为主动语音添加固定本机连接，并允许控制台页面播放临时片段。"""
         response = await call_next(request)
         policy = response.headers.get("Content-Security-Policy")
         if policy:
+            if request.scope.get("endpoint") is console_index:
+                policy += "; media-src 'self' blob:"
             response.headers["Content-Security-Policy"] = policy + f"; connect-src 'self' ws://127.0.0.1:{console_port}"
         return response
 
@@ -1459,6 +1513,7 @@ def create_app(
         attributes += (' data-file-steward-enabled="true"' if file_steward is not None else '')
         attributes += (' data-console-read-only="true"' if console_read_only else '')
         attributes += (' data-ktv-owner-writes="true"' if ktv_owner_writes else '')
+        attributes += (' data-care-owner-writes="true"' if care_owner_writes else '')
         return HTMLResponse(path.read_text().replace('<body>', '<body' + attributes + '>', 1))
 
     if people_catalog is not None:

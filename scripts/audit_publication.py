@@ -46,6 +46,23 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/camera-preview-gesture.png':
         '1cca10f09119fdad225215834f98d96cdf5acc4a75d5f8bdc5448f2687133b48',
     # 固定合成灯具配置示例，无家庭设备或写入请求。
+    # 看护截图来自示例家庭、合成媒体和覆盖记录。
+    'docs/screenshots/camera-cruise-focus.png':
+        '5dec2981aa7c61f41221e557e7c0cb31f479b80bb188e7e95fa774ecb42cac22',
+    # 裁取的日报界面显示公开哭声回放和合成照护记录的统计。
+    'docs/screenshots/care-cry-response-mobile.png':
+        'b70d4a20c5f6aff0d57bc8179d3058396ec79b3441cc251f875a03828d63dfc2',
+    # 通知设置截图仅显示在隔离控制台填入的示例渠道与地址。
+    'docs/screenshots/care-notification-settings.png':
+        '0c92d19e42a32bf467c49411337a5ad11ecd1407e2548b83a4aaf708db8aa2c2',
+    'docs/screenshots/care-portal-entry.png':
+        'c7dc2840d4299b89f3ded3b2e6f82530695e348d231ceff14556227f5e77a0a6',
+    'docs/screenshots/care-routine-evidence.png':
+        'fdbd55c1fda420f9a51e895dd504fb7da1a64d934eb5006d74eabc4b5cb730b7',
+    'docs/screenshots/care-sampling-gap.png':
+        '557665eb4f2b957c6876806ece1c6be77d88aa60a12a5a06026cdfdaf5b8e81d',
+    'docs/screenshots/care-workbench.png':
+        'aae440d9c2f6abf97f851f0f90f43269f7cd21a2fd3cdf6e0c7768a826272f3c',
     'docs/screenshots/automation-lighting-recovery.png':
         '299b619fa6dbc96e080c88001a264485d15d81563090c02493092e73da447b37',
     'docs/screenshots/ktv-source-quality.png':

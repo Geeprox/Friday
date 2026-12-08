@@ -14,6 +14,7 @@ import pytest
 from homeplane.embodied.camera_director import CameraDirector
 from homeplane.embodied.local_motor import LocalMotor
 from homeplane.embodied.local_motor import check_motor_deadline
+from homeplane.embodied.ptz_control import CameraLease, FLAGS
 from tests.embodied.test_camera_director import patrol_view
 from tests.embodied.test_review_motion import recorded_sound_only
 
@@ -207,7 +208,7 @@ async def test_primary_reserves_motion_before_first_await_and_bounds_child_comma
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['direction', 'tracking', 'post_move', 'epoch', 'privacy', 'source', 'review', 'fall'])
+@pytest.mark.parametrize('change', ['direction', 'tracking', 'post_move', 'epoch', 'privacy', 'source', 'review', 'fall', 'event_focus'])
 async def test_secondary_checks_latest_observation_after_privacy_read(change):
     director = CameraDirector()
     now = time.monotonic()
@@ -221,6 +222,7 @@ async def test_secondary_checks_latest_observation_after_privacy_read(change):
                  process=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=sent.append, drain=AsyncMock())),
                  waiters={}, recognizer=None, privacy_closed=noop,
                  self=SimpleNamespace(on_motion=None, focus=lambda _: None, occupied_elsewhere=lambda _: False,
+                                      event_focus=lambda *_:scope.get('event_focus'),
                                       review_pending=lambda *_:scope.get('review_pending',False),
                                       fall_pending=lambda *_:scope.get('fall_pending',False),
                                       sound_cue=lambda *_:None,
@@ -238,6 +240,10 @@ async def test_secondary_checks_latest_observation_after_privacy_read(change):
         if change == 'review': scope['review_pending'] = True
         if change == 'fall':
             scope['fall_pending'] = True
+        if change == 'event_focus':
+            from homeplane.embodied.camera_event_focus import CameraEventFocus
+
+            scope['event_focus'] = CameraEventFocus('a' * 32, 'fall', 'source', 1, now, now + 15, 1)
         return True
     scope['camera_is_open'] = read_power
     extract('homeplane/embodied/previews.py', {'current_sample', 'send_motion'}, scope)
@@ -249,7 +255,58 @@ async def test_secondary_checks_latest_observation_after_privacy_read(change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change',[None,'target','review','fall'])
+@pytest.mark.parametrize('owner', ['primary', 'secondary'])
+async def test_cruise_defers_to_native_readback_before_any_motor_packet(tmp_path, owner):
+    current = dict.fromkeys(FLAGS, False) | {'camera_power': True, 'cruise': True}
+    lease = CameraLease(SimpleNamespace(read=AsyncMock(side_effect=lambda: dict(current))),
+                        path=tmp_path / 'test-lease.json')
+    lease.claim()
+    lease.snapshot = {'status': 'owned'}
+    scope, sent = primary_scope()
+    at = scope['last_frame']
+    if owner == 'primary':
+        scope['camera_lease'] = lease
+        scope['camera_planner'].mode = 'cruise'
+        async def dispatch():
+            return await scope['motor_step']('right', at, expected_intent='original', decision_current=lambda: True)
+    else:
+        waiters, sent = {}, []
+        director = CameraDirector()
+        director.apply_mode('cruise', 'original')
+        director.decision_current = lambda *_, **__: True
+        def write(line):
+            command = json.loads(line)
+            sent.append(command)
+            waiters[command['request_id']].set_result({'native_code': 0})
+        empty = lambda *_, **__: None
+        scope.update(lease=lease, item={'mode': 'cruise', 'privacy_closed': False, 'source_active': True, 'control_epoch': 1},
+                     selected={'id': 'synthetic'}, motion_lock=asyncio.Lock(), waiters=waiters, recognizer=None,
+                     process=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=write, drain=AsyncMock())),
+                     director=director,
+                     self=SimpleNamespace(on_motion=None, focus=empty, event_focus=empty, occupied_elsewhere=empty,
+                                          review_pending=empty, fall_pending=empty, sound_cue=empty,
+                                          runtime_log=SimpleNamespace(record=empty)),
+                     latest=dict(now=at,captured_mono=at,session='source',people=[],tracking_current=True),
+                     privacy_closed=empty)
+        extract('homeplane/embodied/previews.py', {'current_sample','send_motion'}, scope)
+        async def dispatch():
+            return await scope['send_motion']('right', at, 1)
+    try:
+        with pytest.raises(RuntimeError, match='^native_camera_control_active$'):
+            await dispatch()
+        assert not sent
+        if owner == 'secondary':
+            assert director.phase == 'native_held'
+        current['cruise'] = False
+        await dispatch()
+        assert len(sent) == 1
+        assert lease.io.read.await_count == 2
+    finally:
+        lease.unclaim()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change',[None,'target','review','fall','event_focus'])
 async def test_primary_search_original_guard_rechecks_the_current_target(change):
     from homeplane.embodied.party_camera import PartyCamera
     scope, sent = primary_scope()
@@ -265,7 +322,7 @@ async def test_primary_search_original_guard_rechecks_the_current_target(change)
     scope.update(director=director, direction='right', games=SimpleNamespace(public={}),
                  previews=SimpleNamespace(sessions={}),
                  safety=SimpleNamespace(clear_view=lambda _:None, review_pending=lambda *_:False,fall_pending=lambda *_:False,
-                                        sound_search_cue=lambda *_:None))
+                                        event_focus=lambda *_:None, sound_search_cue=lambda *_:None))
     scope['camera_motion_cue'] = recorded_sound_only(scope['safety'])
     extract('homeplane/embodied/worker.py', {'decision_current'}, scope)
     class Wait:
@@ -275,6 +332,10 @@ async def test_primary_search_original_guard_rechecks_the_current_target(change)
             elif change=='review':scope['safety'].review_pending=lambda *_:True
             elif change == 'fall':
                 scope['safety'].fall_pending = lambda *_: True
+            elif change == 'event_focus':
+                from homeplane.embodied.camera_event_focus import CameraEventFocus
+
+                scope['safety'].event_focus = lambda *_: CameraEventFocus('b' * 32, 'fall', 'source', 1, at, at + 15, 1)
         async def __aexit__(self, *_): pass
     scope['room_lock'] = Wait()
     if change is None:

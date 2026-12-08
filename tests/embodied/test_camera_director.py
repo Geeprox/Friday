@@ -108,6 +108,52 @@ def test_follow_tilts_only_after_two_fresh_observations_of_the_same_target(y, he
     assert director.choose(sample(3.7, people=[target]), 3.7) == direction
 
 
+def test_event_focus_only_cancels_its_own_view_and_cruise_resumes_on_new_frames():
+    from homeplane.embodied.camera_event_focus import CameraEventFocus
+
+    first, other = CameraDirector(), CameraDirector()
+    for director, lens in [(first, 'first'), (other, 'second')]:
+        director.apply_mode('cruise', 'operator')
+        for at in (0., .5):
+            director.choose(dict(sample(at, session=lens), tracking_current=True), at)
+    frame = dict(sample(16., session='first'), tracking_current=True)
+    assert first.choose(frame, 16.) == 'right'
+    focus = CameraEventFocus('a' * 32, 'face_obscured', 'first', 2, 16., 31., 1)
+    assert not first.decision_current(frame, 16., 'right', event_focus=focus)
+    assert first.choose(frame, 16., event_focus=focus) is None
+    assert first.public()['event_focus'] == {'event_id': 'a' * 32, 'kind': 'face_obscured'}
+    other_frame = dict(sample(16., session='second'), tracking_current=True)
+    assert other.choose(other_frame, 16., event_focus=focus) == 'right'
+    assert other.decision_current(other_frame, 16., 'right', event_focus=focus)
+    other.apply_mode('hold', 'manual')
+    assert other.choose(other_frame, 16., event_focus=focus) is None and other.phase == 'held'
+
+    until = dict(sample(30.9, session='first'), tracking_current=True)
+    assert first.choose(until, 30.9, event_focus=focus) is None
+    assert first.choose(until, 31., event_focus=focus) is None
+    assert first.public()['event_focus'] is None
+    assert first.choose(dict(sample(31.2, session='first'), tracking_current=True), 31.2) is None
+    assert first.choose(dict(sample(31.4, session='first'), tracking_current=True), 31.4) == 'right'
+    assert first.intent == ('cruise', 'operator')
+
+
+def test_native_control_holds_cruise_until_a_new_view_is_confirmed():
+    director = CameraDirector()
+    director.apply_mode('cruise', 'operator')
+    fresh = lambda at: dict(sample(at), tracking_current=True)
+    director.choose(fresh(.5), .5)
+    director.choose(fresh(1.), 1.)
+    assert director.choose(fresh(16.1), 16.1) == 'right'
+    director.yield_to_native(16.1)
+    assert director.choose(fresh(17.), 17.) is None
+    assert director.public()['reason'] == '米家自动转向已开启'
+    assert not director.decision_current(fresh(17.), 17., 'right')
+    assert director.choose(fresh(29.), 29.) is None
+    assert director.choose(fresh(29.5), 29.5) is None
+    assert director.choose(fresh(45.), 45.) == 'right'
+    assert director.intent == ('cruise', 'operator')
+
+
 def test_tilt_favors_the_nearest_edge_and_ignores_an_oversized_or_invalid_box():
     director = CameraDirector()
     clear(director)
@@ -234,7 +280,7 @@ async def test_secondary_camera_rechecks_the_live_tilt_before_writing_to_its_wor
         motion_lock=asyncio.Lock(), waiters=waiters, camera_is_open=camera_is_open, recognizer=None,
         process=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=write, drain=AsyncMock())),
         self=SimpleNamespace(focus=Mock(return_value=None), occupied_elsewhere=Mock(return_value=False),
-                             review_pending=Mock(return_value=False), fall_pending=Mock(return_value=False),
+                             event_focus=Mock(return_value=None), review_pending=Mock(return_value=False), fall_pending=Mock(return_value=False),
                                  sound_cue=Mock(return_value=None),
                              runtime_log=SimpleNamespace(record=Mock()), on_motion=None),
         time=SimpleNamespace(monotonic=lambda: latest['now']), json=json, secrets=secrets,

@@ -96,11 +96,12 @@ let archivePrepareController=null,archiveExpiryTimer=null,archiveContextTimer=nu
 let archiveSetupSession=0,archiveSetupVersion=0,archiveSetupRefresh=null;
 const archiveSetupDraft={camera:'',capture:'',folder:'',name:'',room:'',timezone:'Asia/Shanghai',offset:'',uncertainty:'',arrival:'',retention:'',timing:false,completion:false};
 let selectedRoom = '*', selectedEntityId = null, deviceQuery = '', deviceLimit = 24, activityLimit = 30;
-const pages = ['Home','Devices','Mijia','Cameras','Safety','Interaction','Automations','Activity','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'System','Ask Home','Settings'];
+const pages = ['Home','Devices','Mijia','Cameras','Safety','Care','Interaction','Automations','Activity','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'System','Ask Home','Settings'];
 const pageInfo = {
   Mijia:['米家设备','查看米家设备上报的属性和可执行动作。','devices'],
   Cameras:['摄像头','实时查看家中画面与录像。','video'],
   Safety:['家中提醒','查看需要关注的事件。','eye'],
+  Care:['看护记录','','video'],
   Interaction:['互动控制','语音、手势与动作。','hand'],
   Games:['家庭游戏','选择游戏，与家人一起动起来。','gamepad'],
   Files:['家庭资料（预览）','搜索已索引的 NAS 资料，查看整理建议。','folder'],
@@ -113,7 +114,7 @@ const pageInfo = {
 async function api(path, options = {}) {
   if (options.method && options.method !== 'GET' && /^\/api\/(?:settings|source|archive\/(?:cameras|simulator)|simulator\/scenario)/.test(path)) clearHomeConversation();
   const response = await fetch(path, {headers:{'Content-Type':'application/json'}, ...options});
-  if (!response.ok) { const error = new Error(`请求失败（${response.status}），请重试。`);try { const body = await response.json();if(body?.detail === 'schedule_time_unavailable')error.code = 'schedule_time_unavailable'; } catch {}throw error; }
+  if (!response.ok) { const error = new Error(`请求失败（${response.status}），请重试。`);try { const body = await response.json();if(body?.detail === 'schedule_time_unavailable' || (path === '/api/archive/care/target' && typeof body?.detail === 'string'))error.code = body.detail; } catch {}throw error; }
   return response.json();
 }
 let requestedTaskAttention=null;
@@ -178,12 +179,12 @@ function navigation() {
   const utility = $('utility-navigation'); if (utility) utility.replaceChildren();
   const compact=globalThis.matchMedia?.('(max-width:760px)').matches===true;
   nav.setAttribute('data-compact',String(compact));
-  const secondaryNames=['Mijia','Cameras','Automations','Activity','Safety','People','Files'];
+  const secondaryNames=['Mijia','Cameras','Automations','Activity','Safety','Care','People','Files'];
   const more=add(el('summary',null,{'aria-label':secondaryNames.includes(page)?'更多页面，当前：'+pageInfo[page][0]:'更多页面',...(secondaryNames.includes(page)?{'aria-current':'page','data-page':page}:{})}),icon('chevron-down'),el('span','更多'));
   const secondary=add(el('details',null,{class:'navigation-secondary',...(!compact||wasCompact&&previousPage===page&&wasOpen?{open:''}:{})}),more);
   const secondaryNav=el('div',null,{class:'navigation-secondary-items'});secondary.append(secondaryNav);
   secondary.addEventListener('keydown',event=>{if(nav.getAttribute('data-compact')==='true'&&event.key==='Escape'){secondary.open=false;secondary.querySelector('summary')?.focus();}});
-  for (const name of ['Home','Devices','Mijia','Cameras','Automations','Activity','Safety','Interaction','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'Settings',...($('developer-mode').checked ? ['System','Developer'] : [])]) {
+  for (const name of ['Home','Devices','Mijia','Cameras','Automations','Activity','Safety','Care','Interaction','Games',...(peopleAvailable ? ['People'] : []),...(filesAvailable ? ['Files'] : []),'Settings',...($('developer-mode').checked ? ['System','Developer'] : [])]) {
     const [label,,mark] = pageInfo[name];
     const b = add(button(null,() => go(name), {'data-page':name,'aria-label':label,...(page === name ? {'aria-current':'page'} : {})}),icon(mark),el('span',label));
     (secondaryNames.includes(name)?secondaryNav:['Ask Home','Settings','System','Developer'].includes(name)&&utility?utility:nav).append(b);
@@ -402,6 +403,16 @@ function render() {
         experienceView=mountMilocoDevices(content,{go,readOnly:document.body.dataset.consoleReadOnly==='true'});
       }
     }).catch(()=>{if(experienceCurrent===experienceVersion)content.append(note('米家设备界面暂不可用，请刷新。',true));});
+    return;
+  }
+  if(page==='Care'){
+    experiencePage=page;
+    import('/static/care-workbench.js').then(({mountCareWorkbench})=>{
+      if(experienceCurrent===experienceVersion&&experiencePage===page){
+        const {consoleReadOnly,careOwnerWrites}=document.body.dataset;
+        experienceView=mountCareWorkbench(content,{api,go,readOnly:consoleReadOnly==='true'&&careOwnerWrites!=='true'});
+      }
+    }).catch(()=>{if(experienceCurrent===experienceVersion&&page==='Care')content.append(note('看护记录暂不可用，请刷新。',true));});
     return;
   }
   if(page==='Safety'){

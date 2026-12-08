@@ -175,6 +175,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
   const hasLiveFrame=()=>followReport?.frame_available||followReport?.state==='live'||followReport?.status==='live';
   const live=()=>viewing&&hasLiveFrame();
   const surveyControl=()=>cameraControl?.mode==='survey'?cameraControl:null;
+  const cruiseControl=()=>cameraControl?.mode==='cruise'?cameraControl:null;
   const surveying=()=>!!surveyControl()&&!cameraControl.survey_result&&cameraControl.phase!=='survey_finished';
   const selectingMode=()=>['person_target','pet_target'].includes(cameraControl?.mode);
   const setStatus=value=>{if(status.textContent!==value)status.textContent=value;};
@@ -263,17 +264,18 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
     b.title=recovering?'感知恢复中':!frameCurrent?'等待实时画面':followReport?.recognition_enabled===false?'当前镜头未开启识别':unsupported?'当前识别服务暂不支持宠物跟随':'';
     b.setAttribute('aria-pressed',String(active&&!retry));
    }
-   const report=surveyControl(),running=surveying();
+   const report=surveyControl(),running=surveying(),cruising=cruiseControl();
    const total=report?.survey_total_steps,confirmed=report?.survey_confirmed_moves;
    const hasProgress=Number.isSafeInteger(total)&&total>0&&Number.isSafeInteger(confirmed)&&confirmed>=0&&confirmed<=total;
-   const surveyHadFocus=globalThis.document?.activeElement===survey;
-   surveyRow.hidden=!!picker||(!report&&(!viewing||followReport?.recognition_enabled===false));
-   surveyReadback.hidden=!report;
+   const routeHadFocus=focused===survey||focused===cruise;
+   surveyRow.hidden=!!picker||(!report&&!cruising&&(!viewing||followReport?.recognition_enabled===false));
+   surveyReadback.hidden=!report&&!cruising;
    const interrupted=report?.survey_interruption==='sound'?'本轮因异响结束':'本轮巡视未完成';
    let surveyText=({complete:'本轮巡视完成',interrupted}[report?.survey_result])||report?.reason||'';
-   if(running&&statusReadFailed)surveyText='巡视状态待更新';
-   else if(running&&recovering)surveyText='等待感知恢复';
-   else if(running&&followReport&&!hasLiveFrame())surveyText='等待画面恢复';
+   if(cruising)surveyText=cruising.reason||'准备巡航';
+   if((running||cruising)&&statusReadFailed)surveyText=cruising?'巡航状态待更新':'巡视状态待更新';
+   else if((running||cruising)&&recovering)surveyText='等待感知恢复';
+   else if((running||cruising)&&followReport&&!hasLiveFrame())surveyText='等待画面恢复';
    if(surveyStatus.textContent!==surveyText)surveyStatus.textContent=surveyText;
    surveyTrack.hidden=!hasProgress;
    if(hasProgress){
@@ -284,9 +286,13 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
    }
    survey.hidden=!viewing&&!running;
    survey.textContent=running?'停止巡视':'巡视一轮';
-   modeAvailability(survey,running?!!report.intent_revision:canStart&&cameraControl?.owner==='friday'&&cameraControl.phase!=='game_held');
-   if(surveyHadFocus&&(surveyRow.hidden||survey.hidden))watch.focus({preventScroll:true});
-   if(recovering&&(focused===targetToggle||focused===survey&&survey.disabled
+   const canRoute=canStart&&cameraControl?.owner==='friday'&&cameraControl.phase!=='game_held';
+   modeAvailability(survey,running?!!report.intent_revision:canRoute);
+   cruise.hidden=!viewing&&!cruising;
+   cruise.textContent=cruising?'停止巡航':'自动巡航';
+   modeAvailability(cruise,cruising?!!cruising.intent_revision:canRoute);
+   if(routeHadFocus&&(surveyRow.hidden||focused.hidden))watch.focus({preventScroll:true});
+   if(recovering&&(focused===targetToggle||focused===survey&&survey.disabled||focused===cruise&&cruise.disabled
       ||followButtons.some(([,control])=>control===focused)))watch.focus({preventScroll:true});
    for(const b of directions)b.disabled=directionPending||!!picker||!frameCurrent||!(followReport?.primary||followReport?.manual_control);
   }
@@ -500,7 +506,8 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
     if(!current(epoch))return;
     if(result.mode!==mode)throw Error('camera_mode_unconfirmed');
     modeVersion++;
-    const reason={auto:'等待人物',pets:'等待宠物',survey:'准备巡视',hold:'巡视已停止'}[mode];
+    const reason={auto:'等待人物',pets:'等待宠物',survey:'准备巡视',cruise:'准备巡航',
+                  hold:cruiseControl()?'巡航已停止':'巡视已停止'}[mode];
     previousIntent=result.intent_revision&&prior&&result.intent_revision!==prior?prior:null;
     cameraControl={mode,reason,intent_revision:result.intent_revision};
     statusReadFailed=false;
@@ -509,7 +516,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
    }catch(_){
     if(current(epoch)&&surveyRevision)await poll();
     if(current(epoch)&&(!surveyRevision||cameraControl?.intent_revision===surveyRevision)){
-     setStatus(mode==='survey'?'巡视状态待确认':mode==='hold'?'停止状态待确认':'暂时无法切换跟随');
+     setStatus({survey:'巡视状态待确认',cruise:'巡航状态待确认',hold:'停止状态待确认'}[mode]||'暂时无法切换跟随');
     }
    }finally{modePending=false;if(owns())syncControls();}
   }
@@ -521,7 +528,11 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
   const survey=btn('巡视一轮',()=>surveying()
    ? changeMode('hold',surveyControl().intent_revision)
    : changeMode('survey'));
-  const surveyRow=add(h('div',null,{class:'camera-survey'}),surveyReadback,survey);
+  const cruise=btn('自动巡航',()=>cruiseControl()
+   ? changeMode('hold',cruiseControl().intent_revision)
+   : changeMode('cruise'));
+  const routeActions=add(h('div',null,{class:'camera-route-actions'}),survey,cruise);
+  const surveyRow=add(h('div',null,{class:'camera-survey'}),surveyReadback,routeActions);
   for(const [direction,label]of [['up','向上'],['left','向左'],['right','向右'],['down','向下']]){
    const control=btn(null,async()=>{
     if(!owns()||directionPending||!live()||picker)return;
@@ -565,7 +576,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
      if(picker?.revision&&(!selectingMode()||cameraControl?.intent_revision!==picker.revision||!report.follow_target_available))leavePicker();
      if(picker)void readTargetPhoto(picker);
      else setStatus(recovering?'实时画面 · 感知恢复中':
-      report.recognition_enabled===false||surveyControl()?'实时画面':cameraControl?.reason||'实时画面');
+      report.recognition_enabled===false||surveyControl()||cruiseControl()?'实时画面':cameraControl?.reason||'实时画面');
     }else{
      leavePicker();
      clearFrame();
@@ -615,7 +626,7 @@ export function mountExperience(root,{page,go,legacyConnections,legacyRules,snap
   void readPower().then(()=>{if(start&&owns()&&power?.enabled)watch.click();});
   void poll();
   previewTimer=setInterval(()=>{
-   if(viewing||surveying()||(!globalThis.document?.hidden&&Date.now()-lastPoll>=4500))return poll();
+   if(viewing||surveying()||cruiseControl()||(!globalThis.document?.hidden&&Date.now()-lastPoll>=4500))return poll();
   },1500);
  }
 

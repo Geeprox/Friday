@@ -17,7 +17,8 @@ import stat
 
 TARGET_MODES = {'person_target', 'pet_target'}
 PET_MODES = {'pets', 'pet_target'}
-CAMERA_MODES = {'auto', 'pets', 'hold', 'survey'} | TARGET_MODES
+PERSISTENT_MODES = {'auto', 'pets', 'hold', 'cruise'}
+CAMERA_MODES = PERSISTENT_MODES | {'survey'} | TARGET_MODES
 
 
 def camera_intent_readback(snapshot, *, mode, revision, status):
@@ -29,7 +30,7 @@ def camera_intent_readback(snapshot, *, mode, revision, status):
                       reason={'hold': '停留当前视角', 'survey': '准备巡视'}.get(mode, '等待画面'),
                       view_usable=False, target_locked=False, survey_attempts=0,
                       survey_confirmed_moves=0, survey_total_steps=None, survey_result=None, survey_interruption=None,
-                      patrol_view_state='idle')
+                      patrol_view_state='idle', event_focus=None)
     return report
 
 
@@ -124,7 +125,7 @@ class CameraIntentStore:
                     or set(value) != {'version', 'camera', 'binding', 'mode', 'revision'}
                     or type(value['version']) is not int or value['version'] != 1
                     or value['camera'] != self.camera or value['binding'] != self.binding
-                    or value['mode'] not in ('auto', 'pets', 'hold')
+                    or value['mode'] not in PERSISTENT_MODES
                     or not isinstance(value['revision'], str)
                     or not re.fullmatch(r'[a-f0-9]{32}', value['revision'])):
                 raise ValueError('invalid_camera_intent')

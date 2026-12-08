@@ -15,6 +15,7 @@ import pytest
 
 from homeplane.embodied.camera_audio import AudioIngress, PCMFramer
 from homeplane.embodied.camera_provenance import camera_source_context
+from homeplane.embodied.care_activity import CareActivity
 from homeplane.embodied.safety import SafetyPolicy, SafetyRuntime, SafetyStore
 from homeplane.embodied.sound_model import AppleSoundProcess, catalog, sound_result
 from homeplane.embodied.sound_review import SoundReviewer
@@ -36,7 +37,7 @@ async def settle():
 
 
 class Journey:
-    def __init__(self, tmp_path, monkeypatch, *, enabled=True, sound=True):
+    def __init__(self, tmp_path, monkeypatch, *, enabled=True, sound=True, activity=None):
         from homeplane.embodied import safety as module
         self.clock = 0.
         monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:self.clock,time=lambda:1000+self.clock))
@@ -45,7 +46,8 @@ class Journey:
         self.store = SafetyStore(tmp_path/'events.sqlite')
         self.store.configure(SafetyPolicy(enabled=enabled,sound_review=sound))
         self.engine = Engine()
-        self.runtime = SafetyRuntime(self.store,sound_engine=self.engine,speaker=SimpleNamespace(say=AsyncMock()))
+        self.runtime = SafetyRuntime(self.store, sound_engine=self.engine,
+                                     speaker=SimpleNamespace(say=AsyncMock()), activity=activity)
         self.runtime.sound.clock = lambda:self.clock
         self.framer = PCMFramer(CAMERA,'a'*32)
         self.gate = AudioIngress(CAMERA,'a'*32)
@@ -86,6 +88,99 @@ async def test_actual_qualified_audio_creates_one_reviewable_event_without_audio
         assert all(len(call.args[0])==64000 for call in j.engine.analyze.call_args_list)
         assert len(j.runtime.sound.windows[CAMERA['id']].packets)==10
     finally:await j.runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_admitted_sound_records_real_analysis_windows_independently_of_event_throttle(tmp_path, monkeypatch):
+    j = Journey(tmp_path, monkeypatch)
+    j.engine.readiness = lambda: dict(available=True, infant_cry_supported=True)
+    infant = {'kind': 'crying', 'confidence': .96, 'infant_cry': True}
+    j.engine.analyze.side_effect = [None, infant, infant, None, infant, infant, None, None, None, None]
+    try:
+        for i in range(78):
+            await j.tick(i)
+    finally:
+        await j.runtime.close()
+    timeline = j.store.cry_timeline.report(990, 1040)
+    assert timeline['state'] == 'observed'
+    assert timeline['started_count'] == 2
+    assert len(j.store.events()) == 1
+    assert 8 <= timeline['observed_seconds'] <= 8.1
+    assert 12 <= timeline['analyzed_seconds'] < 16
+
+
+@pytest.mark.asyncio
+async def test_one_strong_window_reaches_the_timeline_without_a_sustained_event(tmp_path, monkeypatch):
+    j = Journey(tmp_path, monkeypatch)
+    j.engine.readiness = lambda: dict(available=True, infant_cry_supported=True)
+    strong = dict(kind='crying', confidence=.98, infant_cry=True, brief_infant_cry=True)
+    ordinary = dict(kind='crying', confidence=.90, infant_cry=True)
+    j.engine.analyze.side_effect = [strong, None, ordinary, None, None, None]
+    try:
+        for i in range(43):
+            await j.tick(i)
+    finally:
+        await j.runtime.close()
+    timeline = j.store.cry_timeline.report(990, 1040)
+    assert timeline['started_count'] == 1
+    assert timeline['observed_seconds'] == 2
+    assert j.store.events() == []
+    j.runtime.speaker.say.assert_not_awaited()
+
+
+@pytest.mark.parametrize("brief, positive_until", [(True, 11.5), (False, 13.5), (False, 21.5)])
+@pytest.mark.asyncio
+async def test_confirmed_infant_cry_starts_same_camera_evidence_during_routine_cooldown(
+        tmp_path, monkeypatch, brief, positive_until):
+    activity = CareActivity(tmp_path, clock=lambda: 1000 + j.clock, steady=lambda: j.clock)
+    activity.enabled = True
+    activity.reload_at = float("inf")
+    note_cry = activity.note_cry
+    cue_times = []
+
+    def record_cue(camera, source, started, heard):
+        cue_times.append(heard)
+        return note_cry(camera, source, started, heard)
+
+    monkeypatch.setattr(activity, "note_cry", record_cue)
+    j = Journey(tmp_path, monkeypatch, activity=activity)
+    j.engine.readiness = lambda: dict(available=True, infant_cry_supported=True)
+    j.engine.analyze.side_effect = lambda _: (
+        dict(kind="crying", confidence=.98, infant_cry=True, brief_infant_cry=brief)
+        if 9 <= j.clock < positive_until else None
+    )
+    people = [dict(id=1, box=dict(x=.2, y=.3, w=.3, h=.4))]
+    camera, session = CAMERA["id"], "a" * 32
+    try:
+        for index in range(130):
+            j.clock = index / 5
+            await j.runtime.sync_policy()
+            j.runtime.capture_frame(camera, session, CONTEXT, j.clock)
+            jpeg = f"\xff\xd8{index}\xff\xd9".encode("latin1")
+            assert j.runtime.offer(camera, "visual-session", people, j.clock, j.clock, stable=True,
+                                   jpeg=jpeg, source_context=CONTEXT, source_name="回放镜头", capture_session=session)
+            await j.runtime.drain()
+            stamp = 1000 + j.clock
+            frame = dict(type="frame", received_at=stamp, capture_session=session, camera_source_context=CONTEXT)
+            assert j.gate.observe_frame(frame, wall=stamp, mono=j.clock)
+            packet, = j.framer.push(bytes(6400), received=stamp, decoded=stamp, wall=stamp, mono=j.clock)
+            j.runtime.observe_audio(camera, j.gate.accept(packet, wall=stamp, mono=j.clock))
+            await settle()
+        await asyncio.gather(*activity.writes.values())
+        normal, followup = activity.inbox.pending(now=1000 + j.clock)
+        assert normal["ended"] < followup["captured"] and not normal.get("cry_followup")
+        assert followup["cry_followup"] and not followup["critical"] and not followup["capture_interrupted"]
+        assert followup["capture_session"] == session and followup["camera_source_context"] == CONTEXT
+        assert followup["view_token"] == normal["view_token"]
+        assert not activity.review_pending(camera, "visual-session")
+        assert not activity.confirmed_focus(camera, "visual-session")
+        assert len(activity.inbox.frames(followup["id"])) >= 8
+    finally:
+        await j.runtime.close()
+    heard, = j.store.cry_timeline.report(1000, 1030)["episodes"]
+    confirmed, = cue_times
+    assert followup["started"] <= heard["start"] + 1.
+    assert followup["ended"] >= 1000 + confirmed + 6.
 
 
 @pytest.mark.asyncio
@@ -481,6 +576,33 @@ def test_host_vocabulary_is_authoritative_and_competing_sounds_are_not_alerts():
     assert sound_result(reply(scores={'baby_crying':.84,'screaming':.02}),supported) is None
 
 
+def test_apple_parent_cry_label_does_not_cancel_specific_infant_evidence():
+    supported = catalog(['baby_crying', 'crying_sobbing', 'screaming'])
+    infant = {'baby_crying': .95, 'crying_sobbing': .97, 'screaming': .05}
+    assert sound_result(reply(scores=infant), supported) == {
+        'kind': 'crying', 'confidence': .97, 'infant_cry': True,
+    }
+    assert sound_result(reply(scores=infant, competing_confidence=.9), supported) is None
+    adult = dict(infant, baby_crying=.25)
+    assert sound_result(reply(scores=adult), supported) == {'kind': 'crying', 'confidence': .97}
+
+
+def test_brief_cry_checks_the_specific_child_score_rivals_and_full_window():
+    supported = catalog(['baby_crying', 'crying_sobbing', 'sobbing', 'screaming'])
+    scores = dict(baby_crying=.96, crying_sobbing=.99, sobbing=.02, screaming=.03)
+    strong = reply(scores=scores)
+    assert sound_result(strong, supported, allow_brief_cry=True)['brief_infant_cry'] is True
+    assert 'brief_infant_cry' not in sound_result(strong, supported)
+    for response in (
+        reply(scores=dict(scores, baby_crying=.94)),
+        reply(scores=dict(scores, sobbing=.77)),
+        reply(scores=scores, competing_confidence=.77),
+        dict(windows=[dict(strong['windows'][0], offset=.25, duration=1.75)]),
+    ):
+        result = sound_result(response, supported, allow_brief_cry=True)
+        assert result['infant_cry'] is True and 'brief_infant_cry' not in result
+
+
 def test_infant_label_must_be_distinct_from_other_cry_labels_on_every_native_result():
     supported = catalog(['baby_crying', 'crying'])
     infant = reply(scores={'baby_crying': .96, 'crying': .02})
@@ -560,7 +682,9 @@ async def test_native_adapter_validates_protocol_and_releases_the_exact_process(
     model=AppleSoundProcess(binary,tmp_path,budget=lambda:SimpleNamespace(total_bytes=8*1024**3,free_percent=50,load=0,cores=4))
     assert model.readiness()['available'] and not model.readiness()['labels_verified'];spawn.assert_not_awaited()
     assert model.readiness()['infant_cry_supported'] is None
-    assert await model.analyze(bytes(64000))=={'kind':'crying','confidence':.95,'infant_cry':True}
+    assert await model.analyze(bytes(64000)) == {
+        'kind': 'crying', 'confidence': .95, 'infant_cry': True, 'brief_infant_cry': True,
+    }
     assert model.readiness()['infant_cry_supported'] is True
     request=json.loads(process.stdin.write.call_args.args[0]);assert len(base64.b64decode(request['pcm']))==64000
     assert request['identifiers']==['baby_crying']

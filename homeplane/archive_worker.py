@@ -383,6 +383,32 @@ def inspect(root_fd, paths, executable):
     return {"files": rows, "media_copied": False}
 
 
+def scan_window(root_fd, request):
+    """只枚举已绑定目录中与事件时间相交的摄像头原片。"""
+    if set(request) != {"folder", "start", "end"}:
+        raise ValueError("archive_invalid_job")
+    folder, start, end = request["folder"], request["start"], request["end"]
+    if not (isinstance(start, str) and isinstance(end, str)
+            and re.fullmatch(r"[0-9]{14}", start) and re.fullmatch(r"[0-9]{14}", end) and start < end):
+        raise ValueError("archive_invalid_job")
+    fd = open_beneath(root_fd, folder, directory=True)
+    files = []
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"[0-9]{2}_([0-9]{14})_([0-9]{14})\.(?:mp4|mov)", entry.name, re.IGNORECASE)
+                if not match or match[1] >= end or match[2] <= start or not entry.is_file(follow_symlinks=False):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                files.append(dict(relative_path=str(Path(folder) / entry.name), folder=folder,
+                                  filename=entry.name, size_bytes=info.st_size, signature=signature(info)))
+                if len(files) > 16:
+                    raise ValueError("archive_segment_budget")
+    finally:
+        os.close(fd)
+    return {"files": files, "media_read": False}
+
+
 def run(root, operation, request=None):
     fd = root_handle(root)
     try:
@@ -393,6 +419,8 @@ def run(root, operation, request=None):
             if set(request) != {"paths", "ffprobe"}:
                 raise ValueError("archive_invalid_job")
             return {"status": "readable", **inspect(fd, request["paths"], request["ffprobe"])}
+        if operation == "scan-window":
+            return {"status": "readable", **scan_window(fd, request or {})}
         if operation == "playback-info":
             return {"status": "readable", **playback_info(fd, request or {})}
         raise ValueError("archive_invalid_job")
@@ -403,7 +431,7 @@ def run(root, operation, request=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("--operation", choices=["scan", "inspect", "playback-info", "range"], required=True)
+    parser.add_argument("--operation", choices=["scan", "inspect", "playback-info", "range", "scan-window"], required=True)
     args = parser.parse_args()
     try:
         import sys

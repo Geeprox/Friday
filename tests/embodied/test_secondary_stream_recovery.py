@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeplane.care_coverage import CareCoverage
 from homeplane.embodied.party_camera import PartyCamera
 
 from homeplane.embodied import camera_recognition, previews, ptz_control
@@ -28,9 +29,12 @@ CAMERA = dict(id='cam_1111111111', name='Synthetic', room='Synthetic')
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', [b'', b'{private-invalid-json', b'[]\n',
-                                   OSError('private-pipe-error'), ValueError('private-line-limit')])
-async def test_capture_fault_revokes_live_inputs_before_blocked_inference_returns(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(('fault', 'ptz_supported'), [
+    (b'', True), (b'{private-invalid-json', True), (b'[]\n', True),
+    (OSError('private-pipe-error'), True), (ValueError('private-line-limit'), True), (b'', False),
+])
+async def test_capture_fault_revokes_live_inputs_before_blocked_inference_returns(
+        tmp_path, monkeypatch, fault, ptz_supported):
     reads = asyncio.Queue()
     accepted, entered, release, delivered = (asyncio.Event() for _ in range(4))
     observed, cleared, restored, capture_frames = [], [], [], []
@@ -94,7 +98,12 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
     monkeypatch.setattr(previews, 'camera_is_open', AsyncMock(return_value=True))
     monkeypatch.setattr(previews, 'camera_storage', lambda _: tmp_path)
     monkeypatch.setattr(previews, 'capture_environment', lambda *_: {})
-    monkeypatch.setattr(ptz_control, 'Transport', lambda _: io)
+    def transport(_):
+        if not ptz_supported:
+            raise ValueError('miot_capability_unavailable')
+        return io
+
+    monkeypatch.setattr(ptz_control, 'Transport', transport)
     monkeypatch.setattr(ptz_control, 'CameraLease', Lease)
     monkeypatch.setattr(camera_recognition, 'CameraRecognition', lambda *_: Recognizer())
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
@@ -124,12 +133,14 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
                 await asyncio.sleep(0)
         capture = json.loads(process.stdin.write.call_args_list[0].args[0])
         assert not capture['audio']
+        assert capture['motor'] is ptz_supported
         reads.put_nowait(frame(capture['capture_session']))
         await asyncio.wait_for(accepted.wait(), .5)
         await asyncio.sleep(0)
         assert item['state'] == 'live' and item['frames'] == 1
         status = pool.status(CAMERA['id'])
         assert status['recognition'] == 'running' and 0 <= status['latency_ms'] < 500
+        assert status['manual_control'] is ptz_supported
         reads.put_nowait(frame(capture['capture_session']))
         await asyncio.wait_for(entered.wait(), .5)
         assert not task.done() and wall.frame(CAMERA['id'])
@@ -151,7 +162,7 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
         await asyncio.wait_for(task, .5)
         assert len(observed) == 1, 'Retired inference reached the real observation callback'
         assert item['frames'] == 1 and item['frame'] is None
-        assert restored == [True] and io.close.await_count == 1
+        assert len(restored) == io.close.await_count == int(ptz_supported)
         assert process.returncode is not None
     finally:
         release.set()
@@ -338,7 +349,7 @@ async def test_background_owner_waits_for_native_stream_recovery(
 
     async def recognize(packet, *, source_current, on_vision_failure):
         assert source_current()
-        return dict(camera=CAMERA['id'], session='synthetic-stream', people=[], hands=[],
+        return dict(camera=CAMERA['id'], session='synthetic-stream', people=[], hands=[], scene_visible=True,
                     now=now, captured_mono=packet['received_at'])
 
     async def observation(value, process):
@@ -361,9 +372,22 @@ async def test_background_owner_waits_for_native_stream_recovery(
                                 on_observation=observation, on_clear=cleared,
                                 on_capture_frame=lambda *_: received_latest.set())
     camera_id = CAMERA['id']
+    context = camera_source_context(selected)
     item = dict(state='connecting', mode='hold', mode_revision='synthetic-hold', received_at=0, frames=0,
-                expires=now + 90, shutter_changed=False)
+                source_context=context, expires=now + 90, shutter_changed=False)
     pool.sessions[camera_id] = item
+    coverage = CareCoverage(tmp_path)
+    sources = [dict(id=camera_id, name="回放镜头", source_context=context)] + [
+        dict(id=f'cam_{i:010d}', name=f'稳定镜头 {i}', source_context=str(i) * 64) for i in (2, 3, 4)
+    ]
+
+    def sample_health():
+        intact = [dict(camera=source["id"], source_context=source["source_context"], state="live",
+                       recognition="running", view_state="usable") for source in sources[1:]]
+        live_preview = wall.frame(camera_id)
+        current = dict(pool.status(camera_id), preview_fresh=live_preview is not None,
+                       preview_at=live_preview[1] if live_preview else None)
+        coverage.observe(sources, dict(owned=True, camera_sessions=[current, *intact]), at=now, tick=now)
 
     def frame():
         jpeg = base64.b64encode(b'\xff\xd8SYNTHETIC-NOT-CAMERA-PIXELS\xff\xd9').decode()
@@ -379,9 +403,14 @@ async def test_background_owner_waits_for_native_stream_recovery(
         assert await asyncio.wait_for(observed.get(), 2) == (now, capture)
         assert await asyncio.wait_for(receive_waits.get(), 2) == now
         assert pool.status(camera_id)['state'] == 'live' and wall.frame(camera_id)
+        sample_health()
         shutter_reads = read_shutter.await_count
         shutter_open = open_after_gap
-        now += silence
+        for _ in range(silence // 5):
+            now += 5
+            sample_health()
+        (fault,) = coverage.faults(now, 30)
+        assert fault["start"] == 1005 and fault["recovered_at"] is None
         readback_refresh = refresh_during_readback and silence < 85
         assert pool.status(camera_id)['state'] == 'stale'
         assert pool.frame(camera_id) is None and wall.frame(camera_id) is None
@@ -400,11 +429,22 @@ async def test_background_owner_waits_for_native_stream_recovery(
             assert capture.returncode == 0
             cleared.assert_called_once_with(camera_id)
         assert pool.status(camera_id)['state'] == outcome
+        now += .01
+        sample_health()
+        day = coverage.window(1000, now)
+        (record,) = day["interruptions"]
+        expected_outcome = {"live": "recovered", "shutter_closed": "paused", "unavailable": None}
+        assert record["outcome"] == expected_outcome[outcome]
+        if outcome == "live":
+            assert record["ended_at"] == now and pool.status(camera_id)["recognition"] == "running"
+        intact = [lane for lane in day["cameras"] if lane["id"] != camera_id]
+        assert all(lane["usable_seconds"] == pytest.approx(now - 1000, abs=.001) for lane in intact)
         spawn.assert_awaited_once()
         assert all(json.loads(call.args[0]).get('action') != 'motor_step' for call in capture.stdin.write.call_args_list)
     finally:
         owner.cancel()
         await asyncio.gather(owner, return_exceptions=True)
+        await coverage.close()
     lease.release.assert_awaited_once()
 
 

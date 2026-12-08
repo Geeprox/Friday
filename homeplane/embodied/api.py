@@ -46,7 +46,7 @@ class MiHomeConnection(BaseModel):
 class CameraControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
     direction: str | None = Field(default=None,pattern="^(left|right|up|down)$")
-    mode: str | None = Field(default=None,pattern="^(hold|auto|pets|survey)$")
+    mode: str | None = Field(default=None,pattern="^(hold|auto|pets|survey|cruise)$")
     survey_revision: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
 
 
@@ -148,7 +148,8 @@ class ModelIntent(BaseModel):
     voice_revision:int|None=Field(default=None,ge=0,strict=True)
 
 
-def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None, archive=None, home_flow=None, miloco_read_only=False):
+def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None, archive=None,
+                  originals=None, home_flow=None, miloco_read_only=False):
     router = APIRouter()
     from .voice_preferences import install as install_voice_preferences
     voice_preferences=install_voice_preferences(router,private=PRIVATE)
@@ -159,7 +160,8 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
         return panel_source(core)
     install_speech_output(router,get_service=get_speech_service)
     from .safety_api import install as install_safety
-    service.safety_output = install_safety(router, service, archive=archive,infrastructure=infrastructure, speaker=Speaker(get_speech_service))
+    service.safety_output = install_safety(router, service, archive=archive, originals=originals,
+                                           infrastructure=infrastructure, speaker=Speaker(get_speech_service))
     devices = DeviceCommands(core, lock, service)
     if home_flow is not None:
         from .voice_questions import install as install_voice_questions

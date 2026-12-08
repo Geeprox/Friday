@@ -22,6 +22,35 @@ def token_usage(payload):
     return sum(values)
 
 
+def response_text(payload):
+    if payload.get("status") != "completed":
+        raise EnhancementUnavailable("api_response_incomplete")
+    output = []
+    items = payload.get("output")
+    if not isinstance(items, list):
+        raise EnhancementUnavailable("api_response_invalid")
+    for item in items:
+        if not isinstance(item, dict):
+            raise EnhancementUnavailable("api_response_invalid")
+        if item.get("type") == "message":
+            contents = item.get("content")
+            if not isinstance(contents, list):
+                raise EnhancementUnavailable("api_response_invalid")
+            for content in contents:
+                if not isinstance(content, dict):
+                    raise EnhancementUnavailable("api_response_invalid")
+                if content.get("type") == "refusal":
+                    raise EnhancementUnavailable("api_refused")
+                if content.get("type") == "output_text" and isinstance(content.get("text"), str):
+                    output.append(content["text"])
+        elif item.get("type") != "reasoning":
+            raise EnhancementUnavailable("api_response_invalid")
+    text = "".join(output)
+    if not text or len(text.encode()) > 16384:
+        raise EnhancementUnavailable("api_response_invalid")
+    return text
+
+
 def image_size_rejected(status, payload):
     """只识别服务端在生成前明确拒绝的尺寸参数。"""
     error = payload.get("error")
@@ -40,6 +69,7 @@ class OpenAIClient:
         enabled = {
             "responses": config.cloud_text and config.provider in {"openai", "auto"},
             "decisions": config.cloud_text and config.provider in {"openai", "auto"},
+            "care_vision": config.provider in {"openai", "auto"},
             "images": config.cloud_images and config.provider != "local",
             "realtime": config.cloud_voice and config.provider != "local",
         }
@@ -60,7 +90,8 @@ class OpenAIClient:
                    enforce_daily_limits=True, ktv_lookup=False):
         config, key = self.authorize(capability)
         encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
-        if len(encoded) > 65536 or time.monotonic() >= deadline:
+        request_limit = 6 * 1024 * 1024 if capability == "care_vision" else 65536
+        if len(encoded) > request_limit or time.monotonic() >= deadline:
             raise EnhancementUnavailable("request_budget_exceeded")
         identifier = hashlib.sha256(capability.encode() + request_id.encode() + encoded).hexdigest()
         await asyncio.to_thread(
@@ -110,7 +141,7 @@ class OpenAIClient:
                             )
                         if not payload:
                             raise EnhancementUnavailable("api_response_invalid")
-            actual = token_usage(payload) if capability in {"responses", "decisions"} else 0
+            actual = token_usage(payload) if capability in {"responses", "decisions", "care_vision"} else 0
             await asyncio.to_thread(self.ledger.settle, identifier, text_tokens=actual)
             if not self.configuration_current(config, key):
                 raise EnhancementUnavailable("intelligence_configuration_changed")
@@ -159,31 +190,7 @@ class OpenAIClient:
         payload = await self.post(
             "responses", "responses", body, request_id=request_id, deadline=deadline, text_tokens=reservation
         )
-        if payload.get("status") != "completed":
-            raise EnhancementUnavailable("api_response_incomplete")
-        output = []
-        items = payload.get("output")
-        if not isinstance(items, list):
-            raise EnhancementUnavailable("api_response_invalid")
-        for item in items:
-            if not isinstance(item, dict):
-                raise EnhancementUnavailable("api_response_invalid")
-            if item.get("type") == "message":
-                contents = item.get("content")
-                if not isinstance(contents, list):
-                    raise EnhancementUnavailable("api_response_invalid")
-                for content in contents:
-                    if not isinstance(content, dict):
-                        raise EnhancementUnavailable("api_response_invalid")
-                    if content.get("type") == "refusal":
-                        raise EnhancementUnavailable("api_refused")
-                    if content.get("type") == "output_text" and isinstance(content.get("text"), str):
-                        output.append(content["text"])
-            elif item.get("type") != "reasoning":
-                raise EnhancementUnavailable("api_response_invalid")
-        text = "".join(output)
-        if not text or len(text.encode()) > 16384:
-            raise EnhancementUnavailable("api_response_invalid")
+        text = response_text(payload)
         return {
             "text": text,
             "simulated": False,

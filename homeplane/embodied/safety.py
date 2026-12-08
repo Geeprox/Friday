@@ -17,11 +17,15 @@ import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..care_cry_timeline import CryRecorder, CryTimeline
+from ..care_incidents import SCHEMA as CARE_INCIDENT_SCHEMA
+from ..care_incidents import candidate_views, group_id, link_view
+from .camera_event_focus import EVENT_FOCUS_TAIL_SECONDS, PRIORITY, CameraEventFocus, important_kind
 from .pose_rules import iou
 from .safety_recording import SafetyAdmissionChanged
 from .safety_storage import SafetyIO, SafetyStorageBusy
@@ -98,6 +102,7 @@ class SafetyStore:
 
     def __init__(self, path):
         self.path = Path(path)
+        self.cry_timeline = CryTimeline(self.path.with_suffix(".cry.sqlite"))
         self.last_prune = -math.inf
 
     @contextmanager
@@ -115,12 +120,21 @@ class SafetyStore:
             CREATE TABLE IF NOT EXISTS safety_sound_search (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS safety_events
               (id TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS care_observations
+              (id TEXT PRIMARY KEY, captured REAL NOT NULL, value TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS care_observations_captured ON care_observations(captured);
+            CREATE TABLE IF NOT EXISTS care_alerts
+              (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+               created REAL NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS care_recording_requests
+              (id TEXT PRIMARY KEY, event TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS safety_frames
               (event TEXT NOT NULL, ordinal INTEGER NOT NULL, at REAL NOT NULL, jpeg BLOB NOT NULL,
                PRIMARY KEY(event, ordinal));
             CREATE TABLE IF NOT EXISTS safety_output
               (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL);
             """)
+            db.executescript(CARE_INCIDENT_SCHEMA)
             with db:
                 yield db
         finally:
@@ -243,10 +257,48 @@ class SafetyStore:
                 'visual_kind', 'observation')
         return all(saved.get(key) == event.get(key) for key in keys)
 
-    def create(self, event, frames=(), *, policy_revision=None, feature=None, guard=None, event_id=None):
+    @staticmethod
+    def _care_recording_request(event):
+        captured, identifier = event.get("captured_at"), event.get("id")
+        if (not important_kind(event) or not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
+                or type(captured) not in (int, float) or not 15 <= captured < 253402300785):
+            return None
+        fields = ("id", "kind", "visual_kind", "simulated", "camera", "camera_name", "camera_source_context",
+                  "capture_session", "captured_at", "message", "care_group")
+        return {key: event[key] for key in fields if key in event}
+
+    @staticmethod
+    def _remember_care_observation(db, event):
+        from homeplane.care_daily import report_observation
+
+        value = report_observation(event)
+        if value is not None:
+            saved = json.dumps(value, ensure_ascii=False)
+            db.execute("INSERT OR REPLACE INTO care_observations VALUES (?,?,?)",
+                       (value["id"], value["captured"], saved))
+            if value["urgent"] and group_id(value) == value["id"]:
+                db.execute("""
+                    INSERT INTO care_alerts(id,created,value) VALUES (?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET value=excluded.value
+                """, (value["id"], event["at"], saved))
+            elif value["review"] == "false_alarm":
+                db.execute("DELETE FROM care_alerts WHERE id=?", (value["id"],))
+
+    def care_candidate_views(self, event):
+        with self.connect() as db:
+            return candidate_views(db, event)
+
+    def create(self, event, frames=(), *, policy_revision=None, feature=None, guard=None, event_id=None,
+               matched_care_views=()):
+        model_activity = False
         if event_id is not None:
             kind = event.get('kind')
             scoped_review = kind in ('sound_review', 'visual_review') and feature == kind and policy_revision is not None
+            if kind == 'visual_review':
+                from .camera_event_focus import CARE_MODEL_BASIS, CARE_MODEL_ROUTINE, CARE_MODEL_URGENT
+                model_activity = (event.get('basis') == CARE_MODEL_BASIS and
+                                  event.get('visual_kind') in CARE_MODEL_ROUTINE | CARE_MODEL_URGENT)
+                scoped_review = scoped_review or model_activity
             if (not isinstance(event_id, str) or not re.fullmatch(r'[a-f0-9]{32}', event_id)
                     or kind != 'fall' and not scoped_review):
                 raise ValueError('safety_event_key_invalid')
@@ -269,10 +321,26 @@ class SafetyStore:
                     if not self.same_recording(saved, event):
                         raise SafetyAdmissionChanged('safety_event_changed')
                     return saved
+                if model_activity:
+                    prior = db.execute("SELECT value FROM care_observations WHERE id=?", (event_id,)).fetchone()
+                    if prior:
+                        # 关键帧已滚动清理后，队列重放也沿用已有的审阅决定。
+                        saved = json.loads(prior[0])
+                        if (saved['kind'], saved['captured']) != (event['visual_kind'], event['captured_at']):
+                            raise SafetyAdmissionChanged('safety_event_changed')
+                        prior_fields = {key: saved[key] for key in ('review', 'care_group') if key in saved}
+                        return dict(event, **prior_fields)
+            if model_activity:
+                link_view(db, event, matched_care_views)
             db.execute(
                 "INSERT INTO safety_events VALUES (?,?,?)",
                 (event["id"], event["at"], json.dumps(event, ensure_ascii=False)),
             )
+            self._remember_care_observation(db, event)
+            request = self._care_recording_request(event)
+            if request is not None:
+                db.execute("INSERT OR IGNORE INTO care_recording_requests VALUES (?,?)",
+                           (request["id"], json.dumps(request, ensure_ascii=False)))
             for ordinal, (stamp, jpeg) in enumerate(list(frames)[-16:]):
                 if isinstance(jpeg, bytes) and 0 < len(jpeg) <= self.MAX_FRAME:
                     db.execute(
@@ -299,6 +367,9 @@ class SafetyStore:
                 "UPDATE safety_events SET value=? WHERE id=?",
                 (json.dumps(value, ensure_ascii=False), event_id),
             )
+            self._remember_care_observation(db, value)
+            if value.get("review") == "false_alarm":
+                db.execute("DELETE FROM care_recording_requests WHERE id=?", (event_id,))
         return value
 
     def event(self, event_id):
@@ -430,6 +501,76 @@ class SafetyStore:
                 if not policy.enabled or not policy.announce or policy.revision != revision:
                     return False
         return True
+
+    def care_review_candidates(self, activated):
+        from homeplane.care_daily import report_observation
+
+        with self.connect() as db:
+            from .camera_event_focus import CARE_MODEL_BASIS
+            rows = db.execute("""
+                SELECT value FROM safety_events WHERE at>=? AND COALESCE(json_extract(value,'$.basis'),'')<>? ORDER BY at
+            """, (activated, CARE_MODEL_BASIS))
+            candidates = (report_observation(json.loads(value)) for value, in rows)
+            return [item for item in candidates
+                    if item and item["kind"] != "crying" and item["review"] != "false_alarm"]
+
+    def care_review_input(self, event_id):
+        with self.connect() as db:
+            return db.execute("""
+                SELECT at,jpeg FROM safety_frames WHERE event=? ORDER BY at,ordinal
+            """, (event_id,)).fetchall()
+
+    def pending_care_recordings(self):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            pending = {identifier: json.loads(raw) for identifier, raw in db.execute(
+                "SELECT id,event FROM care_recording_requests")}
+            # 兼容升级前仍保存在近期历史里的事件，读取元数据即可。
+            requests = dict(pending)
+            for identifier, raw in db.execute("SELECT id,value FROM safety_events"):
+                if identifier not in requests:
+                    if request := self._care_recording_request(json.loads(raw)):
+                        requests[identifier] = request
+            return list(requests.values()), list(pending)
+
+    def finish_care_recording_requests(self, identifiers):
+        with self.connect() as db:
+            db.executemany("DELETE FROM care_recording_requests WHERE id=?",
+                           ((identifier,) for identifier in identifiers))
+
+    def care_alert_current(self, event_id):
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM care_alerts WHERE id=?", (event_id,)).fetchone() is not None
+
+    def care_alerts(self, after, activated):
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT sequence,value FROM care_alerts WHERE sequence>? AND created>=?
+                ORDER BY sequence LIMIT 64
+            """, (after, activated))
+            return [(sequence, json.loads(value)) for sequence, value in rows]
+
+    def care_observations(self, start, end):
+        from homeplane.care_daily import report_observation
+
+        with self.connect() as db:
+            db.execute('BEGIN')
+            current = db.execute('''
+                SELECT value, (SELECT MIN(ordinal) FROM safety_frames WHERE event=e.id AND e.at>=?)
+                FROM safety_events e
+            ''', (time.time() - self.RETENTION,))
+            # 升级前已有的记录可以沿用。新的摘要与事件在同一事务中写入。
+            result = {}
+            for saved, ordinal in current:
+                event = report_observation(json.loads(saved))
+                if event and start <= event['captured'] < end:
+                    result[event['id']] = dict(event, frame=ordinal)
+            for saved, in db.execute('''
+                SELECT value FROM care_observations WHERE captured>=? AND captured<?
+            ''', (start, end)):
+                event = json.loads(saved)
+                result.setdefault(event['id'], event)
+            return list(result.values())
 
     def events(self):
         with self.connect() as db:
@@ -577,10 +718,23 @@ class FallDetector:
                 return True
         return False
 
-    def confirmed_down(self, camera, session, track):
+    def _current_track(self, camera, session, track):
         state = self.cameras.get(camera)
-        current = state["tracks"].get(str(track)) if state and state["session"] == session else None
-        return bool(current and current["fired"] and current["down"] and not current["down"]["partial"])
+        return state["tracks"].get(str(track)) if state and state["session"] == session else None
+
+    def confirmed_down_at(self, camera, session, track):
+        current = self._current_track(camera, session, track)
+        if current and current["fired"] and current["down"] and not current["down"]["partial"]:
+            return current["down"]["at"]
+        return None
+
+    def recovered_upright(self, camera, session, track, since, now):
+        current = self._current_track(camera, session, track)
+        return (current is not None and current["fired"] and current["upright_since"] is not None
+                and current["upright_since"] > since and 0 <= now - current["last"] <= self.MAX_FRAME_GAP)
+
+    def confirmed_down(self, camera, session, track):
+        return self.confirmed_down_at(camera, session, track) is not None
 
     def observe(self, camera, session, people, now, captured, *, stable, aspect=16 / 9, evaluated_mono=None,
                 coalesced=False):
@@ -739,8 +893,9 @@ class SafetyRuntime:
     SOUND_VIEW_MAX_PENDING = 4
     SOUND_VIEW_SAVE_AGE = 5
 
-    def __init__(self, store, *, labels=lambda: {}, speaker=None, visual_engine=None, sound_engine=None):
+    def __init__(self, store, *, labels=lambda: {}, speaker=None, visual_engine=None, sound_engine=None, activity=None):
         self.store, self.labels, self.speaker = store, labels, speaker
+        self.activity = activity
         self.io = SafetyIO()
         self.policy_io = SafetyIO(max_pending=1, thread_name_prefix='friday-safety-policy-read')
         self.closed = False
@@ -753,6 +908,7 @@ class SafetyRuntime:
         self.last_seen = {}
         self.source_epochs = {}
         self.source_tokens = {}
+        self.event_focuses = {}
         self.sources = {}
         self.capture_sources = {}
         self.pending = OrderedDict()
@@ -775,8 +931,11 @@ class SafetyRuntime:
         from .temporal_review import TemporalReviewer
         self.visual = TemporalReviewer(policy=self._cached_policy, deliver=self._visual_event, engine=visual_engine)
         from .sound_review import SoundReviewer
+        timeline = getattr(self.store, "cry_timeline", None)
         self.sound = SoundReviewer(policy=self._cached_policy, current=self._sound_current,
-                                   deliver=self._sound_event, keyframe=self._sound_keyframe, engine=sound_engine)
+                                   deliver=self._sound_event, keyframe=self._sound_keyframe, engine=sound_engine,
+                                   timeline=CryRecorder(timeline) if timeline is not None else None,
+                                   cry_cue=activity.note_cry if activity is not None else None)
 
     def _policy_current(self):
         return not self.closed and 0 <= time.monotonic() - self.policy_read_at <= self.POLICY_TTL
@@ -842,7 +1001,7 @@ class SafetyRuntime:
         return current
 
     def offer(self, camera, session, people, now, captured, *, stable, jpeg=b'', aspect=16 / 9,
-              source_context=None, source_name=None, capture_session=None):
+              source_context=None, source_name=None, capture_session=None, activity_view=None):
         """Perception never waits for storage; retain only each camera's latest frame."""
         if self.closed:
             return False
@@ -853,6 +1012,10 @@ class SafetyRuntime:
                 return False
         elif capture is not None:
             return False
+        if (self.activity is not None and capture is not None and isinstance(people, list)
+                and type(captured) in (int, float) and 0 <= time.monotonic() - captured <= self.FRAME_TTL):
+            self.activity.offer(camera, capture.session, source_context, session, source_name, captured,
+                                usable=stable if activity_view is None else activity_view, people=people, jpeg=jpeg)
         previous_seen = self.last_seen.get(camera)
         if (capture is not None and previous_seen is not None
                 and type(captured) in (int, float) and captured <= previous_seen):
@@ -860,7 +1023,7 @@ class SafetyRuntime:
         if (not stable or not isinstance(people, list) or len(people) > self.MAX_PEOPLE
                 or type(captured) not in (int, float) or not math.isfinite(captured)
                 or not 0 <= time.monotonic() - captured <= self.FRAME_TTL):
-            self.clear_view(camera)
+            self._clear_local_view(camera)
             return False
         if camera not in self.sources and len(self.sources) >= self.MAX_CAMERAS:
             self.skipped += 1
@@ -868,7 +1031,7 @@ class SafetyRuntime:
         source = (session, source_context)
         if (camera in self.sources and self.sources[camera] != source
                 or previous_seen is not None and not 0 < captured - previous_seen <= self.FRAME_TTL):
-            self.clear_view(camera)
+            self._clear_local_view(camera)
             if capture is not None and self.capture_sources.get(camera) is not capture:
                 return False
         self.sources[camera] = source
@@ -887,7 +1050,7 @@ class SafetyRuntime:
                 self.post_frames.pop(camera, None)
                 self.recording.wake()
             else:
-                self.clear(camera)
+                self._clear_local_source(camera)
             return False
         coalesced = camera in self.pending
         if coalesced:
@@ -911,7 +1074,7 @@ class SafetyRuntime:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    self.clear(args[0])
+                    self._clear_local_source(args[0])
                     self.error = 'safety_observation_failed'
         finally:
             self.observation_task = None
@@ -1007,6 +1170,52 @@ class SafetyRuntime:
                 and source is not None and source[0] == session and source[1] is not None
                 and 0 <= time.monotonic() - self.last_seen.get(camera, -math.inf) <= 1.5)
 
+    def event_focus(self, camera, session):
+        """云台仲裁只消费与当前视角相符的本机事件或复核证据。"""
+        local = self._local_event_focus(camera, session)
+        confirmed = self.activity.confirmed_focus(camera, session) if self.activity is not None else None
+        if confirmed is None:
+            return local
+        event, kind, observed, until = confirmed
+        if local is not None and (PRIORITY[local.kind], local.observed) >= (PRIORITY[kind], observed):
+            return local
+        return CameraEventFocus(event, kind, session, self.source_epochs.get(camera, 0),
+                                observed, until, self.policy_cache.revision)
+
+    def _local_event_focus(self, camera, session):
+        active = self.event_focuses.get(camera)
+        if active is None or active.session != session or not self._current_review_source(camera, session):
+            return None
+        now = time.monotonic()
+        policy = self._cached_policy()
+        if (not policy.enabled or active.revision != policy.revision
+                or active.view_epoch != self.source_epochs.get(camera, 0)):
+            return None
+        if active.kind == "fall" and active.track is not None:
+            if self.detector.recovered_upright(camera, session, active.track, active.observed, now):
+                self.event_focuses.pop(camera, None)
+                return None
+            last = self.detector.confirmed_down_at(camera, session, active.track)
+            if last is not None and 0 <= now - last <= self.FRAME_TTL and last + EVENT_FOCUS_TAIL_SECONDS > active.until:
+                active = replace(active, until=last + EVENT_FOCUS_TAIL_SECONDS)
+                self.event_focuses[camera] = active
+        if now >= active.until:
+            self.event_focuses.pop(camera, None)
+            return None
+        return active
+
+    def _request_event_focus(self, job):
+        kind = important_kind(job.event)
+        if kind is None or not self._current_review_source(job.camera, job.session):
+            return
+        current = self._local_event_focus(job.camera, job.session)
+        if current and (PRIORITY[current.kind] > PRIORITY[kind] or current.observed > job.captured):
+            return
+        track = job.event.get("track") if kind == "fall" else None
+        self.event_focuses[job.camera] = CameraEventFocus(
+            job.identifier, kind, job.session, self.source_epochs.get(job.camera, 0),
+            job.captured, job.captured + EVENT_FOCUS_TAIL_SECONDS, job.revision, track)
+
     def fall_pending(self, camera, session):
         """仅在当前获准来源的疑似跌倒确认或留档期间请求稳定视角。"""
         if not self._current_review_source(camera, session):
@@ -1032,6 +1241,8 @@ class SafetyRuntime:
 
     def review_pending(self, camera, session):
         """Fresh same-source sound or visual review, without starting a model."""
+        if self.activity is not None and self.activity.review_pending(camera, session):
+            return True
         policy = self._cached_policy()
         ring = self.frames.get(camera, {})
         current = (policy.enabled and self._current_review_source(camera, session)
@@ -1103,7 +1314,10 @@ class SafetyRuntime:
         job = self.recording.submit(camera=camera, session=session, context=context, token=self.source_tokens[camera],
             captured=captured, revision=revision, event=event, frames=frames, feature=feature,
             capture_source=self.frames[camera].get('capture'), require_complete=require_complete)
-        return job.receipt if job is not None else False
+        if job is None:
+            return False
+        self._request_event_focus(job)
+        return job.receipt
 
     async def pause_sound(self):
         self.recording.clear(feature='sound_review')
@@ -1134,7 +1348,7 @@ class SafetyRuntime:
             self.policy_revision = policy.revision
             if previous is not None:
                 for camera in set(self.source_tokens) | set(self.capture_sources):
-                    self.clear(camera)
+                    self._clear_local_source(camera)
                 for task, revision in tuple(self.output_revisions.items()):
                     if revision is not None and revision != policy.revision:
                         task.cancel()
@@ -1192,6 +1406,7 @@ class SafetyRuntime:
             token.set()
         self.pending.pop(camera, None)
         self.sources.pop(camera, None)
+        self.event_focuses.pop(camera, None)
         self.source_epochs[camera] = self.source_epochs.get(camera, 0) + 1
         self.visual.clear(camera)
         self.sound.clear(camera, keep_search=keep_sound_search)
@@ -1201,15 +1416,25 @@ class SafetyRuntime:
         self.last_seen.pop(camera, None)
 
     def clear_view(self, camera):
-        """视角失效时清除观测，已确认事件依原采集会话完成留档。"""
+        """实际转向时撤下旧视角，已确认事件依原采集会话完成留档。"""
+        if self.activity is not None:
+            self.activity.retire(camera)
+        self._clear_local_view(camera)
+
+    def _clear_local_view(self, camera):
         if self._capture_source(camera) is None:
-            self.clear(camera)
+            self._clear_local_source(camera)
             return
         self._clear_view(camera, keep_sound_search=True)
         self.recording.maintain()
         self.recording.wake()
 
     def clear(self, camera):
+        if self.activity is not None:
+            self.activity.retire(camera)
+        self._clear_local_source(camera)
+
+    def _clear_local_source(self, camera):
         self.capture_sources.pop(camera, None)
         self._clear_view(camera)
         self.recording.clear(camera)
@@ -1222,7 +1447,7 @@ class SafetyRuntime:
                 self.clear(camera)
         for camera, seen in tuple(self.last_seen.items()):
             if not 0 <= now - seen <= self.FRAME_TTL:
-                self.clear_view(camera)
+                self._clear_local_view(camera)
 
     async def observe(self, camera, session, people, now, captured, *, stable, jpeg=b"", aspect=16 / 9,
                       source_context=None, source_name=None, _admission=None, _coalesced=False, _capture=None):
@@ -1254,7 +1479,7 @@ class SafetyRuntime:
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, SafetyStorageBusy):
             # A full disk or broken safety database must not stop perception.
             if self.source_tokens.get(camera) is token:
-                self.clear(camera)
+                self._clear_local_source(camera)
             self.error = "safety_storage_unavailable"
 
     async def _observe(self, camera, session, people, now, captured, *, stable, jpeg, aspect,
@@ -1265,12 +1490,12 @@ class SafetyRuntime:
             return
         policy = self._cached_policy()
         if not policy.enabled:
-            self.clear(camera)
+            self._clear_local_source(camera)
             return
         if not stable or not 0 <= time.monotonic() - captured <= self.FRAME_TTL:
             # 处理较旧快照时，邮箱可能已经接到同一视角的更新观测。
             if self.last_seen.get(camera, -math.inf) <= captured:
-                self.clear_view(camera)
+                self._clear_local_view(camera)
             return
         if (not isinstance(source_name, str) or not 1 <= len(source_name) <= 80
                 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in source_name)):
@@ -1327,6 +1552,7 @@ class SafetyRuntime:
                 frames=frames,
                 announce=policy.announce)
             if job is not None:
+                self._request_event_focus(job)
                 self.post_frames.setdefault(camera, []).append(
                     dict(id=job.identifier, until=captured + self.recording.POST_WINDOW))
 
@@ -1594,7 +1820,10 @@ class SafetyRuntime:
             failures.extend(await asyncio.gather(*owners, return_exceptions=True))
             self.policy_task = None
             self.retention_task = None
-            failures.extend(await asyncio.gather(self.recording.close(), return_exceptions=True))
+            closing = [self.recording.close()]
+            if self.activity is not None:
+                closing.append(self.activity.close())
+            failures.extend(await asyncio.gather(*closing, return_exceptions=True))
             failures.extend(await asyncio.gather(self.visual.close(), self.sound.close(), return_exceptions=True))
             outputs = tuple(self.tasks)
             for task in outputs:

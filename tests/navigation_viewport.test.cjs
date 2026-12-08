@@ -19,7 +19,7 @@ function setup(page='Games'){
  const nav=new Element('nav'),utility=new Element('nav'),developer={checked:false};let change;
  const media={matches:false,addEventListener:(event,callback)=>{assert.equal(event,'change');change=callback;}};
  const el=(tag,text,attrs={})=>{const n=new Element(tag);n.textContent=text;for(const[k,v]of Object.entries(attrs))n.setAttribute(k,v);return n;};
- const labels=Object.fromEntries(['Home','Devices','Mijia','Cameras','Automations','Activity','Safety','People','Files','Interaction','Games','Settings','System','Developer'].map(x=>[x,[x,'','icon']]));
+ const labels=Object.fromEntries(['Home','Devices','Mijia','Cameras','Automations','Activity','Safety','Care','People','Files','Interaction','Games','Settings','System','Developer'].map(x=>[x,[x,'','icon']]));
  const scope=vm.createContext({document,matchMedia:()=>media,page,peopleAvailable:true,filesAvailable:true,
   pageInfo:labels,$:id=>id==='navigation'?nav:id==='utility-navigation'?utility:developer,el,icon:()=>el('span'),add:(parent,...nodes)=>{parent.append(...nodes);return parent;},button:(text,fn,attrs)=>el('button',text,attrs),go(){}});
  vm.runInContext(navigation,scope);
@@ -45,7 +45,7 @@ test('Escape closes a menu created on desktop and resized to mobile',()=>{
 });
 
 test('focus moves to a visible navigation control when compact mode hides its previous item',()=>{
- for(const page of ['Games','People']){
+ for(const page of ['Games','People','Care']){
   const s=setup(page);s.scope.navigation();const secondary=s.secondary();secondary.querySelector('button').focus();
   s.resize(true);assert.equal(s.document.activeElement,secondary.querySelector('summary'));
   s.resize(false);assert.equal(s.document.activeElement.tagName,'button');

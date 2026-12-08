@@ -21,8 +21,10 @@ from .temporal_model import host_budget
 
 SOUND = DATA / 'bin/friday-sound'
 INFANT_CRY_LABEL = 'baby_crying'
+APPLE_CRY_PARENT = 'crying_sobbing'
+OTHER_CRY_LABELS = ('crying', 'sobbing')
 IDENTIFIERS = {
-    'crying': (INFANT_CRY_LABEL, 'crying', 'sobbing'),
+    'crying': (INFANT_CRY_LABEL, APPLE_CRY_PARENT, *OTHER_CRY_LABELS),
     'scream': ('screaming',),
     'glass_break': ('glass_breaking',),
     'alarm': ('smoke_detector', 'fire_alarm'),
@@ -73,7 +75,7 @@ def catalog(labels):
             for kind, wanted in IDENTIFIERS.items() if any(x in labels for x in wanted)}
 
 
-def sound_result(reply, supported):
+def sound_result(reply, supported, *, allow_brief_cry=False):
     """Strict known-vocabulary evidence. Thresholds are trial gates, not accuracy."""
     windows = reply.get('windows') if isinstance(reply, dict) else None
     if not isinstance(windows, list) or not 1 <= len(windows) <= 4:
@@ -98,14 +100,21 @@ def sound_result(reply, supported):
         confidence, kind = ranked[0]
         rival = max(competing, ranked[1][0] if len(ranked) > 1 else 0)
         infant_score = scores.get(INFANT_CRY_LABEL, 0)
-        cry_rival = max((scores.get(name, 0) for name in IDENTIFIERS['crying'][1:]), default=0)
-        infant_cry = (kind == 'crying' and infant_score >= .85
-                      and infant_score - max(rival, cry_rival) >= .15)
-        candidates.append((kind, confidence, infant_cry) if confidence >= .85 and confidence-rival >= .15 else None)
+        # Apple 同时给婴儿哭声和 crying_sobbing 上位类别评分。
+        # 后者进入哭声组，组外声音和其它模型的哭声标签仍参与竞争。
+        cry_rival = max(scores.get(name, 0) for name in OTHER_CRY_LABELS)
+        margin = infant_score - max(rival, cry_rival)
+        infant_cry = kind == 'crying' and infant_score >= .85 and margin >= .15
+        brief = (allow_brief_cry and infant_cry and infant_score >= .95 and margin >= .20
+                 and start <= .001 and duration >= 1.999)
+        candidates.append((kind, confidence, infant_cry, brief)
+                          if confidence >= .85 and confidence-rival >= .15 else None)
     if any(x is None for x in candidates) or len({x[0] for x in candidates}) != 1:return None
     result = dict(kind=candidates[0][0], confidence=min(x[1] for x in candidates))
     if all(x[2] for x in candidates):
         result['infant_cry'] = True
+        if all(x[3] for x in candidates):
+            result['brief_infant_cry'] = True
     return result
 
 
@@ -184,7 +193,8 @@ class AppleSoundProcess:
                         or reply['version'] != 1 or reply.get('type') != 'result'
                         or type(reply.get('id')) is not int or reply['id'] != self.sequence):
                     raise ValueError('sound_protocol_invalid')
-                return sound_result(reply, self.supported)
+                # 短哭门槛用 Apple 模型的完整两秒窗口校准，其他本机模型沿用各自的确认规则。
+                return sound_result(reply, self.supported, allow_brief_cry=platform.system() == 'Darwin')
             except BaseException:
                 if not self.child or not self.child.closed:
                     await self.close()

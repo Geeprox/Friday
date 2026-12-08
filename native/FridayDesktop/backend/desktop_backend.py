@@ -513,6 +513,7 @@ class DesktopService:
                                    family_media_indexed_kinds=('image', 'video', 'audio', 'other'),
                                    nas_credential_resolver=local_settings.resolve_nas_credential,
                                    console_read_only=True, miloco_owner_writes=True, ktv_owner_writes=True,
+                                   care_owner_writes=True,
                                    runtime_log=self.runtime_log, embodied_service=integration,
                                    background_enabled=self.persistent)
                 lifespan = inner.router.lifespan_context(inner)
@@ -800,7 +801,12 @@ class DesktopService:
                     return
                 await self.metadata(scope, receive, send)
                 return
-            if path.startswith('/api/settings/intelligence') and scope['method'] in {'PUT', 'POST', 'DELETE'}:
+            care_settings = scope['method'] == 'PUT' and path in {
+                '/api/archive/care/target',
+                '/api/archive/care/sensing/wechat',
+                '/api/archive/care/delivery/settings',
+            }
+            if care_settings or (path.startswith('/api/settings/intelligence') and scope['method'] in {'PUT', 'POST', 'DELETE'}):
                 if (origin != ORIGIN.encode() or (scope.get('client') or ('',))[0] not in {'127.0.0.1', '::1'}):
                     await JSONResponse({'code':'invalid_local_origin'},status_code=403)(scope,receive,send)
                     return

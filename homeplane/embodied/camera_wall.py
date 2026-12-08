@@ -2,6 +2,8 @@
 import base64
 import math
 import time
+from collections import deque
+
 from .video_relay import VideoRelay
 
 
@@ -12,6 +14,9 @@ class CameraWall:
         self.frames = {}
         self.stills = {}
         self.epochs = {c['id']: 0 for c in cameras}
+        self.capture_interrupted_at = {}
+        self.capture_preview_at = {}
+        self.capture_gaps = {c['id']: deque(maxlen=8) for c in cameras}
         self.video = {c['id']: VideoRelay(clock=clock) for c in cameras}
         self.observations = {}
         self.labels = {}
@@ -24,19 +29,41 @@ class CameraWall:
         self.frames.pop(camera, None)
         self.stills.pop(camera,None)
         self.video[camera].clear()
+        self.capture_preview_at.pop(camera, None)
         self.observations.pop(camera,None)
         self.toasts.pop(camera,None);self.gestures.pop(camera,None)
         self.labels[camera]={}
         return self.epochs[camera]
 
-    def clear(self, camera, epoch):
+    def clear(self, camera, epoch, *, interrupted=None):
         if self.epochs[camera] == epoch:
+            # 暂停清掉待恢复状态。连续重连失败沿用第一次已确认的断流时间。
+            if interrupted is True:
+                self.capture_interrupted_at.setdefault(camera, self.clock())
+            elif interrupted is False:
+                self.cancel_capture_interruption(camera)
+            self.capture_preview_at.pop(camera, None)
             self.epochs[camera] += 1
             self.frames.pop(camera, None)
             self.stills.pop(camera,None)
             self.video[camera].clear()
             self.observations.pop(camera,None)
             self.toasts.pop(camera,None);self.gestures.pop(camera,None)
+
+    def cancel_capture_interruption(self, camera):
+        self.capture_interrupted_at.pop(camera, None)
+        self.capture_preview_at.pop(camera, None)
+
+    def recognition_published(self, camera, epoch):
+        if self.epochs[camera] != epoch:
+            return
+        started = self.capture_interrupted_at.pop(camera, None)
+        preview_at = self.capture_preview_at.pop(camera, None)
+        if started is not None and started < (ended := self.clock()):
+            receipt = dict(started_at=started, ended_at=ended)
+            if preview_at is not None and started <= preview_at <= ended:
+                receipt["preview_recovered_at"] = preview_at
+            self.capture_gaps[camera].append(receipt)
 
     def clear_observation(self, camera):
         """Retire overlays/labels while keeping the live transport epoch."""
@@ -61,6 +88,9 @@ class CameraWall:
         old = self.frames.get(camera)
         if old and old[1] >= at:return
         self.frames[camera] = (jpeg, at)
+        started = self.capture_interrupted_at.get(camera)
+        if started is not None and at >= started:
+            self.capture_preview_at.setdefault(camera, at)
         # Reuse the JPEG already encoded for perception. This fallback needs
         # no extra encoder, source connection or recognition delay.
         full=packet.get('jpeg');captured=packet.get('received_at')

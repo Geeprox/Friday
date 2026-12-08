@@ -36,6 +36,9 @@ def _recording_frame(event, ordinal, stamp):
     if event['kind'] == 'fall':
         return captured - SafetyRecorder.PRE_WINDOW <= stamp <= captured + SafetyRecorder.POST_WINDOW
     if event['kind'] == 'visual_review':
+        from .camera_event_focus import CARE_MODEL_BASIS
+        if event.get('basis') == CARE_MODEL_BASIS:
+            return captured - 15 <= stamp <= captured + 15
         if event.get('basis') == 'same_pair_rapid_window':
             lookback = 3 * MAX_FRAME_GAP
         elif event.get('visual_kind') == 'prone_posture':
@@ -69,6 +72,11 @@ class SafetyArchive:
 
     def references(self, event_id, ordinal=None):
         event, frame_at = self.store.recording_target(event_id, ordinal)
+        return self.references_for_event(event, ordinal, frame_at)
+
+    def references_for_event(self, event, ordinal=None, frame_at=None):
+        """从已留证事件读取归档绑定，后台任务不依赖关键帧继续保留。"""
+        event_id = event['id']
 
         def answer(code, recordings=()):
             value = dict(event_id=event_id, code=code, recordings=list(recordings),

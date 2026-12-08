@@ -114,7 +114,8 @@
         "time_basis": {
           "enum": [
             "simulated",
-            "operator_reviewed_filename"
+            "operator_reviewed_filename",
+            "friday_capture_reception"
           ],
           "title": "Time Basis",
           "type": "string"
@@ -123,7 +124,8 @@
           "enum": [
             "simulated",
             "operator_reviewed_convention",
-            "unverified"
+            "unverified",
+            "sealed_live_segment"
           ],
           "title": "Completion Basis",
           "type": "string"

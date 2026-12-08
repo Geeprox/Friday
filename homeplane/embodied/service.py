@@ -37,6 +37,7 @@ class EmbodiedService:
         self.interaction_enabled = True
         self.health_failures = 0
         self.capture_enabled = True
+        self.care_recording_database = None
         self.guardian = None
         self.recovery_pending = False
         self.recovery_enabled = False
@@ -366,6 +367,9 @@ class EmbodiedService:
                     PYTHONPATH=str(PROJECT),
                     PYTHONDONTWRITEBYTECODE="1",
                 )
+                environment.pop("FRIDAY_CARE_RECORDING_DB", None)
+                if self.care_recording_database:
+                    environment["FRIDAY_CARE_RECORDING_DB"] = str(self.care_recording_database)
                 await self._spawn_guarded_worker(environment)
                 self.selected = selected["id"]
                 self.open_privacy = open_privacy
@@ -567,7 +571,7 @@ class EmbodiedService:
     async def camera_control(self,camera_id,*,direction=None,mode=None,survey_revision=None):
         camera(camera_id)
         if self.manual_previews.has(camera_id):
-            if survey_revision is not None or mode in {'auto','pets','survey'}:raise ValueError('recognition_required')
+            if survey_revision is not None or mode in {'auto','pets','survey','cruise'}:raise ValueError('recognition_required')
             return await self.manual_previews.command('control',camera_id,direction=direction,mode=mode)
         if not self.capture_enabled or not self.process or self.process.returncode is not None:
             raise ValueError('camera_not_running')
