@@ -23,6 +23,39 @@ def test_close_fences_inflight_frames_and_prior_session_cleanup():
  new=wall.begin(cid);wall.offer(cid,new,packet(9.9));wall.clear(cid,old)
  assert wall.frame(cid)[1]==9.9
 
+def test_capture_gap_uses_the_first_lost_epoch_and_current_recognition():
+    now = [10.]
+    wall = CameraWall(CAMERAS, clock=lambda: now[0])
+    camera = CAMERAS[0]["id"]
+    old = wall.begin(camera)
+    wall.clear(camera, old, interrupted=True)
+    now[0] = 11
+    retry = wall.begin(camera)
+    wall.offer(camera, retry, packet(11))
+    assert wall.capture_preview_at[camera] == 11
+    wall.clear(camera, retry)
+    assert camera not in wall.capture_preview_at
+    now[0] = 12
+    current = wall.begin(camera)
+    wall.offer(camera, retry, packet(12))
+    wall.recognition_published(camera, old)
+    assert not wall.capture_gaps[camera] and camera not in wall.capture_preview_at
+    now[0] = 12.5
+    wall.offer(camera, current, packet(12.25))
+    now[0] = 13
+    wall.recognition_published(camera, current)
+    wall.recognition_published(camera, current)
+    assert list(wall.capture_gaps[camera]) == [dict(started_at=10, preview_recovered_at=12.25, ended_at=13)]
+    assert not wall.capture_gaps[CAMERAS[1]["id"]]
+
+    wall.clear(camera, current, interrupted=True)
+    retry = wall.begin(camera)
+    wall.clear(camera, retry, interrupted=False)
+    now[0] = 15
+    wall.recognition_published(camera, wall.begin(camera))
+    assert len(wall.capture_gaps[camera]) == 1
+
+
 @pytest.mark.parametrize('at',[True,None,'10',float('nan'),float('inf'),11,8])
 def test_invalid_or_stale_timestamp_never_publishes(at):
  wall=CameraWall(CAMERAS,clock=lambda:10.);cid=CAMERAS[0]['id'];epoch=wall.begin(cid)

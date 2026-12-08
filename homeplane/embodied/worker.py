@@ -80,6 +80,7 @@ state = {
     "reason": None,
     "frame": None,
     "processed_frames": 0,
+    "frame_counter_id": SESSION,
     "people": [],
     "hands": [],
     "room": None,
@@ -127,7 +128,9 @@ fleet = InteractionFleet(voice_revoked=voice_routing.discard)
 secondary_homes = {}
 identity_store = IdentityStore(PRIVATE / "identities.sqlite")
 from homeplane.embodied.safety import SafetyRuntime, SafetyStore
-safety = SafetyRuntime(SafetyStore(PRIVATE / "safety.sqlite"), labels=identity_store.labels)
+from .care_activity import CareActivity
+safety = SafetyRuntime(SafetyStore(PRIVATE / "safety.sqlite"), labels=identity_store.labels,
+                       activity=CareActivity.from_capture_environment())
 identities = IdentitySession(identity_store, SELECTED["id"], SESSION, MODELS)
 
 
@@ -267,7 +270,7 @@ def close_primary_view():
     state.update(status='shutter_closed',recognition='waiting',reason='privacy_shutter_closed',people=[],hands=[],frame=None,
                  animals=[],animals_current=False,scene={'objects': []},_patrol_view=None)
     pet_tracks.clear()
-    wall.clear(SELECTED['id'], primary_wall_epoch)
+    wall.clear(SELECTED['id'], primary_wall_epoch, interrupted=False)
     clear_camera(SELECTED['id'])
     identities.discard()
     games.suspend_source()
@@ -281,17 +284,18 @@ async def primary_capture_closed(my_generation, wall_epoch, reason, error_class=
             or primary_retired_scope == (my_generation, wall_epoch)):
         return
     primary_retired_scope = (my_generation, wall_epoch)
+    source_state = state.get('status')
     calibration_frames.clear()
     games.suspend_source()
     motion_generation += 1
     latest, last_frame, last_jpeg, last_preview, last_preview_at = None, 0, b'', b'', 0.0
     state.update(frame=None, recognition='waiting', people=[], hands=[], animals=[], animals_current=False, room=None,
                  scene={'objects': []}, _patrol_view=None)
-    if state.get('status') != 'shutter_closed':
+    if source_state != 'shutter_closed':
         state.update(status='unavailable', reason=reason, error_class=error_class, error_stage=stage)
     home.armed = False
     pet_tracks.clear()
-    wall.clear(SELECTED['id'], wall_epoch)
+    wall.clear(SELECTED['id'], wall_epoch, interrupted={'live': True, 'shutter_closed': False}.get(source_state))
     clear_camera(SELECTED['id'])
     identities.discard()
     for future in tuple(motor_waiters.values()):
@@ -335,7 +339,9 @@ async def secondary_observation(observation, process):
             and observation['registration'].get('status') == 'locked',
         jpeg=observation.get('safety_jpeg', b''), aspect=observation.get('aspect', 16 / 9),
         source_context=observation.get('camera_source_context'),
-        source_name=observation.get('camera_source_name'), capture_session=observation.get('capture_session'))
+        source_name=observation.get('camera_source_name'), capture_session=observation.get('capture_session'),
+        activity_view=observation.get('scene_visible', False) and observation['registration'].get('status')
+        not in {'moving', 'settling', 'lost', 'stale'})
     if not secondary_frame_current(observation, process):return
     wall.observe(camera_id,observation['session'],observation['people'],
         time.time()-(time.monotonic()-observation['captured_mono']),
@@ -385,7 +391,7 @@ async def secondary_audio(camera_id, packet):
 previews = PreviewPool(identity_store=identity_store, continuous=True, recognize=True, wall=wall,
     on_observation=secondary_observation,on_audio=secondary_audio,on_clear=clear_camera,
     on_motion=clear_camera_view, on_capture_frame=safety.capture_frame,
-    review_pending=safety.review_pending, fall_pending=safety.fall_pending,
+    review_pending=safety.review_pending, fall_pending=safety.fall_pending, event_focus=safety.event_focus,
     sound_cue=camera_motion_cue, sound_view=safety.offer_sound_search_frame,
     focus=lambda cid:getattr(secondary_homes.get(cid),'camera_focus',None),
     occupied_elsewhere=lambda cid: (cid!=SELECTED['id'] and bool(view().get('people')))
@@ -455,6 +461,7 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
         calibration_frames.clear()
         motor_last_sent = now
         state['_patrol_view'] = state['room_coverage'] = state['room_view_source'] = None
+        state['_coverage_adjusting'] = True
         state['scene'] = {'objects': []}
         identities.discard()
         fleet.clear(SELECTED['id'])
@@ -481,9 +488,16 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
                 elapsed_ms=round((time.monotonic() - began) * 1000))
             return {'status': 'acknowledged'}
         async with room_lock:
-            if not await camera_is_open(SELECTED):
-                close_primary_view()
-                raise RuntimeError('privacy_shutter_closed')
+            try:
+                if observed is not None and owned_planner and owned_planner.mode == 'cruise':
+                    await asyncio.wait_for(owned_lease.require_cruise_control(),
+                                           max(0.0, expires - time.monotonic()))
+                elif not await camera_is_open(SELECTED):
+                    raise RuntimeError('privacy_shutter_closed')
+            except RuntimeError as error:
+                if str(error) == 'privacy_shutter_closed':
+                    close_primary_view()
+                raise
             reserve_motion()
             capture.stdin.write((json.dumps(dict(action='motor_step', direction=direction,
                 request_id=request_id, expires_mono=expires))+'\n').encode())
@@ -547,6 +561,7 @@ async def camera_search():
                             for cid,item in previews.sessions.items())
             director.apply_mode(planner.mode, planner.intent_revision)
             direction = director.choose(sample, now, focus=getattr(home,'camera_focus',None),
+                                        event_focus=safety.event_focus(SELECTED['id'], sample.get('session_id')),
                                         occupied_elsewhere=elsewhere,
                                         review_pending=safety.review_pending(SELECTED['id'], sample.get('session_id')),
                                         fall_pending=safety.fall_pending(SELECTED['id'], sample.get('session_id')),
@@ -573,6 +588,7 @@ async def camera_search():
                                        for cid,item in previews.sessions.items())
                         return director.decision_current(current, time.monotonic(), direction,
                             focus=getattr(home,'camera_focus',None), occupied_elsewhere=occupied,
+                            event_focus=safety.event_focus(SELECTED['id'], current.get('session_id')),
                             review_pending=safety.review_pending(SELECTED['id'], current.get('session_id')),
                             fall_pending=safety.fall_pending(SELECTED['id'], current.get('session_id')),
                             sound_cue=camera_motion_cue(SELECTED['id'], current, director.sound_search_cue))
@@ -592,7 +608,9 @@ async def camera_search():
                         continue
                     # Capture connection is not ready during startup; retry only
                     # after a new fresh observation, with no queued motor commands.
-                    if str(error) not in {'stale_input', 'camera_intent_changed', 'motor_busy', 'motor_request_expired', 'capture_source_changed'}:
+                    if str(error) == 'native_camera_control_active':
+                        director.yield_to_native(time.monotonic())
+                    elif str(error) not in {'stale_input', 'camera_intent_changed', 'motor_busy', 'motor_request_expired', 'capture_source_changed'}:
                         state['camera_control']['phase'] = 'motor_unavailable'
                         director.failed(time.monotonic())
             await asyncio.sleep(.3)
@@ -646,6 +664,8 @@ def view():
     result.pop('room_view_source', None)
     result.pop('_preview_gestures', None)
     result.pop('_wake_source', None)
+    result.pop('frame_counter_id', None)
+    adjusting_view = result.pop('_coverage_adjusting', False)
     result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
         frame_mono=last_frame,now=now)
     result["game"] = games.viewer_state()
@@ -672,7 +692,7 @@ def view():
             game=dict(result['game'], status="paused", reason="实时画面已过期", players=[]),
         )
     if result['status'] != 'live' and result.get('camera_control'):
-        result['camera_control'] = dict(result['camera_control'], view_usable=False, target_locked=False)
+        result['camera_control'] = dict(result['camera_control'], view_usable=False, target_locked=False, event_focus=None)
     if result['status'] != 'live':
         result['game'] = dict(result['game'], players=[])
         if result['game'].get('mode') != 'off' and result['game'].get('status') != 'complete':
@@ -692,15 +712,38 @@ def view():
     recognition = ('running' if recognizing else 'recovering'
                    if primary_state == 'connecting' and state.get('recognition') == 'recovering' else 'waiting')
     result['recognition'] = recognition
+    from homeplane.embodied.camera_provenance import camera_source_context
+    layout = result.get('room') or {}
+    registration = (layout.get('registration') or {}).get('status')
+    scene = result.get('scene_visible')
+    view_state = 'unknown'
+    if recognizing:
+        if adjusting_view or registration in ('moving', 'settling'):
+            view_state = 'adjusting'
+        elif layout and scene is not None:
+            view_state = 'usable' if scene else 'limited'
     primary = dict(camera=SELECTED['id'], state=primary_state, frames=state['processed_frames'],
-                   recognition=recognition,
-                   latency_ms=state.get('pipeline_ms') if recognizing else None)
+                   frame_counter_id=state.get('frame_counter_id'), recognition=recognition,
+                   source_context=camera_source_context(SELECTED),
+                   recognition_at=state.get('received_at') if recognizing else None,
+                   view_state=view_state, error_stage=state.get('error_stage'),
+                   latency_ms=state.get('pipeline_ms') if recognizing else None,
+                   camera_control=result.get('camera_control'))
     result['camera_sessions'] = [primary, *[previews.status(c['id'])
         for c in configuration()['cameras'] if c['id'] != SELECTED['id']]]
     # 预览在采集侧发布；识别超时不代表镜头失去了新画面。
+    interrupted = getattr(wall, 'capture_interrupted_at', {})
+    recovered_preview = getattr(wall, 'capture_preview_at', {})
     for session in result['camera_sessions']:
-        session['preview_fresh'] = (session['state'] not in {'stopped', 'shutter_closed'}
-                                    and wall.frame(session['camera']) is not None)
+        preview = wall.frame(session['camera']) if session['state'] not in {'stopped', 'shutter_closed'} else None
+        session['preview_fresh'] = preview is not None
+        session['preview_at'] = preview[1] if preview is not None else None
+        session['capture_gaps'] = list(wall.capture_gaps.get(session['camera'], ()))
+        session['capture_interrupted_at'] = interrupted.get(session['camera'])
+        session['capture_preview_at'] = recovered_preview.get(session['camera'])
+        activity = getattr(safety, 'activity', None)
+        if activity is not None and session.get('view_state') == 'usable':
+            session['care_regions'] = activity.regions(session['camera'])
     return result
 
 
@@ -1092,7 +1135,9 @@ async def run_source(my_generation):
                         and now >= frame_room.command_until,
                     jpeg=picture, aspect=item['width'] / max(1, item['height']),
                     source_context=item.get('camera_source_context'), source_name=item.get('camera_source_name'),
-                    capture_session=item.get('capture_session'))
+                    capture_session=item.get('capture_session'),
+                    activity_view=scene_visible and now >= frame_room.command_until
+                    and layout['registration'].get('status') not in {'moving', 'settling', 'lost', 'stale'})
                 if not primary_frame_current(my_generation, frame_motion_generation, item['received_at']):
                     if my_generation != generation:return
                     state['pipeline_timing'] = dict(timings, dropped_stage='after_safety')
@@ -1210,7 +1255,7 @@ async def run_source(my_generation):
                     tracking_current=tracks.input_valid,
                     animals=animals,animals_current=pet_tracks.current,
                     animals_intent=pet_revision if pet_active else None,pet_tracking=pet_tracks.public(),
-                    scene_visible=scene_visible,
+                    scene_visible=scene_visible, _coverage_adjusting=False,
                     _patrol_view=getattr(frame_room, 'patrol_view', None) if registered else None,
                     room_coverage=getattr(frame_room, 'room_coverage', None) if registered else None,
                     room_view_source=getattr(frame_room, 'nonce', None) if registered else None,
@@ -1243,6 +1288,7 @@ async def run_source(my_generation):
                     hardware_decoding=item.get("hardware_decoding"),
                     pipeline_ms=round((time.time() - item["received_at"]) * 1000, 1),
                 )
+                wall.recognition_published(SELECTED['id'], wall_epoch)
                 latest = now
                 await notify()
         finally:
@@ -1317,6 +1363,7 @@ async def stop():
     home.pending_audio = None
     home.gesture.reset()
     generation += 1
+    wall.cancel_capture_interruption(SELECTED['id'])
     if task:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -2018,11 +2065,11 @@ async def camera_control(request: Request):
     if not isinstance(data, dict):raise HTTPException(400)
     mode = data.get("mode")
     survey_revision = data.get('survey_revision')
-    if mode not in ("auto", "pets", "hold", "survey") or survey_revision is not None and mode != 'hold':
+    if mode not in ("auto", "pets", "hold", "survey", "cruise") or survey_revision is not None and mode != 'hold':
         raise HTTPException(400)
     if not camera_planner:
         raise HTTPException(409, detail="camera_not_owned")
-    if survey_revision is not None and (camera_planner.mode != 'survey'
+    if survey_revision is not None and (camera_planner.mode not in {'survey','cruise'}
                                        or camera_planner.intent_revision != survey_revision):
         raise HTTPException(409, detail='camera_intent_changed')
     try:

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeplane.care_coverage import CareCoverage
 from homeplane.embodied.party_camera import PartyCamera
 
 from homeplane.embodied import camera_recognition, previews, ptz_control
@@ -338,7 +339,7 @@ async def test_background_owner_waits_for_native_stream_recovery(
 
     async def recognize(packet, *, source_current, on_vision_failure):
         assert source_current()
-        return dict(camera=CAMERA['id'], session='synthetic-stream', people=[], hands=[],
+        return dict(camera=CAMERA['id'], session='synthetic-stream', people=[], hands=[], scene_visible=True,
                     now=now, captured_mono=packet['received_at'])
 
     async def observation(value, process):
@@ -361,9 +362,22 @@ async def test_background_owner_waits_for_native_stream_recovery(
                                 on_observation=observation, on_clear=cleared,
                                 on_capture_frame=lambda *_: received_latest.set())
     camera_id = CAMERA['id']
+    context = camera_source_context(selected)
     item = dict(state='connecting', mode='hold', mode_revision='synthetic-hold', received_at=0, frames=0,
-                expires=now + 90, shutter_changed=False)
+                source_context=context, expires=now + 90, shutter_changed=False)
     pool.sessions[camera_id] = item
+    coverage = CareCoverage(tmp_path)
+    sources = [dict(id=camera_id, name="回放镜头", source_context=context)] + [
+        dict(id=f'cam_{i:010d}', name=f'稳定镜头 {i}', source_context=str(i) * 64) for i in (2, 3, 4)
+    ]
+
+    def sample_health():
+        intact = [dict(camera=source["id"], source_context=source["source_context"], state="live",
+                       recognition="running", view_state="usable") for source in sources[1:]]
+        live_preview = wall.frame(camera_id)
+        current = dict(pool.status(camera_id), preview_fresh=live_preview is not None,
+                       preview_at=live_preview[1] if live_preview else None)
+        coverage.observe(sources, dict(owned=True, camera_sessions=[current, *intact]), at=now, tick=now)
 
     def frame():
         jpeg = base64.b64encode(b'\xff\xd8SYNTHETIC-NOT-CAMERA-PIXELS\xff\xd9').decode()
@@ -379,9 +393,14 @@ async def test_background_owner_waits_for_native_stream_recovery(
         assert await asyncio.wait_for(observed.get(), 2) == (now, capture)
         assert await asyncio.wait_for(receive_waits.get(), 2) == now
         assert pool.status(camera_id)['state'] == 'live' and wall.frame(camera_id)
+        sample_health()
         shutter_reads = read_shutter.await_count
         shutter_open = open_after_gap
-        now += silence
+        for _ in range(silence // 5):
+            now += 5
+            sample_health()
+        (fault,) = coverage.faults(now, 30)
+        assert fault["start"] == 1005 and fault["recovered_at"] is None
         readback_refresh = refresh_during_readback and silence < 85
         assert pool.status(camera_id)['state'] == 'stale'
         assert pool.frame(camera_id) is None and wall.frame(camera_id) is None
@@ -400,11 +419,22 @@ async def test_background_owner_waits_for_native_stream_recovery(
             assert capture.returncode == 0
             cleared.assert_called_once_with(camera_id)
         assert pool.status(camera_id)['state'] == outcome
+        now += .01
+        sample_health()
+        day = coverage.window(1000, now)
+        (record,) = day["interruptions"]
+        expected_outcome = {"live": "recovered", "shutter_closed": "paused", "unavailable": None}
+        assert record["outcome"] == expected_outcome[outcome]
+        if outcome == "live":
+            assert record["ended_at"] == now and pool.status(camera_id)["recognition"] == "running"
+        intact = [lane for lane in day["cameras"] if lane["id"] != camera_id]
+        assert all(lane["usable_seconds"] == pytest.approx(now - 1000, abs=.001) for lane in intact)
         spawn.assert_awaited_once()
         assert all(json.loads(call.args[0]).get('action') != 'motor_step' for call in capture.stdin.write.call_args_list)
     finally:
         owner.cancel()
         await asyncio.gather(owner, return_exceptions=True)
+        await coverage.close()
     lease.release.assert_awaited_once()
 
 

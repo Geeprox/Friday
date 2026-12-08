@@ -1,8 +1,4 @@
-"""Locate an already installed media probe from GUI and shell environments.
-
-The name and fallback locations are fixed. No downloader, shell or user command
-is accepted. NAS work still executes in the existing read-only bounded worker.
-"""
+"""在桌面端与命令行中寻找已安装的 ffprobe 和 ffmpeg。"""
 import os
 from pathlib import Path
 import shutil
@@ -12,8 +8,17 @@ FALLBACKS = ("/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ff
 
 
 def ffprobe_executable():
-    found = shutil.which("ffprobe")
-    for candidate in ([found] if found else []) + list(FALLBACKS):
+    return _media_executable("ffprobe", FALLBACKS)
+
+
+def ffmpeg_executable():
+    fallbacks = tuple(str(Path(path).with_name("ffmpeg")) for path in FALLBACKS)
+    return _media_executable("ffmpeg", fallbacks)
+
+
+def _media_executable(name, fallbacks):
+    found = shutil.which(name)
+    for candidate in ([found] if found else []) + list(fallbacks):
         try:
             path = Path(candidate).resolve(strict=True)
             info = path.stat()

@@ -18,7 +18,7 @@ function panel({supported=true,recognition=true,powerEnabled=true,initialMode='a
  let state='live',revision=0,result=null,confirmed=mode==='survey'?4:0,oldReport=null,failRead=false,interruption=null;
  const report=()=>({state,primary:true,recognition_enabled:recognition,recognition:recognition?'running':'waiting',hand_gestures:handGestures,camera_control:{owner:'friday',mode,phase,
   intent_revision:String(revision),survey_result:result,survey_confirmed_moves:confirmed,survey_total_steps:10,survey_interruption:interruption,
-  reason:phase==='sound_search'?'异响后环视':mode==='pets'?'跟随宠物':mode==='hold'?'停留当前视角':mode==='survey'?(result==='complete'?'本轮巡视完成':result?'本轮巡视未完成':'巡视低处'):'跟随人物'},pet_tracking:{supported}});
+  reason:phase==='event_held'?'重点事件观察中':phase==='sound_search'?'异响后环视':mode==='cruise'?'巡航中，观察当前视角':mode==='pets'?'跟随宠物':mode==='hold'?'停留当前视角':mode==='survey'?(result==='complete'?'本轮巡视完成':result?'本轮巡视未完成':'巡视低处'):'跟随人物'},pet_tracking:{supported}});
  function apply(next){mode=next;revision++;phase=next==='survey'?'patrolling':next==='hold'?'held':'following';result=null;interruption=null;confirmed=0;return{mode,intent_revision:String(revision)};}
  const context=vm.createContext({console,alive:true,previewStop:null,slot,
   device:{id:'cam_1111111111',room:'合成房间',name:'合成镜头'},h,add,ico:()=>h('i'),go:(...args)=>routes.push(args),Date,
@@ -53,6 +53,7 @@ function panel({supported=true,recognition=true,powerEnabled=true,initialMode='a
   delayModeRead:()=>oldReport=report(),failRead:()=>failRead=true,setState:value=>state=value,
   finishSurvey:outcome=>{phase='survey_finished';result=outcome;confirmed=outcome==='complete'?10:4;},
   soundSearch:()=>{phase='sound_search';interruption='sound';},
+  eventFocus:()=>{phase='event_held';},
   async click(label){const b=button(label);assert(b&&!b.disabled,'Enabled button: '+label);await b.onclick();await settle();}};
 }
 
@@ -84,6 +85,21 @@ test('an old or unavailable native pet path offers only the working human follow
  assert.equal(c.button('跟随人物').disabled,false);assert.equal(c.button('跟随宠物').disabled,true);
  assert.match(c.button('跟随宠物').title,/暂不支持/);
  assert.equal(c.requests.filter(r=>r.path.endsWith('/control')).length,0);
+});
+
+test('自动巡航显示重点观察，并可在停止查看后停止该模式',async()=>{
+ const c=panel();await settle();await c.click('查看实时画面');
+ const cruise=c.button('自动巡航');
+ await c.click('自动巡航');
+ assert.equal(c.button('停止巡航'),cruise);
+ assert.equal(c.survey(),'巡航中，观察当前视角');
+ c.eventFocus();await c.tick();
+ assert.equal(c.survey(),'重点事件观察中');
+ await c.click('停止查看');
+ assert.equal(c.button('停止巡航').disabled,false);
+ await c.click('停止巡航');
+ const commands=c.requests.filter(r=>r.path.endsWith('/control')).map(r=>JSON.stringify(r.body));
+ assert.deepEqual(commands,['{"mode":"cruise"}','{"mode":"hold","survey_revision":"1"}']);
 });
 
 test('the camera panel starts a survey and can stop it while the picture is unavailable',async()=>{

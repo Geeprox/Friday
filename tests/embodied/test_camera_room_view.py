@@ -207,6 +207,15 @@ def test_view_recall_drops_stale_sources_and_yields_to_current_intent():
         (sample(at), {"review_pending": True}),
     ]:
         assert not director.decision_current(row, at, request, **context)
+    from homeplane.embodied.camera_event_focus import CameraEventFocus
+
+    focus = CameraEventFocus("a" * 32, "face_obscured", "primary-room", 2, 14.05, 21., 1)
+    assert not director.decision_current(sample(at), at, request, event_focus=focus)
+    assert director.choose(sample(at), at, event_focus=focus) is None
+    assert director.public()["phase"] == "event_held"
+    for fresh in (21.1, 22.1, 23.1):
+        assert director.choose(sample(fresh), fresh) is None
+    assert isinstance(director.choose(sample(24.2), 24.2), ViewRecall)
     director.apply_mode("hold", "new")
     assert not director.decision_current(sample(at), at, request)
     assert director.choose(sample(at), at) is None

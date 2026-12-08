@@ -7,7 +7,7 @@ MIoTCameraCodec = pytest.importorskip('miot.types', reason='Optional operator-in
 from homeplane.embodied.capture_decoder import install_decoder
 
 
-def setup(monkeypatch, *, failing=False):
+def setup(monkeypatch, *, failing=False, on_raw_packet=None):
     # 此组用例覆盖 Apple 硬件解码失败后的回退，不读取宿主平台。
     from homeplane.embodied import capture_decoder
     monkeypatch.setattr(capture_decoder, 'sys', SimpleNamespace(platform='darwin'))
@@ -26,15 +26,28 @@ def setup(monkeypatch, *, failing=False):
             self._video_decoder=None;self._enable_hw_accel=True
             self._video_frame_callback=Mock(return_value=object())
             self._main_loop=SimpleNamespace(create_task=Mock(),call_soon_threadsafe=Mock())
+        def push_video_frame(self, packet):return "video queued"
+        def push_audio_frame(self, packet):return "audio queued"
         def _on_audio_callback(self,data):return 'audio'
         def stop(self):return 'joined'
     module=SimpleNamespace(MIoTMediaDecoder=Base)
-    cls=install_decoder(module,clock=lambda:clock.now,wall=lambda:clock.now)
+    cls=install_decoder(module,clock=lambda:clock.now,wall=lambda:clock.now, on_raw_packet=on_raw_packet)
     return cls(),module,clock,frame,context,factory
 
 
 def packet(at=100.,codec=MIoTCameraCodec.VIDEO_H265):
     return SimpleNamespace(codec_id=codec,data=b'packet',timestamp=123,channel=0,recv_unix_ms=at*1000)
+
+
+def test_raw_tracks_are_observable_without_waiting_for_decoding(monkeypatch):
+    received = []
+    decoder, _, _, _, context, _ = setup(monkeypatch, on_raw_packet=received.append)
+    video = packet()
+    audio = packet(codec=MIoTCameraCodec.AUDIO_OPUS)
+    assert decoder.push_video_frame(video) == "video queued"
+    assert decoder.push_audio_frame(audio) == "audio queued"
+    assert received == [video, audio]
+    context.decode.assert_not_called()
 
 
 def test_decode_every_packet_but_only_convert_at_five_fps(monkeypatch):

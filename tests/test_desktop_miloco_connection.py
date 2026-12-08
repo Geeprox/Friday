@@ -121,6 +121,99 @@ async def test_desktop_grants_and_exact_action_reach_native_transport_once(deskt
 
 
 @pytest.mark.asyncio
+async def test_desktop_home_can_configure_care_archive_through_its_owner_route(desktop, tmp_path):
+    backend, wrapper, upstream = desktop
+    target = tmp_path / "SYNTHETIC archive"
+    target.mkdir()
+    path = "/api/archive/care/target"
+    headers = {"Origin": backend.ORIGIN}
+    try:
+        async with httpx.AsyncClient(base_url=backend.ORIGIN, transport=httpx.ASGITransport(wrapper)) as client:
+            assert (await client.post("/desktop/connect", headers=headers)).json()["homeReadable"]
+            page = await client.get("/")
+            assert 'data-console-read-only="true"' in page.text
+            assert 'data-care-owner-writes="true"' in page.text
+            assert (await client.put(path, json={"path": str(target)})).status_code == 403
+            configured = await client.put(path, headers=headers, json={"path": str(target)})
+            assert configured.status_code == 200 and configured.json()["destination"] == str(target)
+            paused = await client.put(path, headers=headers, json={"path": None})
+            assert paused.status_code == 200 and paused.json()["destination"] is None
+            assert not upstream.controls
+    finally:
+        await wrapper.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_owner_can_save_and_clear_care_sensing_sources(desktop):
+    backend, wrapper, upstream = desktop
+    path = "/api/archive/care/sensing/wechat"
+    origin = {"Origin": backend.ORIGIN}
+    payload = {"groups": ["合成照护交接群"]}
+    try:
+        async with httpx.AsyncClient(base_url=backend.ORIGIN, transport=httpx.ASGITransport(wrapper)) as client:
+            assert (await client.post("/desktop/connect", headers=origin)).json()["homeReadable"]
+            page = await client.get("/")
+            assert 'data-care-owner-writes="true"' in page.text
+            assert (await client.get(path)).json() == {"groups": []}
+            saved = await client.put(path, headers=origin, json=payload)
+            assert saved.status_code == 200 and saved.json() == payload
+            assert (await client.get(path)).json() == payload
+            assert (await client.put(path, json={"groups": []})).status_code == 403
+            assert (await client.put(path, headers={"Origin": "https://example.test"}, json={"groups": []})).status_code == 403
+            assert (await client.put(path + "/elsewhere", headers=origin, json={"groups": []})).status_code == 409
+            async with httpx.AsyncClient(base_url=backend.ORIGIN, transport=httpx.ASGITransport(
+                    wrapper, client=("192.0.2.10", 22000))) as remote:
+                assert (await remote.put(path, headers=origin, json={"groups": []})).status_code == 403
+            assert (await client.get(path)).json() == payload
+            assert (await client.put(path, headers=origin, json={"groups": []})).json() == {"groups": []}
+            assert (await client.get(path)).json() == {"groups": []}
+            assert not upstream.controls
+    finally:
+        await wrapper.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_owner_can_save_notification_channels_without_exposing_credentials(desktop, tmp_path, monkeypatch):
+    backend, wrapper, upstream = desktop
+    endpoint = "/api/archive/care/delivery/settings"
+    origin = {"Origin": backend.ORIGIN}
+    token = "xoxb-synthetic-credential"
+    monkeypatch.setenv("FRIDAY_CARE_SLACK_TOKEN", token)
+    options = dict(enabled=True, slack_channel="C123SAMPLE", wecom_group="合成家庭群",
+                   telegram_chat="@friday_family", telegram_video=True,
+                   notion_data_source="d9824bdc-8445-4327-be8b-5b47500af6ce",
+                   report_at="07:30:00", open_url="https://friday.example.test/console/",
+                   fault_after_seconds=50, request_acknowledgment=["face_obscured"])
+    try:
+        async with httpx.AsyncClient(base_url=backend.ORIGIN, transport=httpx.ASGITransport(wrapper)) as client:
+            assert (await client.post("/desktop/connect", headers=origin)).json()["homeReadable"]
+            current = await client.get(endpoint)
+            assert current.status_code == 200 and current.json()["enabled"] is False
+            assert (await client.put(endpoint, json=options)).status_code == 403
+            saved = await client.put(endpoint, headers=origin, json=options)
+            assert saved.status_code == 200
+            assert all(saved.json()[key] == value for key, value in options.items())
+            assert (await client.get(endpoint)).json() == saved.json()
+            config_file, = tmp_path.rglob("care-notifications.json")
+            assert json.loads(config_file.read_text()) == saved.json()
+            assert config_file.stat().st_mode & 0o777 == 0o600
+            assert token not in saved.text and token not in config_file.read_text()
+
+            wrong = dict(options, slack_channel="invalid")
+            assert (await client.put(endpoint, headers=origin, json=wrong)).status_code == 422
+            async with httpx.AsyncClient(base_url=backend.ORIGIN, transport=httpx.ASGITransport(
+                    wrapper, client=("192.0.2.10", 22000))) as remote:
+                assert (await remote.put(endpoint, headers=origin, json=dict(options, enabled=False))).status_code == 403
+            assert (await client.get(endpoint)).json()["enabled"] is True
+            paused = await client.put(endpoint, headers=origin, json=dict(options, enabled=False))
+            assert paused.json()["enabled"] is False
+            assert (await client.get("/api/archive/care/delivery")).json()["state"] == "disabled"
+            assert not upstream.controls
+    finally:
+        await wrapper.close()
+
+
+@pytest.mark.asyncio
 async def test_legacy_probe_and_oauth_cannot_qualify_a_new_source(desktop, tmp_path):
     backend, wrapper, upstream = desktop
     upstream.settings.miloco_config_path.unlink()

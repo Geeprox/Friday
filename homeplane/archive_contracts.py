@@ -86,8 +86,8 @@ class ArchiveSegmentRef(Contract):
     media_time_bases: list[str] = Field(default_factory=list, max_length=4)
     clock_offset_seconds: float | None = None
     clock_uncertainty_seconds: float | None = None
-    time_basis: Literal["simulated", "operator_reviewed_filename"]
-    completion_basis: Literal["simulated", "operator_reviewed_convention", "unverified"]
+    time_basis: Literal["simulated", "operator_reviewed_filename", "friday_capture_reception"]
+    completion_basis: Literal["simulated", "operator_reviewed_convention", "unverified", "sealed_live_segment"]
     simulated: bool
     playable_verified: Literal[False] = False
     hardware_clock_verified: Literal[False] = False

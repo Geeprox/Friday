@@ -235,6 +235,20 @@ class CameraLease:
             await self._restore()
             raise
 
+    async def require_cruise_control(self):
+        """发送 Friday 巡航步进前重新确认米家自动转向的所有权。"""
+        if self.lock_fd is None or not self.snapshot or self.snapshot.get('status') != 'owned':
+            raise RuntimeError('camera_not_owned')
+        current = await self.io.read()
+        if self.lock_fd is None or not self.snapshot or self.snapshot.get('status') != 'owned':
+            raise RuntimeError('camera_not_owned')
+        if current.get('camera_power') is False:
+            raise RuntimeError('privacy_shutter_closed')
+        if current.get('camera_power') is not True or any(type(current.get(flag)) is not bool for flag in FLAGS):
+            raise RuntimeError('camera_state_unavailable')
+        if any(current[flag] for flag in FLAGS):
+            raise RuntimeError('native_camera_control_active')
+
     async def move(self, preset):
         if self.lock_fd is None or not self.snapshot or self.snapshot.get('status') != 'owned':
             raise RuntimeError('camera_not_owned')

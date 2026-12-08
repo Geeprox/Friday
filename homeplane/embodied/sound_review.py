@@ -10,6 +10,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from ..care_cry_timeline import MAX_WINDOW_GAP, CryWindow
 from .camera_audio import MAX_AGE, MAX_GAP, PCM_BYTES, SAMPLE_RATE, AdmittedAudio
 from .review_health import review_progress
 from .safety_recording import ReviewReceipt
@@ -47,6 +48,15 @@ class SoundEvidence:
 
 
 @dataclass
+class CryEpisode:
+    started: float
+    first_sample_end: int
+    last_sample_end: int
+    heard: float
+    requested: bool = False
+
+
+@dataclass
 class SoundWindow:
     session: str
     context: str
@@ -61,6 +71,7 @@ class SoundWindow:
     recorded_sample_end: int = 0
     candidate: SoundEvidence | None = None
     followup: bool = False
+    cry_episode: CryEpisode | None = None
 
 
 @dataclass(frozen=True)
@@ -86,11 +97,14 @@ class SoundSearchCue:
 
 
 class SoundReviewer:
-    def __init__(self, *, policy, current, deliver, keyframe=None, engine=None, clock=time.monotonic):
+    def __init__(self, *, policy, current, deliver, keyframe=None, engine=None, clock=time.monotonic,
+                 timeline=None, cry_cue=None):
         self.policy, self.current, self.deliver = policy, current, deliver
         self.keyframe = keyframe
         self.engine = engine or AppleSoundProcess()
         self.clock = clock
+        self.timeline = timeline
+        self.cry_cue = cry_cue
         self.windows = {}
         self.qualified_cries: dict[str, QualifiedCry] = {}
         self.served = {}
@@ -315,6 +329,23 @@ class SoundReviewer:
             if len(self.search_cues) > 8:
                 self.search_cues.pop(next(iter(self.search_cues)))
 
+    def _offer_cry_cue(self, camera, state, window, heard):
+        if not window.positive:
+            state.cry_episode = None
+            return
+        started = heard - (window.last_sample - window.first_sample) / SAMPLE_RATE
+        episode = state.cry_episode
+        if (episode is None
+                or window.first_sample - episode.last_sample_end > MAX_WINDOW_GAP * SAMPLE_RATE
+                or started - episode.heard > MAX_WINDOW_GAP + .001):
+            episode = state.cry_episode = CryEpisode(started, window.last_sample, window.last_sample, heard)
+        episode.last_sample_end = window.last_sample
+        episode.heard = heard
+        # 强短哭或两段不重叠的声音证据可触发一次同视角取样。提醒按原有声音规则处理。
+        if not episode.requested and (window.brief or window.first_sample >= episode.first_sample_end):
+            episode.requested = self.cry_cue(
+                camera, (state.capture, state.context, state.session), episode.started, heard)
+
     async def _review(self, camera, state, packets, *, allow_followup=True):
         try:
             if not self._current(camera, state, packets):
@@ -338,6 +369,17 @@ class SoundReviewer:
                 candidate = SoundEvidence(result['kind'], last.sample_start+PCM_BYTES//2, last.received_mono,
                                           last.received_at, result['confidence'],
                                           result['kind'] == 'crying' and result.get('infant_cry') is True, keyframe)
+            if ((self.timeline is not None or self.cry_cue is not None)
+                    and self.readiness().get('infant_cry_supported') is True):
+                infant = bool(candidate and candidate.infant_cry)
+                brief = infant and result.get('brief_infant_cry') is True
+                window = CryWindow(camera, state.context, state.capture, state.epoch, first.sample_start,
+                                   last.sample_start+PCM_BYTES//2, last.received_at, infant, brief=brief)
+                if self.timeline is not None:
+                    self.timeline.offer(window)
+                if self.cry_cue is not None:
+                    self._offer_cry_cue(camera, state, window, last.received_mono)
+            if candidate is not None:
                 if previous and previous.sample_end > state.recorded_sample_end and previous.kind == candidate.kind:
                     gap = first.sample_start - previous.sample_end
                     interval = candidate.captured - previous.captured
@@ -438,8 +480,14 @@ class SoundReviewer:
                     completed_windows=self.completed, skipped_windows=self.skipped, error=self.error,
                     camera_count=len(self.windows), parallel_requests=1, window_seconds=2,
                     progress=review_progress(live, now, REVIEW_MAX_AGE * max(1, len(live))),
-                    raw_audio_stored=False, thresholds_calibrated=False)
+                    raw_audio_stored=False, thresholds_calibrated=False,
+                    cry_timeline_error=self.timeline.error if self.timeline is not None else None,
+                    cry_timeline_dropped=self.timeline.dropped if self.timeline is not None else 0)
 
     async def close(self):
         self.closed = True
-        await self.invalidate()
+        try:
+            await self.invalidate()
+        finally:
+            if self.timeline is not None:
+                await self.timeline.close()

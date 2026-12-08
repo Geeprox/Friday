@@ -396,13 +396,14 @@ async def test_following_does_not_interrupt_fall_confirmation_or_its_keyframes(m
     moving_until = 0
     moves = []
     after_post_frames = 30 if joint_gap else 28
+    recover_at = after_post_frames + 4
 
     async def advance(_=0):
         nonlocal index
         if runtime.observation_task is not None:
             await runtime.observation_task
         index += 1
-        if index > after_post_frames + 6:
+        if index > recover_at + 15:
             raise asyncio.CancelledError
         if index == after_post_frames:
             # 给写入队列处理完最后一批关键帧的机会，再推进合成时钟。
@@ -411,7 +412,7 @@ async def test_following_does_not_interrupt_fall_confirmation_or_its_keyframes(m
         if index % 4 == 0:
             await runtime.sync_policy()
         stable = now >= moving_until
-        actor = person(index >= 7)
+        actor = person(7 <= index < recover_at)
         if index >= 7:
             actor['box']['x'] += .24
             for joint in actor['joints'].values():
@@ -460,7 +461,7 @@ async def test_following_does_not_interrupt_fall_confirmation_or_its_keyframes(m
         scope.update(item=item, selected={'id': camera}, director=director,
             self=SimpleNamespace(focus=lambda _: None, occupied_elsewhere=lambda _: False,
                                  review_pending=runtime.review_pending,
-                                 fall_pending=lambda *args: runtime.fall_pending(*args),
+                                 fall_pending=runtime.fall_pending, event_focus=runtime.event_focus,
                                  sound_cue=recorded_sound_only(runtime)),
             current_sample=lambda: dict(state), privacy_closed=lambda: None, send_motion=motor)
         loop = source_function('homeplane/embodied/previews.py', 'direct', scope)
@@ -474,7 +475,7 @@ async def test_following_does_not_interrupt_fall_confirmation_or_its_keyframes(m
     assert len(events[0]['frames']) >= 12, (owner, moves)
     gap = .5 if joint_gap else 0
     assert events[0]['captured_at'] == 1800000103.75 + gap
-    assert moves and min(moves) > 106.75 + gap, '确认及后续画面收齐后，镜头才恢复自动跟随'
+    assert moves and min(moves) >= 100 + recover_at * .25, '原目标恢复站立后才恢复自动跟随'
     monkeypatch.setattr(safety_api, 'PRIVATE', monitor.store.path.parent)
     router = APIRouter()
     console = safety_api.install(router, SimpleNamespace(process=None))
@@ -1110,7 +1111,7 @@ async def verify_public_recording_health(monitor, monkeypatch):
         home=SimpleNamespace(public=lambda: {}), secondary_homes={}, fleet=SimpleNamespace(public=lambda _: {}),
         PRIVATE=monitor.store.path.parent, time=safety.time, last_frame=0, camera_planner=None,
         SELECTED={'id': camera}, configuration=lambda: {'cameras': [{'id': camera}]}, previews=None,
-        wall=SimpleNamespace(frame=lambda _: None))
+        wall=SimpleNamespace(frame=lambda _: None, capture_gaps={}))
     public = actual('homeplane/embodied/worker.py', 'view', scope)()
     owner = service_module.EmbodiedService()
     owner.configured = lambda: True

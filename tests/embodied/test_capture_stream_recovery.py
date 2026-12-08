@@ -209,7 +209,7 @@ def test_live_status_view_cannot_publish_old_game_players_while_source_is_down(t
         fleet=SimpleNamespace(public=lambda _:{}),time=SimpleNamespace(monotonic=lambda:10,time=lambda:1000),
         PRIVATE=tmp_path,camera_planner=None,last_frame=0,SELECTED=CAMERA,
         configuration=lambda:{'cameras':[CAMERA]},previews=None,
-        wall=SimpleNamespace(frame=lambda _: (b'private image',1000)),
+        wall=SimpleNamespace(frame=lambda _: (b'private image',1000), capture_gaps={}),
     )
     result=actual('homeplane/embodied/worker.py','view',scope)()
     assert result['game']['status']=='paused' and result['game']['players']==[]

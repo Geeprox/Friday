@@ -8,7 +8,8 @@ import sys
 import time
 
 
-def install_decoder(camera_module, *, clock=time.monotonic, wall=time.time, on_packet=None, relay_enabled=lambda:True):
+def install_decoder(camera_module, *, clock=time.monotonic, wall=time.time, on_packet=None,
+                    relay_enabled=lambda:True, on_raw_packet=None):
     import av
     from av.codec.hwaccel import HWAccel
     from miot.types import MIoTCameraCodec
@@ -31,6 +32,16 @@ def install_decoder(camera_module, *, clock=time.monotonic, wall=time.time, on_p
             self._friday_source_sequence = 0
             self._friday_pending_video = 0
             self._friday_receipts = collections.OrderedDict()
+
+        def push_video_frame(self, frame_data):
+            if on_raw_packet is not None:
+                on_raw_packet(frame_data)
+            return super().push_video_frame(frame_data)
+
+        def push_audio_frame(self, frame_data):
+            if on_raw_packet is not None:
+                on_raw_packet(frame_data)
+            return super().push_audio_frame(frame_data)
 
         def _friday_fallback(self):
             if not self._friday_software:

@@ -16,6 +16,7 @@ from .camera_intent import (
     CAMERA_MODES, PET_MODES, TARGET_MODES, CameraIntentStore, camera_intent_readback, finish_camera_survey,
 )
 from .camera_audio import AudioIngress
+from .camera_provenance import camera_source_context
 from .frame_sampling import CAPTURE_IDLE_TIMEOUT, CAPTURE_RECEIVE_TIMEOUT, offer_frame
 from homeplane.runtime_log import RuntimeLog
 from homeplane.people.live import close_identity
@@ -52,11 +53,12 @@ async def camera_is_open(selected, *, client_factory=None, parameter_factory=Non
 class PreviewPool:
     def __init__(self, identity_store=None, continuous=False, *, recognize=False, control_camera=False,
                  on_observation=None, on_audio=None, on_clear=None, on_motion=None, on_capture_frame=None,
-                 focus=None, occupied_elsewhere=None,
+                 focus=None, event_focus=None, occupied_elsewhere=None,
                  review_pending=None, fall_pending=None, sound_cue=None, sound_view=None, wall=None, intent_factory=None):
         self.wall = wall
         self.sessions = {}
         self.focus = focus or (lambda camera: None)
+        self.event_focus = event_focus or (lambda camera, session: None)
         self.occupied_elsewhere = occupied_elsewhere or (lambda camera: False)
         self.review_pending = review_pending or (lambda camera, session: False)
         self.fall_pending = fall_pending or (lambda camera, session: False)
@@ -86,7 +88,9 @@ class PreviewPool:
                 state="connecting",
                 frame=None,
                 frames=0,
+                frame_counter_id=secrets.token_hex(12),
                 received_at=0,
+                source_context=camera_source_context(selected),
                 # The native transport may need its bounded 65s reconnect on a
                 # cold camera. Keep the first preview alive through that window.
                 expires=time.monotonic() + 90,
@@ -115,16 +119,20 @@ class PreviewPool:
                                              revision=item.get('mode_revision'),
                                              status=item.get('intent_status', 'default'))
         if control and (not fresh or item['state']!='live'):
-            control = dict(control,view_usable=False,target_locked=False)
+            control = dict(control,view_usable=False,target_locked=False,event_focus=None)
         return dict(
             state=item["state"] if fresh or item["state"] != "live" else "stale",
             camera=camera_id,
             frames=item["frames"],
+            frame_counter_id=item.get("frame_counter_id"),
             received_at=item["received_at"],
             shutter_changed=item['shutter_changed'],
             follow_target_available=bool(item.get('follow_picker') and fresh and item['state'] == 'live'),
             audio_enabled=bool(self.recognize and self.on_audio),
             recognition='running' if recognizing else 'recovering' if recovering else 'waiting',
+            recognition_at=item["received_at"] if recognizing else None,
+            source_context=item.get('source_context'),
+            view_state=item.get('view_state', 'unknown') if recognizing else 'unknown',
             frame_available=bool(self._recovery_frame(camera_id, item)),
             hand_gestures=[name for name,stamp in item.get('recent_gestures', {}).items()
                            if 0 <= time.time() - stamp < 2] if recognizing else [],
@@ -177,15 +185,15 @@ class PreviewPool:
         if survey_revision is not None:
             if direction is not None or mode != 'hold':
                 raise ValueError('invalid_camera_control')
-            if item.get('mode') != 'survey' or item.get('mode_revision') != survey_revision:
+            if item.get('mode') not in {'survey','cruise'} or item.get('mode_revision') != survey_revision:
                 raise RuntimeError('camera_intent_changed')
         elif not item.get('control'):
             raise RuntimeError('camera_not_owned')
         if bool(direction) == bool(mode):
             raise ValueError('invalid_camera_control')
-        if mode is not None and mode not in {'auto','pets','hold','survey'}:
+        if mode is not None and mode not in {'auto','pets','hold','survey','cruise'}:
             raise ValueError('invalid_camera_mode')
-        if mode == 'pets' and not self.recognize:
+        if mode in {'pets','cruise'} and not self.recognize:
             raise ValueError('recognition_required')
         if direction is not None and direction not in {'left','right','up','down'}:
             raise ValueError('invalid_motor_direction')
@@ -284,7 +292,8 @@ class PreviewPool:
                     future.set_exception(RuntimeError(reason))
                     future.exception()
             if self.wall:
-                self.wall.clear(selected['id'], wall_epoch)
+                interrupted = {'live': True, 'shutter_closed': False, 'stopped': False}.get(previous_state)
+                self.wall.clear(selected['id'], wall_epoch, interrupted=interrupted)
             # A cancelled owner may finish after start() installed a replacement.
             owner = self.sessions.get(selected['id'])
             if self.on_clear and (owner is None or owner is item):
@@ -477,6 +486,7 @@ class PreviewPool:
                                 or current['_local_received'] <= item.get('last_motor_sent', -100)
                                 or not director.decision_current(current, now, direction,
                                     focus=self.focus(selected['id']),
+                                    event_focus=self.event_focus(selected['id'], current.get('session_id')),
                                     occupied_elsewhere=self.occupied_elsewhere(selected['id']),
                                     review_pending=self.review_pending(selected['id'], current.get('session_id')),
                                     fall_pending=self.fall_pending(selected['id'], current.get('session_id')),
@@ -485,15 +495,23 @@ class PreviewPool:
                             raise RuntimeError('stale_input')
                         if now >= expires:raise RuntimeError('motor_request_expired')
                         item['last_motor_sent'] = now
+                        item['view_state'] = 'adjusting'
                         if recognizer is not None:recognizer.mark_motion(now)
                         if self.on_motion:self.on_motion(selected['id'])
 
                     try:
                         if process.returncode is not None:
                             raise RuntimeError('camera_not_owned')
-                        if not await camera_is_open(selected):
-                            privacy_closed()
-                            raise RuntimeError('privacy_shutter_closed')
+                        try:
+                            if observed is not None and item.get('mode') == 'cruise':
+                                await asyncio.wait_for(lease.require_cruise_control(),
+                                                       max(0.0, expires - time.monotonic()))
+                            elif not await camera_is_open(selected):
+                                raise RuntimeError('privacy_shutter_closed')
+                        except RuntimeError as error:
+                            if str(error) == 'privacy_shutter_closed':
+                                privacy_closed()
+                            raise
                         if reference is not None:
                             def dispatch_recall():
                                 nonlocal sent
@@ -527,6 +545,8 @@ class PreviewPool:
                     except Exception as error:
                         if reference is not None:
                             director.view_recovery.refused(time.monotonic(), error)
+                        elif str(error) == 'native_camera_control_active':
+                            director.yield_to_native(time.monotonic())
                         elif str(error) not in {'stale_input', 'camera_intent_changed', 'motor_request_expired',
                                                 'privacy_shutter_closed', 'capture_source_changed', 'source_closed',
                                                 'capture_stream_unavailable'}:
@@ -554,6 +574,7 @@ class PreviewPool:
                     epoch = item['control_epoch']
                     director.apply_mode(item['mode'], item.get('mode_revision', 0))
                     direction = director.choose(sample, now, focus=self.focus(selected['id']),
+                        event_focus=self.event_focus(selected['id'], sample.get('session_id')),
                         occupied_elsewhere=self.occupied_elsewhere(selected['id']),
                         review_pending=self.review_pending(selected['id'], sample.get('session_id')),
                         fall_pending=self.fall_pending(selected['id'], sample.get('session_id')),
@@ -617,6 +638,12 @@ class PreviewPool:
                         if self.on_observation:
                             await self.on_observation(observation, process)
                         if not self.source_current(selected['id'], process):break
+                        registration = (observation.get('registration') or {}).get('status')
+                        scene = observation.get('scene_visible')
+                        adjusting = (registration in ('moving', 'settling') or motion_lock.locked()
+                                     or motor_sent != item.get('last_motor_sent'))
+                        item['view_state'] = ('adjusting' if adjusting else 'unknown' if scene is None
+                                              else 'usable' if scene else 'limited')
                         item.update(people=len(observation['people']),hands=len(observation['hands']),
                             recent_gestures=recent_preview_gestures(
                                 item.get('recent_gestures', {}) if item['state'] == 'live' else {},
@@ -642,6 +669,8 @@ class PreviewPool:
                         received_at=packet["received_at"],
                         latency_ms=round(age * 1000, 1) if recognizer is not None and 0 <= age <= 1.5 else None,
                     )
+                    if self.wall and recognizer is not None:
+                        self.wall.recognition_published(selected['id'], wall_epoch)
                 elif packet.get("type") == "error":
                     break
             if not item["privacy_closed"]:
@@ -700,10 +729,16 @@ class PreviewPool:
     async def stop(self,camera_id):
         item=self.sessions.pop(camera_id,None)
         if item:
+            if self.wall:
+                self.wall.cancel_capture_interruption(camera_id)
             item['task'].cancel();await asyncio.gather(item['task'],return_exceptions=True)
 
     async def close(self):
-        tasks = [s["task"] for s in self.sessions.values()]
-        for task in tasks:
+        tasks = []
+        for camera_id, session in self.sessions.items():
+            if self.wall:
+                self.wall.cancel_capture_interruption(camera_id)
+            task = session["task"]
             task.cancel()
+            tasks.append(task)
         await asyncio.gather(*tasks, return_exceptions=True)

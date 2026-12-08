@@ -172,7 +172,7 @@ class SoundPatrol:
                 process=self.process, recognizer=SimpleNamespace(session=self.session),
                 self=SimpleNamespace(focus=lambda _: None, occupied_elsewhere=lambda _: self.occupied_elsewhere,
                                      review_pending=self.j.runtime.review_pending,
-                                     fall_pending=self.j.runtime.fall_pending,
+                                     fall_pending=self.j.runtime.fall_pending, event_focus=self.j.runtime.event_focus,
                                      sound_cue=recorded_sound_only(self.j.runtime),
                                      sound_view=self.j.runtime.offer_sound_search_frame,
                                      source_current=lambda _, process: process is self.process),

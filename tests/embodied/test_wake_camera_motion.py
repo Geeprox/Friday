@@ -72,7 +72,7 @@ async def hear_wake(tmp_path, monkeypatch, clock, word, *, text=None, voiced_fra
 
 def cue_source(h, clock, owner):
     quiet = SimpleNamespace(review_pending=Mock(return_value=False),
-                            fall_pending=Mock(return_value=False),
+                            fall_pending=Mock(return_value=False), event_focus=Mock(return_value=None),
                             sound_search_cue=Mock(return_value=None), clear_view=Mock())
     selected = CAMERA if owner == 'primary' else {'id': 'cam_2222222222'}
     scope = dict(time=clock, SELECTED=selected, home=h if owner == 'primary' else None,
@@ -106,7 +106,7 @@ def dispatch_for(owner, state, clock, director, h, cue, safety, party):
 
         motion = SimpleNamespace(focus=lambda _: None, occupied_elsewhere=lambda _: False,
                                  review_pending=safety.review_pending, fall_pending=safety.fall_pending,
-                                 sound_cue=cue, on_motion=None, runtime_log=h.runtime_log)
+                                 event_focus=lambda *_: None, sound_cue=cue, on_motion=None, runtime_log=h.runtime_log)
         item = dict(privacy_closed=False, source_active=True, control_epoch=1)
         scope = dict(time=clock, asyncio=asyncio, secrets=secrets, json=json,
                      director=director, selected=CAMERA, self=motion, item=item, waiters=waiters,

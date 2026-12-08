@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
+import signal
 import sys
 import time
 from types import SimpleNamespace
@@ -18,7 +20,7 @@ from miot.types import MIoTCameraInfo, MIoTCameraStatus
 from homeplane.embodied.local_motor import LocalMotor, check_motor_deadline
 from homeplane.embodied.frame_sampling import CAPTURE_IDLE_TIMEOUT, LatestFrameEncoder
 from homeplane.embodied.capture_decoder import install_decoder
-from homeplane.embodied.camera_provenance import bind_capture_packet
+from homeplane.embodied.camera_provenance import bind_capture_packet, camera_source_context
 from homeplane.embodied.camera_audio import PCMFramer, voice_window_deadlines
 from homeplane.embodied.paths import PRIVATE
 from homeplane.embodied.paths import camera as registered_camera
@@ -150,10 +152,18 @@ async def main():
             emit(packet)
 
     owner_camera = []
+    recording = None
+    stopping = asyncio.Event()
     try:
-        # Consume the SDK's full-rate decoded frames; suppress its unused PIL/JPEG
-        # preview conversion after the first frame. This leaves installed SDK files intact.
-        install_decoder(camera_sdk, on_packet=emit,relay_enabled=lambda:time.monotonic()<video_until)
+        database = os.environ.get("FRIDAY_CARE_RECORDING_DB")
+        context = camera_source_context(selected)
+        if database and Path(database).is_absolute() and context is not None:
+            from homeplane.embodied.care_buffer import CaptureBuffer
+            recording = CaptureBuffer(Path(database), selected["id"], context, capture_session)
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopping.set)
+        # 录像在解码前接收 SDK 包，预览仍沿用现有的抽样及云台会话。
+        install_decoder(camera_sdk, on_packet=emit, relay_enabled=lambda:time.monotonic()<video_until,
+                        on_raw_packet=recording.offer if recording else None)
         await owner.init_async(frame_interval=3600000, enable_hw_accel=sys.platform == "darwin")
         emit({"type": "diagnostic", "stage": "native_initialized"})
         camera = await owner.create_camera_async(
@@ -163,6 +173,8 @@ async def main():
         emit({"type": "diagnostic", "stage": "camera_created"})
 
         async def status_changed(did, status):
+            if recording and status == MIoTCameraStatus.DISCONNECTED:
+                recording.discontinuity()
             emit(
                 {"type": "diagnostic", "stage": "native_status_" + str(getattr(status, "name", status))[:40]}
             )
@@ -173,7 +185,7 @@ async def main():
         await camera.register_decode_audio_frame_async(decoded_audio, channel=0)
         await camera.start_async(
             qualities=[SimpleNamespace(value=quality)],
-            enable_audio=request.get("audio") is True,
+            enable_audio=request.get("audio") is True or bool(recording and recording.enabled),
             enable_reconnect=True,
             enable_record=False,
         )
@@ -223,7 +235,7 @@ async def main():
                     )
 
         control_task = asyncio.create_task(controls())
-        while time.monotonic() - started < 86400 and os.getppid() == parent_pid:
+        while not stopping.is_set() and time.monotonic() - started < 86400 and os.getppid() == parent_pid:
             await asyncio.sleep(0.25)
             now = time.monotonic()
             if sampler_task.done():
@@ -241,6 +253,8 @@ async def main():
             control_task.cancel()
             await asyncio.gather(control_task, return_exceptions=True)
         pipe.close()
+        if recording:
+            await asyncio.to_thread(recording.close)
         try:
             await asyncio.wait_for(owner.deinit_async(), 4)
         except BaseException:

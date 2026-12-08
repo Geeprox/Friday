@@ -1,0 +1,38 @@
+.friday-care-entry {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: .875rem;
+  inline-size: 100%;
+  min-block-size: 4.5rem;
+  padding: .75rem .9375rem;
+  border: 1px solid var(--friday-care-entry-border, light-dark(#d4d5d2, #4b504d));
+  border-radius: .625rem;
+  background: var(--friday-care-entry-background, light-dark(#fff, #262a28));
+  color: var(--friday-care-entry-foreground, light-dark(#222824, #f3f4f2));
+  text-decoration: none;
+}
+.friday-care-entry:hover {
+  background: var(--friday-care-entry-hover, light-dark(#f2f5f3, #343a36));
+}
+.friday-care-entry:focus-visible {
+  outline: 2px solid var(--friday-care-entry-focus, light-dark(#277759, #a2ddbb));
+  outline-offset: 3px;
+}
+.friday-care-entry-mark {
+  flex: none;
+  border-radius: .5rem;
+}
+.friday-care-entry-text {
+  display: grid;
+  gap: .1875rem;
+  min-inline-size: 0;
+  line-height: 1.45;
+}
+.friday-care-entry-text span {
+  font-size: .875rem;
+}
+.friday-care-entry-arrow {
+  font-size: 1.25rem;
+  margin-inline-start: auto;
+}

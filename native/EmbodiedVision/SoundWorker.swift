@@ -28,6 +28,7 @@ Thread.current.qualityOfService = .utility
 
 // Bound the private pipe even if a caller sends an invalid oversized line.
 var pending = Data()
+var inputChunk = [UInt8](repeating: 0, count: 4096)
 func packet() throws -> Data? {
     while true {
         if let end = pending.firstIndex(of: 10) {
@@ -36,10 +37,16 @@ func packet() throws -> Data? {
             return Data(line)
         }
         guard pending.count <= 100_000 else { throw ProtocolFault.invalid }
-        guard let part = try FileHandle.standardInput.read(upToCount: 4096), !part.isEmpty else {
-            return nil
+        // 同一管道持续收包，末尾不足一个缓冲区时也读取已到达的字节。
+        let count = inputChunk.withUnsafeMutableBytes {
+            Darwin.read(STDIN_FILENO, $0.baseAddress, $0.count)
         }
-        pending.append(part)
+        if count < 0 {
+            if errno == EINTR { continue }
+            throw ProtocolFault.unavailable
+        }
+        if count == 0 { return nil }
+        pending.append(contentsOf: inputChunk.prefix(count))
     }
 }
 enum ProtocolFault: Error { case invalid, unavailable }

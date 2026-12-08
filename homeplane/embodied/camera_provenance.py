@@ -30,6 +30,22 @@ def bind_capture_packet(packet, selected):
     return dict(packet, camera_source_context=camera_source_context(selected), camera_source_name=name)
 
 
+def configured_camera_room(camera_id, context):
+    from .paths import configuration
+
+    try:
+        config = configuration()
+        matches = [item for item in config["cameras"] if item["id"] == camera_id]
+        if config.get("simulated") is True or len(matches) != 1 or camera_source_context(matches[0]) != context:
+            return None
+        room = matches[0].get("room")
+        if isinstance(room, str) and (room := room.strip()) and len(room) <= 128:
+            return room
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def configured_camera_sources():
     from .paths import configuration
     try:

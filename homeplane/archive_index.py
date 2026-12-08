@@ -301,26 +301,7 @@ class ArchiveIndex:
                 public["sample_filenames"] = [
                     f["filename"] for f in report["files"] if f["folder"] == private["relative_path"]
                 ][:3]
-            with self.store.connection:
-                for item in report["files"]:
-                    identifier = fingerprint([source, item["relative_path"]])
-                    old = self.store.connection.execute(
-                        "SELECT body FROM archive_files WHERE id=?", (identifier,)
-                    ).fetchone()
-                    previous = json.loads(old[0]) if old else None
-                    item = {
-                        **item,
-                        "folder_ref": fingerprint([source, item["folder"]]),
-                        "stable_since": previous["stable_since"]
-                        if previous and previous["signature"] == item["signature"]
-                        else now.isoformat(),
-                    }
-                    if len(json.dumps(item).encode()) > 4096:
-                        raise ValueError("archive_record_budget")
-                    self.store.connection.execute(
-                        "INSERT OR REPLACE INTO archive_files VALUES (?,?,?,?)",
-                        (identifier, source, now.isoformat(), json.dumps(item)),
-                    )
+            self._remember_files(report["files"], now, source)
             self._prune()
             self.folders = folders
             self.last_scan = {
@@ -332,6 +313,96 @@ class ArchiveIndex:
             }
             self.revision += 1
             return self.context()
+
+    def _remember_files(self, files, now, source):
+        with self.store.connection:
+            for item in files:
+                identifier = fingerprint([source, item["relative_path"]])
+                old = self.store.connection.execute(
+                    "SELECT body FROM archive_files WHERE id=?", (identifier,)
+                ).fetchone()
+                previous = json.loads(old[0]) if old else None
+                item = {
+                    **item,
+                    "folder_ref": fingerprint([source, item["folder"]]),
+                    "stable_since": previous["stable_since"]
+                    if previous and previous["signature"] == item["signature"]
+                    else now.isoformat(),
+                }
+                if len(json.dumps(item).encode()) > 4096:
+                    raise ValueError("archive_record_budget")
+                self.store.connection.execute(
+                    "INSERT OR REPLACE INTO archive_files VALUES (?,?,?,?)",
+                    (identifier, source, now.isoformat(), json.dumps(item)),
+                )
+
+    async def refresh_event_folder(self, request):
+        """后台刷新事件附近的候选文件，避免使其他页面已授权的回看失效。"""
+        if self.lock.locked():
+            raise ValueError("archive_busy")
+        async with self.lock:
+            self._check(request.expected_context)
+            profile = next((p for p in self.profiles() if p["id"] == request.camera_id), None)
+            if self.simulated() or not profile or not profile["timing_reviewed"]:
+                raise ValueError("archive_recording_clock_unreviewed")
+            folder = profile["relative_directory"]
+            offset = timedelta(seconds=profile["clock_offset_seconds"])
+            zone = ZoneInfo(profile["timezone"])
+            start = (request.time_range.start + offset).astimezone(zone).strftime("%Y%m%d%H%M%S")
+            end = (request.time_range.end + offset + timedelta(seconds=1)).astimezone(zone).strftime("%Y%m%d%H%M%S")
+            root = await self._root()
+            self._check(request.expected_context)
+            report = await self.runner(root, "scan-window", {"folder": folder, "start": start, "end": end})
+            self._check(request.expected_context)
+            files = report.get("files", [])
+            if report.get("status") != "readable" or not isinstance(files, list) or len(files) > 16:
+                raise ValueError("archive_unavailable")
+            if any(item["folder"] != folder or Path(item["relative_path"]).parts != (folder, item["filename"])
+                   for item in files):
+                raise ValueError("archive_worker_contract")
+            self._remember_files(files, self.clock(), self.source())
+            self._prune()
+
+    def _source_paths(self, profile, accepted):
+        matches = {}
+        for row in self.store.connection.execute(
+            "SELECT body FROM archive_files WHERE source=?", (self.source(),)
+        ):
+            item = json.loads(row[0])
+            if item["folder_ref"] != profile["folder_ref"]:
+                continue
+            span = filename_range(item["filename"], profile)
+            if span is None:
+                continue
+            ref = fingerprint([profile["id"], span.model_dump(mode="json")])
+            if ref in accepted:
+                matches.setdefault(ref, []).append(item)
+        if any(len(matches.get(ref, ())) != 1 for ref in accepted):
+            raise ValueError("archive_playback_binding_ambiguous")
+        return {ref: items[0] for ref, items in matches.items()}
+
+    async def original_bindings(self, request):
+        """只给内部永久留档任务返回原文件绑定，普通回看仍使用保护预览。"""
+        await self.refresh_event_folder(request)
+        report = await self.resolve(request)
+        ready = [segment for segment in report.segments if segment.status == "ready"]
+        if not ready or report.reason == "archive_overlapping_segments_ambiguous":
+            return report, None, []
+        if self.lock.locked():
+            raise ValueError("archive_busy")
+        async with self.lock:
+            self._check(request.expected_context)
+            profile = next(p for p in self.profiles() if p["id"] == request.camera_id)
+            paths = self._source_paths(profile, {segment.media_ref for segment in ready})
+            root = await self._root()
+            self._check(request.expected_context)
+            bindings = []
+            for segment in ready:
+                item = paths[segment.media_ref]
+                if item["signature"] != segment.file_signature or item["size_bytes"] != segment.size_bytes:
+                    raise ValueError("archive_source_changed")
+                bindings.append((segment, item["relative_path"]))
+            return report, root, bindings
 
     def save_camera(self, edit):
         self._check(edit.expected_context)
@@ -592,21 +663,8 @@ class ArchiveIndex:
                 relative = "archive-simulated.mp4"
             else:
                 profile = next(p for p in self.profiles() if p["id"] == request.camera_id)
-                matches = []
-                for row in self.store.connection.execute(
-                    "SELECT body FROM archive_files WHERE source=?", (self.source(),)
-                ):
-                    item = json.loads(row[0])
-                    span = filename_range(item["filename"], profile)
-                    if (
-                        item["folder_ref"] == profile["folder_ref"]
-                        and span
-                        and fingerprint([profile["id"], span.model_dump(mode="json")]) == request.media_ref
-                    ):
-                        matches.append(item)
-                if len(matches) != 1:
-                    raise ValueError("archive_playback_binding_ambiguous")
-                root, relative = await self._root(), matches[0]["relative_path"]
+                item = self._source_paths(profile, {request.media_ref})[request.media_ref]
+                root, relative = await self._root(), item["relative_path"]
             self._check(request.expected_context)
             start = (request.time_range.start - segment.time_range.start).total_seconds()
             end = (request.time_range.end - segment.time_range.start).total_seconds()

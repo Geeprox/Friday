@@ -55,11 +55,13 @@ def posture_status(policy, sources, visual):
     return dict(camera=camera, state=state, cameras=[dict(id=row['id'], name=row['name']) for row in sources])
 
 
-def install(router, service, *, archive=None, infrastructure=None, speaker=None):
+def install(router, service, *, archive=None, originals=None, infrastructure=None, speaker=None):
     store = SafetyStore(PRIVATE / "safety.sqlite")
     runtime = SafetyRuntime(store, speaker=speaker)
     from .safety_archive import SafetyArchive
     recordings = SafetyArchive(store, archive)
+    if originals is not None:
+        originals.attach(recordings, runtime.io)
 
     async def protected(operation):
         try:

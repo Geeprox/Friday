@@ -9,6 +9,7 @@ import json
 import math
 import os
 import time
+import uuid
 
 import httpx
 from pathlib import Path
@@ -35,10 +36,14 @@ class ServicePolicy(BaseModel):
 
 
 class HouseholdInfrastructure:
-    def __init__(self, service, path, *, admitted, people=None, prepare=None, interval=5):
+    def __init__(self, service, path, *, admitted, people=None, prepare=None, interval=5, advisor=None):
         self.service, self.path = service, Path(path)
         self.admitted, self.people, self.interval = admitted, people, interval
         self.prepare = prepare
+        self.advisor = advisor
+        self.advising = None
+        self.advice_state = None
+        self.advice_incident = None
         self.policy = ServicePolicy()
         self.failure = None
         try:
@@ -72,11 +77,12 @@ class HouseholdInfrastructure:
                 await self.reconcile()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                # Keep recovery alive; no exception text or household content.
+            except Exception as exc:
+                # 当工作进程退出时，原监督器继续按既定退避恢复。
                 self.failure = "service_unavailable"
                 self.failures += 1
                 self.retry_at = time.monotonic() + min(60, 2 ** min(self.failures, 6))
+                self._schedule_advice(exc)
             delay = self.interval
             if self.failure and self.retry_at > time.monotonic():
                 delay = min(delay, self.retry_at-time.monotonic())
@@ -84,6 +90,54 @@ class HouseholdInfrastructure:
                 await asyncio.wait_for(self.wakeup.wait(), max(0, delay))
             except asyncio.TimeoutError:
                 pass
+
+    def _schedule_advice(self, error):
+        if (self.advisor is None or self.advising is not None or self.advice_incident is not None
+                or self.failures < 3 or not self.policy.enabled or not self.policy.recognition
+                or not self.admitted() or not self.service.capture_enabled):
+            return
+        # 仅已知服务故障可以建议提前重试。设置恢复、主动暂停或外部进程保持原有处置。
+        protected = {"embodied_port_owned", "embodied_restore_pending", "camera_capture_paused",
+                     "camera_open_in_mijia_required", "embodied_not_configured"}
+        if isinstance(error, ValueError) and str(error) in protected:
+            return
+        worker = getattr(self.service, "process", None)
+        restore_pending = getattr(self.service, "recovery_pending", False)
+        if worker is not None and worker.returncode is None or restore_pending:
+            return
+        self.advice_incident = uuid.uuid4().hex
+        self.advice_state = "checking"
+        snapshot = dict(fault="service_unavailable", failed_attempts=self.failures,
+                        owned_worker_running=False, camera_restore_pending=False,
+                        retry_after_seconds=self.report()["recovery"]["retry_after_seconds"])
+        self.advising = asyncio.create_task(
+            self._advise(self.policy.revision, self.advice_incident, worker, snapshot), name="friday-recovery-advice"
+        )
+
+    async def _advise(self, revision, incident, worker, snapshot):
+        try:
+            try:
+                async with asyncio.timeout(7):
+                    decision = await self.advisor(snapshot, "care-recovery/" + incident)
+            except (OSError, TimeoutError, ValueError, httpx.HTTPError):
+                decision = None
+            async with self.lock:
+                if (self.closed or not self.admitted() or self.policy.revision != revision
+                        or self.advice_incident != incident or not self.service.capture_enabled
+                        or self.failure != "service_unavailable" or getattr(self.service, "process", None) is not worker
+                        or getattr(self.service, "recovery_pending", False)):
+                    return
+                recovery = self.report()["recovery"]
+                if (decision == "retry_now" and recovery["automatic"] and not self.reconciling
+                        and self.retry_at > time.monotonic()
+                        and (worker is None or worker.returncode is not None)):
+                    self.retry_at = 0
+                    self.advice_state = "retry_queued"
+                    self.wakeup.set()
+                else:
+                    self.advice_state = "backoff" if decision else "unavailable"
+        finally:
+            self.advising = None
 
     @observe("infrastructure.reconcile")
     async def reconcile(self):
@@ -104,6 +158,8 @@ class HouseholdInfrastructure:
                 if self.people is not None:
                     await self.service.sync_people(self.people.page().people)
                 self.failure, self.failures, self.retry_at = None, 0, 0
+                self.advice_incident = None
+                self.advice_state = None
             finally:
                 self.reconciling = False
 
@@ -145,7 +201,11 @@ class HouseholdInfrastructure:
             self.policy = updated
             # Fence direct game/preview starts before waiting for worker cleanup.
             self.service.capture_enabled = updated.enabled and updated.recognition
-            self.failure, self.retry_at = None, 0
+            self.failure, self.failures, self.retry_at = None, 0, 0
+            self.advice_incident = None
+            self.advice_state = None
+            if self.advising is not None:
+                self.advising.cancel()
             try:
                 if not updated.enabled or not updated.recognition:
                     preview=getattr(self.service,'manual_previews',None)
@@ -167,6 +227,8 @@ class HouseholdInfrastructure:
         recovery = dict(automatic=bool(automatic),in_progress=bool(automatic and self.reconciling),
                         retry_after_seconds=max(0,math.ceil(self.retry_at-now)) if automatic and self.failure else 0,
                         can_retry=bool(automatic and self.failure=='service_unavailable' and manual_ready and not self.reconciling))
+        if self.advice_state is not None:
+            recovery["advisor"] = self.advice_state
         return dict(policy=self.policy.model_dump(), state="unavailable" if self.failure else
                     "paused" if not self.policy.enabled or not self.policy.recognition else
                     "supervising" if live else "waiting",
@@ -174,7 +236,8 @@ class HouseholdInfrastructure:
 
     async def close(self):
         self.closed = True
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-            self.task = None
+        tasks = [task for task in (self.task, self.advising) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.task = None

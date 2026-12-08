@@ -37,7 +37,7 @@ class Patrol:
         self.people = [person(1, .08)] if activity == 'same_camera' else []
         self.occupied_elsewhere = activity == 'other_camera'
         self.marker, self.camera, self.context = home.feeds[0]
-        self.moves, self.phases = [], []
+        self.moves, self.phases, self.focus_ids = [], [], set()
         self.exit_state = None
         self.moving_until = 0
         self.view_offset = 0.
@@ -67,7 +67,10 @@ class Patrol:
                           tracking_current=True, scene_visible=stable, people=self.people if stable else [],
                           _patrol_view=patrol_view(home.clock, x=self.view_offset, y=self.view_height) if stable else None)
         self.scope['last_frame'] = home.clock
-        self.phases.append((home.clock, (self.state if self.owner=='primary' else self.item).get('camera_control',{}).get('phase')))
+        control = (self.state if self.owner=='primary' else self.item).get('camera_control', {})
+        self.phases.append((home.clock, control.get('phase')))
+        if focus := control.get('event_focus'):
+            self.focus_ids.add(focus['event_id'])
         await settle()
 
     async def motor(self, direction, *_, **kwargs):
@@ -76,7 +79,8 @@ class Patrol:
         if self.owner == 'secondary' and not self.director.decision_current(
                 self.state, self.home.clock, direction, occupied_elsewhere=self.occupied_elsewhere,
                 review_pending=self.home.runtime.review_pending(self.camera, self.session),
-                fall_pending=self.home.runtime.fall_pending(self.camera, self.session)):
+                fall_pending=self.home.runtime.fall_pending(self.camera, self.session),
+                event_focus=self.home.runtime.event_focus(self.camera, self.session)):
             raise RuntimeError('stale_input')
         self.moves.append((self.home.clock, direction))
         self.moving_until = self.home.clock + 1
@@ -114,7 +118,7 @@ class Patrol:
                 self=SimpleNamespace(focus=lambda _:None, occupied_elsewhere=lambda _:self.occupied_elsewhere,
                                      review_pending=self.home.runtime.review_pending,
                                      fall_pending=self.home.runtime.fall_pending,
-                                     sound_cue=recorded_sound_only(self.home.runtime)),
+                                     event_focus=self.home.runtime.event_focus, sound_cue=recorded_sound_only(self.home.runtime)),
                 current_sample=lambda:dict(self.state), privacy_closed=lambda:None, send_motion=self.motor)
             loop=source_function('homeplane/embodied/previews.py','direct',self.scope)
         try:
@@ -149,8 +153,27 @@ async def test_original_owners_complete_a_two_level_survey(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('owner', ['primary', 'secondary'])
+async def test_existing_owners_repeat_confirmed_cruise_while_the_room_is_occupied(tmp_path, monkeypatch, owner):
+    home = Home(tmp_path, monkeypatch)
+    home.store.configure(home.store.policy().model_copy(update={'visual_review': False}))
+    patrol = Patrol(home, owner, mode='cruise', duration=270, activity='same_camera')
+    patrol.occupied_elsewhere = True
+    try:
+        await patrol.run()
+        route = ['right', 'right', 'down', 'left', 'left', 'left', 'left', 'up', 'right', 'right']
+        moves = [direction for _, direction in patrol.moves]
+        assert len(moves) > len(route) * 2 and moves[:len(route) * 2] == route * 2
+        report = patrol.exit_state if owner == 'primary' else patrol.item['camera_control']
+        assert report['mode'] == 'cruise' and report['survey_result'] is None
+        assert report['physical_motion_verified'] is False
+    finally:
+        await home.runtime.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('owner',['primary','secondary'])
-@pytest.mark.parametrize('mode',['auto','survey'])
+@pytest.mark.parametrize('mode',['auto','survey','cruise'])
 async def test_patrol_preserves_a_positive_review_and_resumes_afterward(tmp_path,monkeypatch,owner,mode):
     home=Home(tmp_path,monkeypatch)
     patrol=Patrol(home,owner,mode=mode,activity='other_camera' if mode=='survey' else None)
@@ -160,9 +183,10 @@ async def test_patrol_preserves_a_positive_review_and_resumes_afterward(tmp_path
         assert events, (owner, 'patrol erased every corroboration', patrol.moves, home.engine.windows)
         assert all(e['kind']=='visual_review' and len(e['frames'])==8 for e in events)
         assert home.engine.maximum==1
-        held_at=next(at for at,phase in patrol.phases if phase=='review_held')
-        assert any(at>held_at for at,_ in patrol.moves), 'completed review must not disable patrol permanently'
-        assert patrol.director.scan_steps or patrol.director.survey_confirmed_moves
+        held_at=next(at for at,phase in patrol.phases if phase=='event_held')
+        assert patrol.focus_ids and patrol.focus_ids <= {event['id'] for event in events}
+        assert any(at>held_at for at,_ in patrol.moves), '重点观察结束后自动恢复原路线'
+        assert patrol.director.scan_steps or patrol.director.survey_confirmed_moves or patrol.director.cruise_step
         home.runtime.speaker.say.assert_not_awaited()
     finally:
         await home.runtime.close()
@@ -208,6 +232,27 @@ async def candidate(home):
 
 
 @pytest.mark.asyncio
+async def test_event_focus_is_retired_when_the_same_camera_view_changes(tmp_path, monkeypatch):
+    home = Home(tmp_path, monkeypatch)
+    home.feeds = home.feeds[:1]
+    _, camera, _ = home.feeds[0]
+    session = 'SYNTHETIC-visual'
+    try:
+        active = None
+        for index in range(1, 130):
+            await home.tick(index)
+            if active := home.runtime.event_focus(camera, session):
+                break
+        assert active is not None and active.until > home.clock
+        assert home.runtime.event_focus(camera, 'new-session') is None
+        home.runtime.clear_view(camera)
+        await home.tick(index + 1)
+        assert home.runtime.event_focus(camera, session) is None
+    finally:
+        await home.runtime.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('change',['session','camera','stale','policy','clear','token','context'])
 async def test_only_current_positive_same_source_can_request_stability(tmp_path,monkeypatch,change):
     home=Home(tmp_path,monkeypatch)
@@ -247,7 +292,7 @@ async def test_active_initial_analysis_is_protected_and_recorded_duplicates_rele
 
 def test_original_secondary_pool_constructor_binds_the_runtime_hint(tmp_path):
     noop=lambda *_:None
-    safety=SimpleNamespace(review_pending=noop,fall_pending=noop,sound_search_cue=noop,
+    safety=SimpleNamespace(review_pending=noop,fall_pending=noop,event_focus=noop,sound_search_cue=noop,
                            offer_sound_search_frame=lambda *_, **__: False, capture_frame=noop)
     tree=ast.parse(Path('homeplane/embodied/worker.py').read_text())
     assignment=next(n for n in tree.body if isinstance(n,ast.Assign)and any(isinstance(t,ast.Name)and t.id=='previews'for t in n.targets))
@@ -257,6 +302,7 @@ def test_original_secondary_pool_constructor_binds_the_runtime_hint(tmp_path):
     exec(compile(ast.fix_missing_locations(ast.Module(body=[assignment],type_ignores=[])),'original-preview-construction','exec'),scope)
     assert scope['previews']['review_pending'] is safety.review_pending
     assert scope['previews']['fall_pending'] is safety.fall_pending
+    assert scope['previews']['event_focus'] is safety.event_focus
     assert scope['previews']['sound_cue'] is scope['camera_motion_cue']
     assert scope['previews']['sound_view'] is safety.offer_sound_search_frame
     assert scope['previews']['on_capture_frame'] is safety.capture_frame

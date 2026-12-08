@@ -130,8 +130,13 @@
   padding-block-start: 12px;
   border-block-start: 1px solid var(--line);
 }
+.camera-route-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .camera-survey[hidden],
-.camera-survey > button[hidden],
+.camera-route-actions > button[hidden],
 .camera-survey-readback[hidden],
 .camera-survey-progress[hidden] {
   display: none;

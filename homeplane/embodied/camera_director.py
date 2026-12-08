@@ -3,11 +3,13 @@
 A valid stream can still show the physical privacy cover. Uncovering therefore
 uses local tilt impulses and image evidence, not cloud power/preset acknowledgments.
 """
-import cv2
 import math
+
+import cv2
 import numpy as np
 
 from .camera_audio import WakeCameraCue
+from .camera_event_focus import CAMERA_REVIEW_HOLD_SECONDS, CameraEventFocus
 from .camera_view_recovery import CameraViewRecovery, ViewRecall
 from .camera_intent import CAMERA_MODES, PET_MODES, TARGET_MODES, finish_camera_survey
 from .catalog import MOTION_GAME_MODES
@@ -50,13 +52,15 @@ def _view_shift(before, after):
 
 
 class CameraDirector:
-    REVIEW_HOLD_SECONDS = 30
+    REVIEW_HOLD_SECONDS = CAMERA_REVIEW_HOLD_SECONDS
     REVIEW_INTERVAL_SECONDS = 60
     FALL_HOLD_SECONDS = 8
     FALL_INTERVAL_SECONDS = 20
     PATROL_CONFIRM_SECONDS = 8
     FOLLOW_REACQUIRE_SECONDS = 8
     FOLLOW_REFERENCE_INTERVAL = 2
+    CRUISE_STEP_SECONDS = 12
+    CRUISE_FIRST_VIEW_SECONDS = 15
     TILT_DIRECTIONS = ('up', 'down')
     SURVEY_ATTEMPT_LIMIT = 12
     SURVEY_ROUTE = ('right', 'right', 'down', 'left', 'left', 'left', 'left', 'up', 'right', 'right')
@@ -106,7 +110,10 @@ class CameraDirector:
         self.intent = None
         self.survey_attempts = 0
         self.survey_confirmed_moves = 0
-        self.survey_reference = None
+        self.route_reference = None
+        self.cruise_step = 0
+        self.native_control_until = -math.inf
+        self.event_focus = None
         self.survey_interrupted = False
         self.survey_interruption = None
         self.patrol_confirmation = None
@@ -180,13 +187,18 @@ class CameraDirector:
             self.mode = mode
             self.survey_attempts = 0
             self.survey_confirmed_moves = 0
-            self.survey_reference = (self.source_session, None) if mode == 'survey' and self.source_session else None
+            self.route_reference = (self.source_session, None) if mode == 'survey' and self.source_session else None
+            self.cruise_step = 0
+            self.event_focus = None
             self.survey_interrupted = False
             self.survey_interruption = None
             self.patrol_view_state = 'idle'
-            if mode == 'survey':
+            self.native_control_until = -math.inf
+            if mode in {'cruise', 'survey'}:
                 self.position = (0, 0)
                 self.blocked_positions.clear()
+                if mode == 'cruise':
+                    self.clear_since = None
                 self.phase = 'checking_view'
             if mode == 'hold':
                 self.hold()
@@ -209,17 +221,17 @@ class CameraDirector:
             self.survey_interrupted or self.survey_attempts >= self.SURVEY_ATTEMPT_LIMIT
             or self.survey_confirmed_moves >= len(self.SURVEY_ROUTE))
 
-    def _survey_source_current(self, sample):
+    def _route_source_current(self, sample):
         session, view = sample.get('session_id'), sample.get('_patrol_view')
         basis = view[0] if view is not None else None
-        if self.survey_reference is not None:
-            previous_session, previous_basis = self.survey_reference
+        if self.route_reference is not None:
+            previous_session, previous_basis = self.route_reference
             if session != previous_session or (previous_basis is not None and basis is not None and basis != previous_basis):
                 return False
             if previous_basis is not None:
                 return True
         if session:
-            self.survey_reference = (session, basis)
+            self.route_reference = (session, basis)
         return True
 
     def _aim(self, direction, sample, now):
@@ -446,9 +458,17 @@ class CameraDirector:
         matches = [p for p in sample.get('people', []) if p.get('id') == track]
         return focus if len(matches) == 1 else None
 
-    def decision_current(self, sample, now, direction, *, focus=None, occupied_elsewhere=False,
+    def _current_event_focus(self, sample, now, focus):
+        return (isinstance(focus, CameraEventFocus) and focus.session == sample.get('session_id')
+                and focus.observed <= now < focus.until
+                and self._fresh(sample, now) and sample['_local_received'] >= focus.observed
+                and sample.get('scene_visible') is True)
+
+    def decision_current(self, sample, now, direction, *, focus=None, event_focus=None, occupied_elsewhere=False,
                          review_pending=False, fall_pending=False, sound_cue=None):
         """在派发前重新核对用途，不消耗巡视或回位的观察样本。"""
+        if self._current_event_focus(sample, now, event_focus):
+            return False
         if isinstance(direction, ViewRecall):
             return self.view_recovery.current(
                 direction, sample, now, self._reference_scope(sample),
@@ -456,7 +476,7 @@ class CameraDirector:
             )
         pending = self.pending_decision
         if (not pending or direction != self.pending_direction or self.mode == 'hold'
-                or self._game_holds(sample)
+                or self._game_holds(sample) or now < self.native_control_until
                 or pending.get('game_window') != self._camera_window(sample)
                 or pending['intent'] != self.intent or not self._fresh(sample, now)
                 or sample.get('session_id') != pending['session']
@@ -493,6 +513,9 @@ class CameraDirector:
                 # 已就绪的异响可撤销尚未发出的普通巡视步进。
                 if (not people and not (review_pending or fall_pending)
                         and self._sound_start_available(sample, now, sound_cue)):
+                    return False
+            elif self.mode == 'cruise' and pending['phase'] == 'patrolling':
+                if not self.target_frame_current(sample, now):
                     return False
             else:
                 if self.mode == 'survey' and not self.target_frame_current(sample, now):
@@ -553,6 +576,7 @@ class CameraDirector:
         self.obscured_since = None
         self.obscured_samples = 0
         self.phase = 'held'
+        self.event_focus = None
         self.review_windows.clear()
 
     def _discard_patrol(self, *, uncertain_dispatch=False):
@@ -567,6 +591,10 @@ class CameraDirector:
         self.position = (0, 0)
         self.scan_steps = 0
         self.blocked_positions.clear()
+        if self.mode == 'cruise':
+            self.cruise_step = 0
+            self.route_reference = None
+            self.clear_since = None
 
     def take_sound_view(self):
         proof, self.sound_confirmed_view = self.sound_confirmed_view, None
@@ -604,7 +632,7 @@ class CameraDirector:
         if stamp < self.last_move + 2:
             return True
         view = sample.get('_patrol_view')
-        if (self.mode == 'survey' or pending.get('sound_search')) and view is not None and view[0] != pending['view'][0]:
+        if (self.mode in {'survey', 'cruise'} or pending.get('sound_search')) and view is not None and view[0] != pending['view'][0]:
             self._discard_patrol()
             return False
         shift = (self._directional_shift(pending['view'], view, pending['direction'])
@@ -632,6 +660,8 @@ class CameraDirector:
                         self.sound_confirmed_view = (sound_cue, self.sound_step, stamp)
                 elif self.mode == 'survey':
                     self.survey_confirmed_moves += 1
+                elif self.mode == 'cruise':
+                    self.cruise_step = (self.cruise_step + 1) % len(self.SURVEY_ROUTE)
                 else:
                     self.scan_steps += 1
                     if self.scan_steps >= 12:
@@ -648,7 +678,7 @@ class CameraDirector:
         scope = (self.intent, sample.get('session_id'))
         for kind, pending, duration, interval in (
             ('fall', fall_pending is True, self.FALL_HOLD_SECONDS, self.FALL_INTERVAL_SECONDS),
-            ('review', review_pending is True and (self.mode in {'auto', 'survey'} or self.mode in TARGET_MODES),
+            ('review', review_pending is True and (self.mode in {'auto', 'survey', 'cruise'} or self.mode in TARGET_MODES),
              self.REVIEW_HOLD_SECONDS, self.REVIEW_INTERVAL_SECONDS),
         ):
             if not pending:
@@ -671,7 +701,9 @@ class CameraDirector:
         if not isinstance(session, str) or not session or sample.get('_patrol_view') is None:
             self.phase = 'patrol_waiting_view'
             return None
-        if self.mode == 'survey':
+        if self.mode == 'cruise':
+            direction = self.SURVEY_ROUTE[self.cruise_step]
+        elif self.mode == 'survey':
             direction = self.SURVEY_ROUTE[self.survey_confirmed_moves]
         else:
             if self._next_position(self.scan_direction) in self.blocked_positions:
@@ -809,15 +841,20 @@ class CameraDirector:
         self.obscured_since = None
         self.phase = 'verifying_room_view'
 
-    def choose(self, sample, now, *, focus=None, occupied_elsewhere=False, review_pending=False, fall_pending=False,
-               sound_cue=None):
+    def choose(self, sample, now, *, focus=None, event_focus=None, occupied_elsewhere=False,
+               review_pending=False, fall_pending=False, sound_cue=None):
+        self.event_focus = None
+        if self.phase == 'event_held':
+            self.phase = 'checking_view'
         # 镜头稳定等待期间也要撤销单人前提，避免两人交错后误跟。
         if self.reframe_started is not None and len(sample.get('people') or []) > 1:
             self.single_person_move = False
         self.sound_confirmed_view = None
+        event_held = self._current_event_focus(sample, now, event_focus)
         reference = self.view_recovery.observe(
             sample, now, self._reference_scope(sample),
-            idle=not occupied_elsewhere and self._reference_idle(sample, now, review_pending, fall_pending, sound_cue),
+            idle=(not event_held and not occupied_elsewhere
+                  and self._reference_idle(sample, now, review_pending, fall_pending, sound_cue)),
         )
         if self.mode == 'hold':
             self.phase = 'held'
@@ -848,6 +885,21 @@ class CameraDirector:
                                     else max(self.last_sample, sample['_local_received']))
                 self.last_person = now
             self.phase = 'game_held' if fresh else 'waiting_video'
+            return None
+        if self.mode == 'cruise' and now < self.native_control_until:
+            self.phase = 'native_held'
+            return None
+        if event_held:
+            # 允许已发步进收完当前视角的回执，撤下尚未发出的动作。
+            self._confirm_patrol(sample, now, sound_cue)
+            self.pending_direction = self.pending_decision = None
+            self.tilt_observation = self.tilt_recovery = None
+            self._end_sound_search(now)
+            self.sound_intent_since = now
+            self.visible_samples = 0
+            self.last_sample = sample['_local_received']
+            self.event_focus = event_focus
+            self.phase = 'event_held'
             return None
         explicit = self.mode in TARGET_MODES
         if explicit and (self.target_session is None or self.target_session != sample.get('session_id')):
@@ -900,7 +952,7 @@ class CameraDirector:
             self.phase = ('verifying_room_view' if self.view_recovery.state == 'verifying'
                           else 'room_view_unconfirmed')
             return reference
-        if self.mode == 'survey' and self.sound_search_cue is None and not self._survey_source_current(sample):
+        if self.mode == 'survey' and self.sound_search_cue is None and not self._route_source_current(sample):
             self._interrupt_survey()
             self.phase = 'survey_finished'
             return None
@@ -917,6 +969,11 @@ class CameraDirector:
             self.followed_person = False
             self._end_sound_search(now)
             self.source_session = session
+            if self.mode == 'cruise':
+                self.cruise_step = 0
+                self.route_reference = None
+                self.position = (0, 0)
+                self.blocked_positions.clear()
             self.target = self.target_identity = self.last_focus = None
             self._clear_reframe()
             self.last_sample = None
@@ -992,6 +1049,18 @@ class CameraDirector:
             self.sound_candidate = None
             self.phase = 'review_held'
             return None
+        if self.mode == 'cruise':
+            if not self._route_source_current(sample):
+                self.cruise_step = 0
+                self.route_reference = None
+                self.position = (0, 0)
+                self.blocked_positions.clear()
+                self.clear_since = now
+            if (now - self.last_move < self.CRUISE_STEP_SECONDS
+                    or now - self.clear_since < self.CRUISE_FIRST_VIEW_SECONDS):
+                self.phase = 'observing'
+                return None
+            return self._patrol(sample, now)
         if self.mode in {'auto', 'survey'}:
             focus = self._current_focus(sample, now, focus)
             wake = isinstance(sound_cue, WakeCameraCue)
@@ -1143,6 +1212,9 @@ class CameraDirector:
         self.tilt_observation = None
         if self.phase in {'uncovering','recovering_view'}:
             self.recovery_steps+=1
+            if self.mode == 'cruise':
+                self.cruise_step = 0
+                self.route_reference = None
         # Every impulse requires a new stable multi-frame view, never the frame
         # that caused that impulse. No queued or timed blind motor sequence.
         self.visible_samples=0
@@ -1150,6 +1222,13 @@ class CameraDirector:
         self.obscured_since=None
         if self.phase == 'uncovering':
             self.uncover_steps += 1
+
+    def yield_to_native(self, now):
+        self._discard_patrol(uncertain_dispatch=True)
+        self.pending_direction = self.pending_decision = None
+        self.visible_samples = 0
+        self.native_control_until = now + self.CRUISE_STEP_SECONDS
+        self.phase = 'native_held'
 
     def failed(self, now):
         pending = self.pending_decision
@@ -1182,7 +1261,8 @@ class CameraDirector:
                   'sound_search':'异响后环视',
                   'confirming_view':'确认新视角', 'patrol_waiting_view':'等待清晰视角',
                   'survey_finished':'本轮巡视已结束', 'pet_unavailable':'宠物识别暂不可用',
-                  'game_held':'游戏中，镜头保持稳定', 'review_held':'停留观察'}[self.phase]
+                  'game_held':'游戏中，镜头保持稳定', 'review_held':'停留观察',
+                  'event_held':'重点事件观察中', 'native_held':'米家自动转向已开启'}[self.phase]
         if self.phase == 'following' and self.mode in PET_MODES:reason = '跟随宠物'
         if self.mode in TARGET_MODES:
             reason = {'following': '跟随所选宠物' if self.mode == 'pet_target' else '跟随所选人物',
@@ -1202,12 +1282,15 @@ class CameraDirector:
             reason = {'down': '巡视低处', 'up': '抬回视野'}.get(self.pending_direction, reason)
         elif self.phase == 'observing' and self.mode == 'survey':
             reason = '巡视中，观察当前视角'
+        if self.phase == 'observing' and self.mode == 'cruise':
+            reason = '巡航中，观察当前视角'
         report = dict(owner='friday', phase=self.phase, reason=reason, native_tracking=False,
+                    event_focus=self.event_focus.public() if self.event_focus else None,
                     intent_revision=self.intent[1] if self.intent else None,
                     native_patrol=False, room_view=self.view_recovery.state,
                     view_usable=self.clear and self.view_recovery.state in (None, 'covered') and self.phase in {
                         'following','target_ambiguous','patrolling','sound_search','observing','game_held','pet_unavailable',
-                        'review_held','patrol_waiting_view','target_reacquiring','target_lost'},
+                        'review_held','event_held','patrol_waiting_view','target_reacquiring','target_lost'},
                     uncover_steps=self.uncover_steps, recovery_steps=self.recovery_steps,
                     survey_attempts=self.survey_attempts, survey_command_limit=self.SURVEY_ATTEMPT_LIMIT,
                     survey_confirmed_moves=self.survey_confirmed_moves, survey_total_steps=len(self.SURVEY_ROUTE),
