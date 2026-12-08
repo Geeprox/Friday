@@ -146,6 +146,8 @@ class PreviewPool:
             timing=item.get('timing',{}),dropped_frames=item.get('dropped_frames',0),
             room_service=item.get('room_service'),
             capture=item.get('capture',{}),
+            capture_progress=item.get('capture_progress'),
+            capture_audio=item.get('capture_audio'),
             camera_control=control,
             manual_control=bool(item.get('control')),
         )
@@ -254,6 +256,7 @@ class PreviewPool:
         motion_task = None
         waiters = {}
         retired = False
+        item.update(capture_progress=None, capture_audio=None)
         item["privacy_closed"] = False
         mode = item.get('mode')
         item.update(mode=mode if mode in CAMERA_MODES else 'auto' if self.recognize else 'hold',
@@ -390,6 +393,11 @@ class PreviewPool:
                             if self.wall and not item['privacy_closed']:
                                 self.wall.offer(selected['id'],wall_epoch,packet)
                             continue
+                        if packet.get('type') == 'capture_progress':
+                            item['capture_progress'] = packet
+                            if audio_ingress is not None:
+                                item['capture_audio'] = audio_ingress.status()
+                            continue
                         if packet.get('type') not in {'frame','error'}:
                             continue
                         if packet['type'] == 'error':
@@ -403,8 +411,11 @@ class PreviewPool:
                             if audio_ingress:
                                 audio_ingress.observe_frame(packet,wall=time.time(),mono=time.monotonic())
                                 if self.on_capture_frame and self.source_current(selected['id'], process):
-                                    self.on_capture_frame(selected['id'], audio_ingress.session, audio_ingress.context,
-                                                          audio_ingress.frame_at)
+                                    requested = self.on_capture_frame(
+                                        selected['id'], audio_ingress.session, audio_ingress.context,
+                                        audio_ingress.frame_at) is True
+                                    audio_ingress.renew_care_audio(
+                                        process.stdin, now=time.monotonic(), requested=requested)
                             if self.wall and time.monotonic()-last_video_lease>.7:
                                 last_video_lease=time.monotonic()
                                 process.stdin.write((json.dumps(dict(action='video_window',enabled=self.wall.video[selected['id']].subscribers>0))+'\n').encode())

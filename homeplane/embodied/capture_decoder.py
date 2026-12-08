@@ -1,7 +1,7 @@
 """Capture-process-only decoder: keep the GOP, sample before pixel conversion.
 
-SDK audio, queue, stop/join and native ownership are inherited unchanged. There
-is no second camera connection or extra codec thread. No SDK file is modified.
+音频复用 SDK 解码器，但使用独立队列和线程，避免视频积压饿死音频。
+两个解码器共享同一摄像头连接，SDK 安装文件保持原样。
 """
 import collections
 import sys
@@ -32,6 +32,22 @@ def install_decoder(camera_module, *, clock=time.monotonic, wall=time.time, on_p
             self._friday_source_sequence = 0
             self._friday_pending_video = 0
             self._friday_receipts = collections.OrderedDict()
+            self._friday_audio = base(*args, **kwargs) if getattr(self, '_enable_audio', False) else None
+            if self._friday_audio is not None:
+                self._friday_audio.daemon = True
+
+        def start(self):
+            if self._friday_audio is not None:
+                self._friday_audio.start()
+            super().start()
+
+        def stop(self):
+            try:
+                if self._friday_audio is not None:
+                    self._friday_audio.stop()
+            finally:
+                stopped = super().stop()
+            return stopped
 
         def push_video_frame(self, frame_data):
             if on_raw_packet is not None:
@@ -41,6 +57,8 @@ def install_decoder(camera_module, *, clock=time.monotonic, wall=time.time, on_p
         def push_audio_frame(self, frame_data):
             if on_raw_packet is not None:
                 on_raw_packet(frame_data)
+            if self._friday_audio is not None:
+                return self._friday_audio.push_audio_frame(frame_data)
             return super().push_audio_frame(frame_data)
 
         def _friday_fallback(self):

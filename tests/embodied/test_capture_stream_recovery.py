@@ -26,7 +26,7 @@ def primary_scope(reads, *, obsolete=False):
     closed = AsyncMock()
     scope = dict(
         asyncio=asyncio, json=json, time=SimpleNamespace(time=lambda: 1000, monotonic=lambda: 10),
-        capture=SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(side_effect=reads))),
+        capture=SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(side_effect=reads)), stdin=None),
         my_generation=1, generation=2 if obsolete else 1, SELECTED=CAMERA,
         queue=queue, latest_item={'type': 'frame', 'received_at': 999}, last_video_lease=10,
         state={'status': 'live'}, captured_times=deque(), motor_waiters={}, wall_epoch=7,

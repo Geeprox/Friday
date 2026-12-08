@@ -376,7 +376,7 @@ async def secondary_observation(observation, process):
             and not (PRIVATE/'voice-input-paused').exists())
     await service.observe(observation['people'],observation['faces'],observation['registration'],
         observation['now'],process,active,item.get('owner'),gestures_enabled=False,
-        sound_review=safety.sound_requested(camera_id),session_id=observation['session'],
+        session_id=observation['session'],
         captured_mono=observation['captured_mono'])
 
 
@@ -728,6 +728,7 @@ def view():
                    recognition_at=state.get('received_at') if recognizing else None,
                    view_state=view_state, error_stage=state.get('error_stage'),
                    latency_ms=state.get('pipeline_ms') if recognizing else None,
+                   capture_progress=state.get('capture_progress'), capture_audio=state.get('capture_audio'),
                    camera_control=result.get('camera_control'))
     result['camera_sessions'] = [primary, *[previews.status(c['id'])
         for c in configuration()['cameras'] if c['id'] != SELECTED['id']]]
@@ -769,7 +770,7 @@ async def run_source(my_generation):
     primary_wall_epoch = wall.begin(SELECTED['id'])
     wall_epoch = primary_wall_epoch
     identities.session = f"{SESSION}_{my_generation}_{secrets.token_hex(3)}"
-    state["session_id"] = identities.session
+    state.update(session_id=identities.session, capture_progress=None, capture_audio=None)
     games.begin_source()
     source_scope = object()
     room_ok = False
@@ -930,6 +931,10 @@ async def run_source(my_generation):
                         state.setdefault("capture_stages", []).append(state["capture_diagnostic"])
                         state["capture_stages"] = state["capture_stages"][-30:]
                         continue
+                    if item.get('type') == 'capture_progress':
+                        state['capture_progress'] = item
+                        state['capture_audio'] = audio_ingress.status()
+                        continue
                     if item.get("type") == "audio":
                         home.audio_allowed = home.audio_allowed and fleet.voice_current(SELECTED["id"], time.monotonic())
                         admission = (audio_ingress.reject('camera_paused') if state.get('status') == 'shutter_closed'
@@ -952,8 +957,11 @@ async def run_source(my_generation):
                     if item.get("type") == "frame":
                         audio_ingress.observe_frame(item,wall=time.time(),mono=time.monotonic())
                         if state.get('status') in {'connecting', 'live'}:
-                            safety.capture_frame(SELECTED['id'], audio_ingress.session, audio_ingress.context,
-                                                 audio_ingress.frame_at)
+                            requested = safety.capture_frame(
+                                SELECTED['id'], audio_ingress.session, audio_ingress.context,
+                                audio_ingress.frame_at) is True
+                            audio_ingress.renew_care_audio(
+                                capture.stdin, now=time.monotonic(), requested=requested)
                         if time.monotonic()-last_video_lease>.7:
                             last_video_lease=time.monotonic()
                             capture.stdin.write((json.dumps(dict(action='video_window',enabled=wall.video[SELECTED['id']].subscribers>0))+'\n').encode())
@@ -1218,7 +1226,6 @@ async def run_source(my_generation):
                     camera_active and home.armed,
                     fleet.cameras.get(SELECTED['id'], {}).get('owner'),
                     gestures_enabled=False,
-                    sound_review=safety.sound_requested(SELECTED['id']),
                     session_id=identities.session,
                     captured_mono=voice_captured_mono,
                 )

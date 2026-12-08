@@ -142,6 +142,12 @@ class SoundReviewer:
         if self.last_camera == camera:
             self.last_camera = None
 
+    def retire_view(self, camera, capture_session):
+        """丢弃旧视角的声音复核，保留仍由同一采集会话证明的分类窗口。"""
+        state = self.windows.get(camera)
+        if state is None or state.session != capture_session:
+            self.clear(camera, keep_search=True)
+
     def offer(self, camera, session, context, revision, admission):
         now = self.clock()
         if (self.closed or not isinstance(admission, AdmittedAudio) or admission.packet is None
@@ -155,7 +161,9 @@ class SoundReviewer:
         capture, epoch = p['capture_session'], p['audio_epoch']
         if previous_source and (session, context, capture, revision) != (
                 previous_source.session, previous_source.context, previous_source.capture, previous_source.revision):
-            self.clear(camera)
+            same_capture = (context, capture, revision) == (
+                previous_source.context, previous_source.capture, previous_source.revision)
+            self.clear(camera, keep_search=same_capture)
             state = None
         if not 0 <= now-admission.received_mono <= MAX_AGE or not self.readiness()['available']:
             self.clear(camera, keep_qualified=True, keep_search=True)
