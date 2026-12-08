@@ -3,6 +3,7 @@ import ast
 from copy import deepcopy
 from pathlib import Path
 
+from homeplane.embodied.capture_health import CaptureHealth
 from homeplane.embodied.camera_provenance import (
     bind_capture_packet, camera_source_context, configured_camera_sources,
 )
@@ -27,8 +28,9 @@ def test_actual_capture_encoder_stamps_its_selected_source_without_registry_rere
     encoded = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'encoded')
     selected = deepcopy(CAMERA)
     emitted = []
-    scope = dict(selected=selected, bind_capture_packet=bind_capture_packet, owner_camera=[],capture_session='a'*32,
-                 rate=lambda _: 0, raw_times=[], decode_times=[], emit=emitted.append)
+    health = CaptureHealth()
+    scope = dict(selected=selected, bind_capture_packet=bind_capture_packet, owner_camera=[],
+                 capture_session='a'*32, health=health, emit=emitted.append)
     exec(compile(ast.Module(body=[encoded], type_ignores=[]), '<actual capture callback>', 'exec'), scope)
     scope['encoded']({'type': 'frame', 'received_at': 1, 'jpeg': 'SYNTHETIC'})
     packet = emitted[0]
@@ -37,6 +39,7 @@ def test_actual_capture_encoder_stamps_its_selected_source_without_registry_rere
     assert packet['capture_session'] == 'a'*32
     assert selected['device']['did'] not in repr(packet)
     assert packet['jpeg'] == 'SYNTHETIC'
+    assert health.snapshot()['stages']['published_video']['count'] == 1
 
 
 def test_metadata_catalog_rejects_duplicates_and_synthetic_declarations(monkeypatch):
