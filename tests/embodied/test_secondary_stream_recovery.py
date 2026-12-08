@@ -29,9 +29,12 @@ CAMERA = dict(id='cam_1111111111', name='Synthetic', room='Synthetic')
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', [b'', b'{private-invalid-json', b'[]\n',
-                                   OSError('private-pipe-error'), ValueError('private-line-limit')])
-async def test_capture_fault_revokes_live_inputs_before_blocked_inference_returns(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(('fault', 'ptz_supported'), [
+    (b'', True), (b'{private-invalid-json', True), (b'[]\n', True),
+    (OSError('private-pipe-error'), True), (ValueError('private-line-limit'), True), (b'', False),
+])
+async def test_capture_fault_revokes_live_inputs_before_blocked_inference_returns(
+        tmp_path, monkeypatch, fault, ptz_supported):
     reads = asyncio.Queue()
     accepted, entered, release, delivered = (asyncio.Event() for _ in range(4))
     observed, cleared, restored, capture_frames = [], [], [], []
@@ -95,7 +98,12 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
     monkeypatch.setattr(previews, 'camera_is_open', AsyncMock(return_value=True))
     monkeypatch.setattr(previews, 'camera_storage', lambda _: tmp_path)
     monkeypatch.setattr(previews, 'capture_environment', lambda *_: {})
-    monkeypatch.setattr(ptz_control, 'Transport', lambda _: io)
+    def transport(_):
+        if not ptz_supported:
+            raise ValueError('miot_capability_unavailable')
+        return io
+
+    monkeypatch.setattr(ptz_control, 'Transport', transport)
     monkeypatch.setattr(ptz_control, 'CameraLease', Lease)
     monkeypatch.setattr(camera_recognition, 'CameraRecognition', lambda *_: Recognizer())
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
@@ -125,12 +133,14 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
                 await asyncio.sleep(0)
         capture = json.loads(process.stdin.write.call_args_list[0].args[0])
         assert not capture['audio']
+        assert capture['motor'] is ptz_supported
         reads.put_nowait(frame(capture['capture_session']))
         await asyncio.wait_for(accepted.wait(), .5)
         await asyncio.sleep(0)
         assert item['state'] == 'live' and item['frames'] == 1
         status = pool.status(CAMERA['id'])
         assert status['recognition'] == 'running' and 0 <= status['latency_ms'] < 500
+        assert status['manual_control'] is ptz_supported
         reads.put_nowait(frame(capture['capture_session']))
         await asyncio.wait_for(entered.wait(), .5)
         assert not task.done() and wall.frame(CAMERA['id'])
@@ -152,7 +162,7 @@ async def test_capture_fault_revokes_live_inputs_before_blocked_inference_return
         await asyncio.wait_for(task, .5)
         assert len(observed) == 1, 'Retired inference reached the real observation callback'
         assert item['frames'] == 1 and item['frame'] is None
-        assert restored == [True] and io.close.await_count == 1
+        assert len(restored) == io.close.await_count == int(ptz_supported)
         assert process.returncode is not None
     finally:
         release.set()

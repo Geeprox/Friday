@@ -321,13 +321,19 @@ class PreviewPool:
             if self.recognize or (self.control_camera and selected.get('takeover') is True):
                 stage='camera_lease'
                 from .ptz_control import CameraLease, Transport
-                io = Transport(selected['id'])
-                lease = CameraLease(io, camera_storage(selected['id'])/'ptz-lease.json',
-                    open_privacy=False, restore_native=True)
-                await lease.acquire()
-                item['shutter_changed'] = lease.snapshot['before'].get('camera_power') is False
-                if item['shutter_changed']:
-                    await asyncio.sleep(5)
+                try:
+                    io = Transport(selected['id'])
+                except ValueError as error:
+                    # 已读回隐私开关。缺少云台能力时仍可观察，保持原有设备控制方。
+                    if str(error) != 'miot_capability_unavailable':
+                        raise
+                if io is not None:
+                    lease = CameraLease(io, camera_storage(selected['id'])/'ptz-lease.json',
+                        open_privacy=False, restore_native=True)
+                    await lease.acquire()
+                    item['shutter_changed'] = lease.snapshot['before'].get('camera_power') is False
+                    if item['shutter_changed']:
+                        await asyncio.sleep(5)
             if self.recognize:
                 from .camera_recognition import CameraRecognition
                 recognizer = CameraRecognition(selected['id'], self.identity_store)
