@@ -40,17 +40,18 @@ def fresh(received, decoded, wall):
             and 0 <= wall-received <= MAX_AGE and received <= decoded <= wall)
 
 
-def offer_voice_window(writer, *, now, captured, enabled, attention):
+def offer_voice_window(writer, *, now, captured, enabled, attention, action='voice_window'):
     """仅在控制管道可写时提交本帧授权，后续由新鲜帧续期。"""
     if writer.is_closing() or writer.transport.get_write_buffer_size():
         return
     deadline = now
     if number(captured) and 0 <= now - captured < MAX_AGE:
         deadline = min(now + VOICE_WINDOW_SECONDS, captured + MAX_AGE)
-    command = dict(action='voice_window', expires_mono=deadline,
+    command = dict(action=action, expires_mono=deadline,
                    enabled=enabled and deadline > now, attention=attention and deadline > now)
     try:
         writer.write((json.dumps(command, separators=(',', ':')) + '\n').encode())
+        return True
     except (OSError, RuntimeError):
         # 管道关闭交由采集生命周期处理，视频观察可以继续结束本帧。
         return
@@ -148,11 +149,24 @@ class AudioIngress:
         self.needs_reset = True
         self.accepted = self.dropped = self.gaps = 0
         self.reason = 'waiting_video'
+        self.care_audio = False
+        self.care_gate_sent = -math.inf
+
+    def renew_care_audio(self, writer, *, now, requested):
+        """取流直接为看护收音续期，和视觉识别、唤醒各自独立。"""
+        if writer is None or not (requested or self.care_audio):
+            return
+        if requested == self.care_audio and now - self.care_gate_sent < .35:
+            return
+        if offer_voice_window(writer, now=now, captured=self.frame_at, enabled=requested,
+                              attention=False, action='care_audio_window'):
+            self.care_audio, self.care_gate_sent = requested, now
 
     def status(self):
         return dict(status='ready' if self.reason is None else 'waiting', reason=self.reason,
                     accepted_packets=self.accepted, dropped_packets=self.dropped,
-                    discontinuities=self.gaps, audio_persisted=False, directional_audio=False,
+                    discontinuities=self.gaps, last_received_at=self.received,
+                    audio_persisted=False, directional_audio=False,
                     age_basis='local_sdk_receive')
 
     def reject(self, reason):

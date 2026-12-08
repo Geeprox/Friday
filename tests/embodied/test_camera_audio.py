@@ -43,7 +43,7 @@ def actual(path, name, scope):
 @pytest.mark.asyncio
 async def test_capture_does_not_relabel_audio_left_before_a_gap_as_current():
     output=[];clock=[10.0]
-    scope=dict(audio_observed=True,audio_pending=bytearray(),audio_until=20,
+    scope=dict(health=Mock(note=Mock(return_value=False)),audio_until=20,care_audio_until=0,
                time=SimpleNamespace(monotonic=lambda:clock[0],time=lambda:1000+clock[0]),
                base64=base64,emit=output.append)
     scope['audio_framer']=PCMFramer(CAMERA,'a'*32)
@@ -64,7 +64,11 @@ async def test_video_observation_survives_pipe_pressure_and_capture_cannot_reope
     paused = tmp_path / 'paused'
     monkeypatch.setattr(module, 'VOICE_INPUT_PAUSED', paused)
     service = voice_service(module)
-    service.enabled = service.armed = False
+    service.enabled = service.armed = True
+    service.audio_allowed = True
+    service.voice_status = lambda: 'ready'
+    service.ensure_voice = Mock()
+    service.gesture = Mock(update=Mock(return_value=None))
     service.attention = SimpleNamespace(update=Mock(), candidate=lambda *_: None)
     buffered = [32]
     writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), is_closing=lambda: False,
@@ -72,8 +76,8 @@ async def test_video_observation_survives_pipe_pressure_and_capture_cannot_reope
     process = SimpleNamespace(stdin=writer)
 
     async def observe(captured):
-        await service.observe([dict(id=1)], [], {'status': 'locked'}, clock[0], process, False,
-                              sound_review=True, session_id='camera-session', captured_mono=captured)
+        await service.observe([dict(id=1)], [], {'status': 'locked'}, clock[0], process, True,
+                              session_id='camera-session', captured_mono=captured)
 
     for tick in (10.0, 10.5, 11.0):
         clock[0] = tick
@@ -112,7 +116,8 @@ async def test_video_observation_survives_pipe_pressure_and_capture_cannot_reope
     framer = PCMFramer(CAMERA, 'a' * 32)
     assert framer.push(bytes(3200), received=1012.5, decoded=1012.5, wall=1012.5, mono=12.5) == []
     epoch = framer.epoch
-    scope = dict(reader=SimpleNamespace(readline=readline), json=json, audio_until=12.6, attention_until=12.6,
+    scope = dict(reader=SimpleNamespace(readline=readline), json=json, audio_until=12.6, care_audio_until=0,
+                 attention_until=12.6,
                  time=monotonic, audio_framer=framer, voice_window_deadlines=voice_window_deadlines, emit=Mock())
     await actual('homeplane/embodied/capture_worker.py', 'controls', scope)()
     assert deadlines[1] == (0.0, 0.0)
@@ -340,7 +345,7 @@ async def test_local_audio_model_failure_does_not_stop_primary_frames_or_motor_r
     future=asyncio.get_running_loop().create_future();offered=[]
     scope=dict(capture=SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(side_effect=[
         json.dumps(audio(framer=framer)).encode(),json.dumps(frame).encode(),
-        json.dumps(dict(type='motor_result',request_id=7,native_code=0)).encode(),b'']))),
+        json.dumps(dict(type='motor_result',request_id=7,native_code=0)).encode(),b''])), stdin=None),
         state={'status':'live'},audio_ingress=g,home=s,deliver_audio=deliver_audio,generation=1,my_generation=1,
         safety=SimpleNamespace(observe_audio=Mock(),capture_frame=Mock()),
         SELECTED=CAMERA,fleet=SimpleNamespace(voice_current=lambda *_:True),time=time,json=json,

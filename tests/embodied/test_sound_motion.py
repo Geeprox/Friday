@@ -466,7 +466,9 @@ async def test_sound_search_requires_a_saved_receipt_and_rechecks_the_active_sou
         runtime.clear_view(camera)
         patrol.moving_until = patrol.j.clock + .35
         await patrol.advance()
-        assert len(runtime.recording.jobs) == 1 and not runtime.sound.windows
+        assert len(runtime.recording.jobs) == 1
+        assert runtime.sound.windows[camera].session == patrol.j.gate.session
+        assert not runtime.review_pending(camera, session)
         await patrol.advance()
         monkeypatch.setattr(runtime.recording, 'wake', wake)
         wake()

@@ -730,7 +730,8 @@ async def test_original_camera_pipe_delivers_sound_without_an_active_voice_owner
         return json.dumps(result).encode()
     time=SimpleNamespace(monotonic=lambda:j.clock,time=lambda:1000+j.clock)
     process=SimpleNamespace(stdout=SimpleNamespace(readline=read),
-                            stdin=SimpleNamespace(write=Mock(),drain=AsyncMock()))
+                            stdin=SimpleNamespace(write=Mock(),drain=AsyncMock(),
+                                is_closing=lambda:False,transport=SimpleNamespace(get_write_buffer_size=lambda:0)))
     try:
         if source=='primary':
             scope=dict(capture=process,state={'status':'live'},home=home,audio_ingress=j.gate,
@@ -754,28 +755,51 @@ async def test_original_camera_pipe_delivers_sound_without_an_active_voice_owner
         await settle()
         assert j.engine.analyze.await_count>=2 and len(j.store.events())==1
         assert j.runtime.capture_sources[CAMERA['id']].session == 'a'*32
+        commands = [json.loads(call.args[0]) for call in process.stdin.write.call_args_list]
+        assert any(command['action'] == 'care_audio_window' and command['enabled'] for command in commands)
         home.transcribe.assert_not_awaited()
     finally:await j.runtime.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('paused',[False,True])
-async def test_original_capture_lease_can_review_sound_with_voice_off_but_respects_input_pause(tmp_path,monkeypatch,paused):
-    from homeplane.embodied import home_service as module
-    from tests.embodied.test_camera_audio import voice_service
-    monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:0))
-    marker=tmp_path/'paused';monkeypatch.setattr(module,'VOICE_INPUT_PAUSED',marker)
-    if paused:marker.touch()
-    h=voice_service(module);h.selected=h.enabled=h.armed=False;h.voice_provider=None;h.gate_sent=-1
-    h.attention=SimpleNamespace(update=Mock(),candidate=lambda *_:None);h.gesture=SimpleNamespace(reset=Mock())
-    process=SimpleNamespace(stdin=SimpleNamespace(write=Mock(),drain=AsyncMock(),
-        is_closing=lambda:False,transport=SimpleNamespace(get_write_buffer_size=lambda:0)))
-    await h.observe([],[],{'status':'locked'},0,process,False,sound_review=True)
-    packet=json.loads(process.stdin.write.call_args.args[0])
-    assert packet['action']=='voice_window' and packet['enabled']==(not paused)
-    assert packet['expires_mono']==pytest.approx(1.3)
-    process.stdin.drain.assert_not_awaited()
-    assert h.selected is False
+async def test_camera_pcm_is_reviewed_without_a_visual_result_and_respects_input_pause(tmp_path, monkeypatch, paused):
+    j = Journey(tmp_path, monkeypatch)
+    j.engine.readiness = lambda: dict(available=True, infant_cry_supported=True)
+    j.engine.analyze.return_value = dict(kind='crying', confidence=.96, infant_cry=True)
+    if paused:
+        (tmp_path / 'voice-input-paused').touch()
+    writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), is_closing=lambda: False,
+                             transport=SimpleNamespace(get_write_buffer_size=lambda: 0))
+    camera, session = CAMERA['id'], j.gate.session
+    try:
+        for index in range(35):
+            j.clock = index * .2
+            await j.runtime.sync_policy()
+            now, stamp = j.clock, 1000 + j.clock
+            assert j.gate.observe_frame(dict(type='frame', received_at=stamp, capture_session=session,
+                                            camera_source_context=CONTEXT), wall=stamp, mono=now)
+            requested = j.runtime.capture_frame(camera, session, CONTEXT, now)
+            j.gate.renew_care_audio(writer, now=now, requested=requested)
+            if index:
+                j.runtime.clear_view(camera)
+            packet, = j.framer.push(bytes(6400), received=stamp, decoded=stamp, wall=stamp, mono=now)
+            j.runtime.observe_audio(camera, j.gate.accept(packet, wall=stamp, mono=now))
+            await settle()
+        assert not j.store.events()
+        if paused:
+            writer.write.assert_not_called()
+            j.engine.analyze.assert_not_awaited()
+        else:
+            command = json.loads(writer.write.call_args_list[0].args[0])
+            assert command['action'] == 'care_audio_window' and command['enabled']
+            assert command['expires_mono'] == pytest.approx(1.3)
+            assert j.engine.analyze.await_count >= 3
+        writer.drain.assert_not_awaited()
+    finally:
+        await j.runtime.close()
+    timeline = j.store.cry_timeline.report(990, 1040)
+    assert (timeline['state'] == 'observed') is not paused
 
 
 @pytest.mark.parametrize('success',[True,False])

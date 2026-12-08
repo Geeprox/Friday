@@ -140,6 +140,7 @@ class Observation:
                     four_way_longest_recognition_gap_seconds=round(self.longest_gap, 3),
                     four_way_recognizing_fraction=round(fresh_fraction, 6),
                     four_way_at_least_95_percent=fresh_fraction >= .95 if complete else None,
+                    four_way_at_least_99_percent=fresh_fraction >= .99 if complete else None,
                     cameras={identifier: lane.summary() for identifier, lane in self.lanes.items()})
 
 

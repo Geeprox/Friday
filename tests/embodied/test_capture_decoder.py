@@ -1,3 +1,4 @@
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -48,6 +49,35 @@ def test_raw_tracks_are_observable_without_waiting_for_decoding(monkeypatch):
     assert decoder.push_audio_frame(audio) == "audio queued"
     assert received == [video, audio]
     context.decode.assert_not_called()
+
+
+def test_audio_decoding_keeps_running_during_a_stalled_video_decode(monkeypatch):
+    from miot.decoder import MIoTMediaDecoder
+
+    video_blocked, release, heard = Event(), Event(), Event()
+    module = SimpleNamespace(MIoTMediaDecoder=MIoTMediaDecoder)
+    cls = install_decoder(module)
+
+    def block_video(self, packet):
+        video_blocked.set()
+        release.wait(5)
+
+    monkeypatch.setattr(cls, '_on_video_callback', block_video)
+    monkeypatch.setattr(MIoTMediaDecoder, '_on_audio_callback', lambda self, packet: heard.set())
+    decoder = cls(frame_interval=3600000, video_callback=Mock(), audio_callback=Mock(),
+                  video_frame_callback=Mock(), audio_frame_callback=Mock(),
+                  enable_audio=True, enable_hw_accel=False, main_loop=Mock())
+    decoder.daemon = True
+    decoder.start()
+    try:
+        decoder.push_video_frame(packet())
+        assert video_blocked.wait(2)
+        decoder.push_audio_frame(packet(codec=MIoTCameraCodec.AUDIO_OPUS))
+        assert heard.wait(2)
+    finally:
+        release.set()
+        assert decoder.stop()
+    assert not decoder.is_alive()
 
 
 def test_decode_every_packet_but_only_convert_at_five_fps(monkeypatch):

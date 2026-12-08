@@ -15,10 +15,11 @@ from types import SimpleNamespace
 import cv2
 import miot.camera as camera_sdk
 from miot.camera import MIoTCamera
-from miot.types import MIoTCameraInfo, MIoTCameraStatus
+from miot.types import MIoTCameraCodec, MIoTCameraInfo, MIoTCameraStatus
 
 from homeplane.embodied.local_motor import LocalMotor, check_motor_deadline
-from homeplane.embodied.frame_sampling import CAPTURE_IDLE_TIMEOUT, LatestFrameEncoder
+from homeplane.embodied.frame_sampling import LatestFrameEncoder
+from homeplane.embodied.capture_health import CaptureHealth
 from homeplane.embodied.capture_decoder import install_decoder
 from homeplane.embodied.camera_provenance import bind_capture_packet, camera_source_context
 from homeplane.embodied.camera_audio import PCMFramer, voice_window_deadlines
@@ -64,7 +65,7 @@ class ObservedCamera(MIoTCamera):
             for n in re.findall(r"(?:err(?:or)?|ret|result|code)\s*[:=]\s*(-?\d{1,6})(?!\d)", text)
             if int(n) in permitted
         ]
-        emit(
+        self.diagnostics.append(
             {"type": "diagnostic", "stage": "native_transport", "categories": categories, "codes": codes[:4]}
         )
 
@@ -90,66 +91,55 @@ async def main():
     login = await MiSession(PRIVATE).current()
     info = MIoTCameraInfo(**device, channel_count=1, camera_status=MIoTCameraStatus.DISCONNECTED)
     owner = ObservedCamera(cloud_server="cn", access_token=login["access_token"])
+    owner.diagnostics = collections.deque(maxlen=8)
     parent_pid = int(os.environ['FRIDAY_CAPTURE_OWNER_PID'])
-    started = time.monotonic()
-    last = 0.0
+    health = CaptureHealth()
+    started = health.started
     attention_until = 0.0
     audio_until = 0.0
+    care_audio_until = 0.0
     video_until = 0.0
     audio_framer = PCMFramer(selected, capture_session)
-    audio_observed = False
-    raw_times = collections.deque(maxlen=80)
-    decode_times = collections.deque(maxlen=80)
 
-    def rate(values):
-        return (
-            round((len(values) - 1) / (values[-1] - values[0]), 1)
-            if len(values) > 1 and values[-1] > values[0]
-            else 0
-        )
-
-    async def raw_packet(did, data, timestamp, sequence, channel):
-        if channel == 0:
-            if not raw_times:
-                emit({"type": "diagnostic", "stage": "first_video_packet"})
-            raw_times.append(time.monotonic())
+    def raw_packet(packet):
+        if packet.channel == 0:
+            video = packet.codec_id in {MIoTCameraCodec.VIDEO_H264, MIoTCameraCodec.VIDEO_H265}
+            health.note('sdk_video' if video else 'sdk_audio')
+        if recording:
+            recording.offer(packet)
 
     cv2.setNumThreads(1)
 
     def encoded(packet):
         packet['capture_session'] = capture_session
-        packet.update(raw_fps=rate(raw_times), decoded_fps=rate(decode_times))
+        packet['raw_fps'] = health.raw_fps()
         decoders = getattr(owner_camera[0], '_decoders', []) if owner_camera else []
         if decoders and hasattr(decoders[0], 'friday_status'):
             packet.update(decoders[0].friday_status())
         emit(bind_capture_packet(packet, selected))
+        health.note('published_video')
 
     sampler = LatestFrameEncoder(encoded, quality=quality,
         face_enabled=lambda: time.monotonic()<attention_until or request.get('identity') is True)
     sampler_task = asyncio.create_task(sampler.run())
 
     async def decoded(did, frame, timestamp, channel, recv_unix_ms, decoded_unix_ms):
-        nonlocal last
-        now = time.monotonic()
-        if not decode_times:
-            emit({"type": "diagnostic", "stage": "first_decoded_frame"})
-        decode_times.append(now)
-        if channel != 0:return
-        last = now
-        sampler.offer(frame, recv_unix_ms/1000, decoded_unix_ms)
+        if channel == 0:
+            if health.note('decoded_video'):
+                emit({"type": "diagnostic", "stage": "first_decoded_frame"})
+            sampler.offer(frame, recv_unix_ms/1000, decoded_unix_ms)
 
     async def decoded_audio(did, pcm, timestamp, channel, recv_unix_ms, decoded_unix_ms):
-        nonlocal audio_observed
-        if not audio_observed:
+        if channel == 0 and health.note('decoded_audio'):
             emit({"type": "diagnostic", "stage": "first_decoded_audio"})
-            audio_observed = True
-        if channel != 0 or time.monotonic() >= audio_until:
+        if channel != 0 or time.monotonic() >= max(audio_until, care_audio_until):
             audio_framer.reset()
             return
         for packet in audio_framer.push(pcm.astype('<i2', copy=False).tobytes(),
                 received=recv_unix_ms/1000, decoded=decoded_unix_ms/1000,
                 wall=time.time(), mono=time.monotonic()):
             emit(packet)
+            health.note('published_audio')
 
     owner_camera = []
     recording = None
@@ -163,7 +153,7 @@ async def main():
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopping.set)
         # 录像在解码前接收 SDK 包，预览仍沿用现有的抽样及云台会话。
         install_decoder(camera_sdk, on_packet=emit, relay_enabled=lambda:time.monotonic()<video_until,
-                        on_raw_packet=recording.offer if recording else None)
+                        on_raw_packet=raw_packet)
         await owner.init_async(frame_interval=3600000, enable_hw_accel=sys.platform == "darwin")
         emit({"type": "diagnostic", "stage": "native_initialized"})
         camera = await owner.create_camera_async(
@@ -181,7 +171,6 @@ async def main():
 
         await camera.register_status_changed_async(status_changed)
         await camera.register_decode_video_frame_async(decoded, channel=0)
-        await camera.register_raw_video_async(raw_packet, channel=0)
         await camera.register_decode_audio_frame_async(decoded_audio, channel=0)
         await camera.start_async(
             qualities=[SimpleNamespace(value=quality)],
@@ -199,7 +188,7 @@ async def main():
                 emit({'type': 'diagnostic', 'stage': 'local_motor_unavailable'})
 
         async def controls():
-            nonlocal audio_until, attention_until, video_until
+            nonlocal audio_until, care_audio_until, attention_until, video_until
             while raw := await reader.readline():
                 command = {}
                 try:
@@ -207,12 +196,15 @@ async def main():
                     if command.get('action')=='video_window':
                         video_until=time.monotonic()+1.5 if command.get('enabled') is True else 0.0
                         continue
-                    if command.get("action") == "voice_window":
+                    if command.get("action") in {"voice_window", "care_audio_window"}:
                         now = time.monotonic()
-                        next_audio, attention_until = voice_window_deadlines(command, now)
-                        if not next_audio or audio_until <= now:
+                        previously_open = max(audio_until, care_audio_until) > now
+                        if command["action"] == "voice_window":
+                            audio_until, attention_until = voice_window_deadlines(command, now)
+                        else:
+                            care_audio_until, _ = voice_window_deadlines(command, now)
+                        if not previously_open or max(audio_until, care_audio_until) <= now:
                             audio_framer.reset()
-                        audio_until = next_audio
                         continue
                     if command.get("action") != "motor_step":
                         continue
@@ -235,14 +227,20 @@ async def main():
                     )
 
         control_task = asyncio.create_task(controls())
+        next_progress = started
         while not stopping.is_set() and time.monotonic() - started < 86400 and os.getppid() == parent_pid:
             await asyncio.sleep(0.25)
             now = time.monotonic()
             if sampler_task.done():
                 await sampler_task
-            # 等待 SDK 原有的本地重连，新鲜度由各消费端独立判断。
-            if now - (last or started) > CAPTURE_IDLE_TIMEOUT:
-                emit({"type": "error", "reason": "source_unavailable"})
+            while owner.diagnostics:
+                emit(owner.diagnostics.popleft())
+            failure = health.failure()
+            if failure or now >= next_progress:
+                emit(dict(health.snapshot(), failure=failure))
+                next_progress = now + .5
+            if failure:
+                emit({"type": "error", "reason": failure})
                 break
     except Exception as error:
         emit({"type": "error", "reason": "source_unavailable", "error_class": type(error).__name__})

@@ -965,7 +965,7 @@ class SafetyRuntime:
             if (source.session == session and source.context == context
                     and 0 <= now - source.seen <= self.FRAME_TTL):
                 source.seen = max(source.seen, captured)
-                return
+                return self.sound_requested(camera)
             self.clear(camera)
         if len(self.capture_sources) >= self.MAX_CAMERAS:
             for previous in tuple(self.capture_sources):
@@ -973,6 +973,7 @@ class SafetyRuntime:
                     self.clear(previous)
         if len(self.capture_sources) < self.MAX_CAMERAS:
             self.capture_sources[camera] = _CaptureSource(session, context, captured)
+        return self.sound_requested(camera)
 
     def _capture_source(self, camera):
         source = self.capture_sources.get(camera)
@@ -1087,22 +1088,30 @@ class SafetyRuntime:
         await asyncio.gather(*self.sound_view_tasks.values())
         await self.io.drain()
 
-    def _sound_current(self, camera, session, context):
+    def _sound_view_current(self, camera, session, context):
         ring = self.frames.get(camera, {})
         return (self._sound_input_open() and ring.get('session') == session
                 and ring.get('source_context') == context and context is not None
-                and 0 <= time.monotonic()-self.last_seen.get(camera, -100) <= 1.5)
+                and 0 <= time.monotonic()-self.last_seen.get(camera, -100) <= self.FRAME_TTL)
+
+    def _sound_current(self, camera, session, context):
+        capture = self._capture_source(camera)
+        return ((capture is not None and self._sound_input_open()
+                 and (capture.session, capture.context) == (session, context))
+                or self._sound_view_current(camera, session, context))
 
     def _sound_source(self, camera):
         ring = self.frames.get(camera)
         policy = self._cached_policy()
         if (ring is not None and policy.enabled and policy.sound_review
-                and self._sound_current(camera, ring['session'], ring['source_context'])):
+                and self._sound_view_current(camera, ring['session'], ring['source_context'])):
             return ring
         return None
 
     def sound_requested(self, camera):
-        return self._sound_source(camera) is not None and self.sound.readiness()['available']
+        policy = self._cached_policy()
+        return bool(policy.enabled and policy.sound_review and self._sound_input_open()
+                    and self._capture_source(camera) is not None)
 
     def sound_search_cue(self, camera, session, active=None):
         if not self._cached_policy().sound_search or not self._current_review_source(camera, session):
@@ -1156,7 +1165,7 @@ class SafetyRuntime:
         return True
 
     def _sound_keyframe(self, camera, session, context, start, end):
-        if not self._sound_current(camera, session, context):
+        if not self._sound_view_current(camera, session, context):
             return None
         midpoint = (start + end) / 2
         matches = ((captured, jpeg) for captured, jpeg in self.frames[camera]['items']
@@ -1274,8 +1283,12 @@ class SafetyRuntime:
         same_capture = capture is not None and (packet.get('capture_session'), source) == (
             capture.session, capture.context)
         if ring is None:
-            # 转向期间只有采集进程仍可证明来源，等待新视角的识别画面。
-            self.sound.clear(camera, keep_search=same_capture and self._sound_input_open())
+            # 没有可用视角时，同一取流会话仍可确认声音，持续更新哭声统计。
+            # 证据片段和云台动作仍要求经过确认的视角。
+            if same_capture and self.sound_requested(camera):
+                self.sound.offer(camera, capture.session, capture.context, self.policy_cache.revision, admission)
+            else:
+                self.sound.clear(camera, keep_search=same_capture and self._sound_input_open())
             return
         if source != ring['source_context'] or ring['capture'] is not None and not same_capture:
             self.sound.clear(camera)
@@ -1284,7 +1297,7 @@ class SafetyRuntime:
 
     def _sound_event(self, camera, session, context, result):
         from .sound_model import MESSAGES
-        if not self._sound_current(camera, session, context):
+        if not self._sound_view_current(camera, session, context):
             return False
         ring = self.frames[camera]
         evidence = {k:result[k] for k in ('confidence','corroborating_windows','audio_seconds','age_basis')}
@@ -1409,7 +1422,11 @@ class SafetyRuntime:
         self.event_focuses.pop(camera, None)
         self.source_epochs[camera] = self.source_epochs.get(camera, 0) + 1
         self.visual.clear(camera)
-        self.sound.clear(camera, keep_search=keep_sound_search)
+        capture = self._capture_source(camera) if keep_sound_search else None
+        if capture is None:
+            self.sound.clear(camera)
+        else:
+            self.sound.retire_view(camera, capture.session)
         self.detector.clear(camera)
         self.frames.pop(camera, None)
         self.post_frames.pop(camera, None)

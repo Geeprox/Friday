@@ -7,7 +7,30 @@ import time
 import cv2
 import numpy as np
 
-from homeplane.embodied.frame_sampling import LatestFrameEncoder, encode_frame
+from homeplane.embodied.capture_health import CaptureHealth
+from homeplane.embodied.frame_sampling import CAPTURE_IDLE_TIMEOUT, LatestFrameEncoder, encode_frame
+
+
+def test_sdk_stall_restarts_a_warm_session_without_shortening_the_cold_start():
+    now = [100.]
+    health = CaptureHealth(clock=lambda: now[0])
+    now[0] += CAPTURE_IDLE_TIMEOUT - 1
+    assert health.failure() is None
+    now[0] += 1
+    assert health.failure() == 'sdk_video_stalled'
+    for stage in ('sdk_video', 'decoded_video', 'published_video'):
+        health.note(stage)
+    now[0] += 5
+    health.note('sdk_audio')
+    assert health.failure() == 'sdk_video_stalled'
+    now[0] += 3
+    health.note('sdk_video')
+    assert health.failure() == 'video_decode_stalled'
+    health.note('decoded_video')
+    assert health.failure() == 'video_publish_stalled'
+    health.note('published_video')
+    assert health.failure() is None
+    assert health.snapshot()['stages']['sdk_audio'] == dict(count=1, last_mono=180.)
 
 
 def test_burst_replaces_pending_frame_without_blocking_control_loop():
