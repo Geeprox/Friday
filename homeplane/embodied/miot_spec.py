@@ -161,8 +161,18 @@ def camera_property(camera, capability, access):
 
 
 def camera_properties(camera):
-    reads = {key: camera_property(camera, key, 'read') for key in _CAMERA_CAPABILITIES}
-    for key in _CAMERA_CAPABILITIES:
+    spec = camera.get('spec', {})
+    properties(spec)
+    service_name, property_name = _CAMERA_CAPABILITIES['human_close_up']
+    close_up = any(
+        str(service.get('type', '')).split(':')[2:4] == ['service', service_name]
+        and any(prop.get('type', '').split(':')[2:4] == ['property', property_name]
+                for prop in service.get('properties', []))
+        for service in spec.get('services', [])
+    )
+    capabilities = tuple(key for key in _CAMERA_CAPABILITIES if key != 'human_close_up' or close_up)
+    reads = {key: camera_property(camera, key, 'read') for key in capabilities}
+    for key in capabilities:
         if key != 'presets':
             camera_property(camera, key, 'write')
     return reads

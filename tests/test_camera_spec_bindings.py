@@ -49,6 +49,18 @@ def test_unknown_or_ambiguous_camera_capability_fails_closed(fence):
         camera_properties(selected)
 
 
+def test_missing_optional_close_up_preserves_cruise_ownership():
+    selected = camera()
+    selected['spec']['services'][1]['properties'].pop()
+    refs = camera_properties(selected)
+    assert refs['cruise'] == (61, 23)
+    assert 'human_close_up' not in refs
+    selected['spec']['services'][1]['properties'].append(dict(
+        iid=11, type='urn:miot-spec-v2:property:human-close-up:synthetic', access=['read']))
+    with pytest.raises(ValueError, match='miot_capability_unavailable'):
+        camera_properties(selected)
+
+
 def test_read_only_shutter_check_needs_only_the_camera_power_capability():
     selected = camera()
     selected['spec']['services'] = selected['spec']['services'][:1]

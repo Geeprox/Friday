@@ -70,7 +70,7 @@ def metadata(value):
     coverage = value["info"].get("room_coverage")
     if coverage is not None:
         if (not isinstance(coverage, dict)
-                or coverage.keys() != {"revision", "preset", "state", "at", "overlap"}
+                or coverage.keys() - {"pose", "pose_reference"} != {"revision", "preset", "state", "at", "overlap"}
                 or not isinstance(coverage["revision"], str) or not re.fullmatch("[0-9a-f]{24}", coverage["revision"])
                 or type(coverage["preset"]) is not int or not 0 <= coverage["preset"] < 2 ** 31
                 or type(coverage["at"]) not in (int, float) or coverage["at"] < 0
@@ -81,6 +81,12 @@ def metadata(value):
                 or coverage["state"] != "unknown"
                 and (type(overlap) not in (int, float) or not 0 <= overlap <= 1)):
             raise ValueError("room_protocol_invalid")
+        if "pose" in coverage or "pose_reference" in coverage:
+            pose, reference = coverage.get("pose"), coverage.get("pose_reference")
+            if (coverage["state"] != "covered" or not isinstance(pose, list) or len(pose) != 2
+                    or any(type(coord) not in (int, float) or not 0 <= coord <= 1 for coord in pose)
+                    or not isinstance(reference, str) or not re.fullmatch("[0-9a-f]{24}", reference)):
+                raise ValueError("room_protocol_invalid")
     matrix = value["matrix"]
     if matrix is not None:
         if (

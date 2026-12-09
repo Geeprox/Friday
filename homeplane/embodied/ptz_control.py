@@ -116,12 +116,14 @@ class Transport:
 
 
 class CameraLease:
-    def __init__(self, transport, path=None, initial_baseline=None, *, open_privacy=False, restore_native=True):
+    def __init__(self, transport, path=None, initial_baseline=None, *, open_privacy=False, restore_native=True,
+                 restore_view=True):
         self.io = transport
         self.open_privacy = open_privacy
         # Retain the old argument for callers, but leases always restore their
         # original flags. Permanent vendor-tracking suppression is unsupported.
         self.restore_native = True
+        self.restore_view = restore_view
         self.path = path if path is not None else camera_storage() / 'ptz-lease.json'
         self.initial_baseline = initial_baseline
         self.snapshot = None
@@ -129,6 +131,11 @@ class CameraLease:
         self.active = None
         self.events = []
         self.lock_fd = None
+
+    @property
+    def flags(self):
+        refs = getattr(self.io, 'refs', None)
+        return tuple(flag for flag in FLAGS if flag != 'human_close_up' or not isinstance(refs, dict) or flag in refs)
 
     def claim(self):
         if self.lock_fd is not None:return
@@ -188,7 +195,8 @@ class CameraLease:
         before = await self.io.read()
         if not self.open_privacy and before.get('camera_power') is not True:
             raise RuntimeError('privacy_shutter_closed')
-        original = {k: before[k] for k in FLAGS}
+        flags = self.flags
+        original = {k: before[k] for k in flags}
         if any(type(value) is not bool for value in original.values()):
             raise RuntimeError('incomplete_camera_readback')
         if "camera_power" in before:
@@ -203,8 +211,9 @@ class CameraLease:
             "status": "acquiring",
             "acquired_at": time.time(),
             "before": original,
-            "observed_before": {k: before[k] for k in FLAGS},
+            "observed_before": {k: before[k] for k in flags},
             "return_preset": before["active_preset"],
+            "restore_view": self.restore_view,
             "restore_native": True,
         }
         self.events = []
@@ -212,10 +221,10 @@ class CameraLease:
         try:
             if before.get("camera_power") is False:
                 await self.io.write("camera_power", True)
-            for name in FLAGS:
+            for name in flags:
                 if before[name] is not False:
                     await self.io.write(name, False)
-            expected = {name: False for name in FLAGS}
+            expected = {name: False for name in flags}
             if "camera_power" in before:
                 expected["camera_power"] = True
             after = await self.read_until(expected)
@@ -230,7 +239,7 @@ class CameraLease:
                 self.presets.append(p)
             self.active = after["active_preset"]
             self.snapshot["status"] = "owned"
-            self.event("acquired", disabled=list(FLAGS))
+            self.event("acquired", disabled=list(flags))
         except BaseException:
             await self._restore()
             raise
@@ -244,9 +253,10 @@ class CameraLease:
             raise RuntimeError('camera_not_owned')
         if current.get('camera_power') is False:
             raise RuntimeError('privacy_shutter_closed')
-        if current.get('camera_power') is not True or any(type(current.get(flag)) is not bool for flag in FLAGS):
+        flags = self.flags
+        if current.get('camera_power') is not True or any(type(current.get(flag)) is not bool for flag in flags):
             raise RuntimeError('camera_state_unavailable')
-        if any(current[flag] for flag in FLAGS):
+        if any(current[flag] for flag in flags):
             raise RuntimeError('native_camera_control_active')
 
     async def move(self, preset):
@@ -299,7 +309,8 @@ class CameraLease:
         # Old in-progress leases also restore the original flags, even if an old
         # worker saved restore_native=False. Never replace the baseline on retry.
         before = self.snapshot.get('before', {})
-        if any(type(before.get(name)) is not bool for name in FLAGS):
+        flags = tuple(name for name in self.flags if name != 'human_close_up' or name in before)
+        if any(type(before.get(name)) is not bool for name in flags):
             raise ValueError('invalid_camera_lease')
         self.snapshot['restore_native'] = True
         self.snapshot["status"] = "restoring"
@@ -312,24 +323,27 @@ class CameraLease:
             self.snapshot.update(status='restore_pending', restore_errors=['camera_readback_unavailable'])
             self.event('restore', ok=False)
             return False
-        # Stop automatic movement before returning the view; restore native patrol last.
+        restore_view = self.snapshot.get("restore_view", True)
+        # 后台取流重连和退出时只交还原开关，不派发没有视角凭据的预置位动作。
         try:
-            if current.get("camera_power") is True:
+            if restore_view and current.get("camera_power") is True:
                 await self.io.write("cruise", False)
                 await self.io.write("human_tracking", False)
                 await self.io.write("pet_tracking", False)
                 current = await self.io.read()
-            if current.get("camera_power") is True:
+            if restore_view and current.get("camera_power") is True:
                 await self.io.write("active_preset", self.snapshot["return_preset"])
                 returned_preset = True
         except Exception as e:
             errors.append(type(e).__name__)
-        for name in ("human_close_up", "pet_tracking", "human_tracking", "cruise"):
+        for name in reversed(flags):
+            if not restore_view and current.get(name) is before[name]:
+                continue
             try:
                 await self.io.write(name, before[name])
             except Exception as e:
                 errors.append(name + ":" + type(e).__name__)
-        expected = {name: before[name] for name in FLAGS}
+        expected = {name: before[name] for name in flags}
         if returned_preset:expected['active_preset'] = self.snapshot['return_preset']
         if 'camera_power' in before:
             try:

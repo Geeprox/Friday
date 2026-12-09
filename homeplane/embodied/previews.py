@@ -251,8 +251,10 @@ class PreviewPool:
         pipeline = None
         recognizer = None
         lease = None
+        storage = None
         io = None
         receiver = None
+        privacy_task = None
         motion_task = None
         waiters = {}
         retired = False
@@ -331,8 +333,9 @@ class PreviewPool:
                     if str(error) != 'miot_capability_unavailable':
                         raise
                 if io is not None:
-                    lease = CameraLease(io, camera_storage(selected['id'])/'ptz-lease.json',
-                        open_privacy=False, restore_native=True)
+                    storage = camera_storage(selected['id'])
+                    lease = CameraLease(io, storage/'ptz-lease.json', open_privacy=False,
+                                        restore_native=True, restore_view=not self.recognize)
                     await lease.acquire()
                     item['shutter_changed'] = lease.snapshot['before'].get('camera_power') is False
                     if item['shutter_changed']:
@@ -434,7 +437,8 @@ class PreviewPool:
                         if queue.full():queue.get_nowait()
                         queue.put_nowait({'type':'error', 'reason':reason})
             receiver = asyncio.create_task(receive())
-            director = CameraDirector(presets=lease.presets if lease is not None else ())
+            director = CameraDirector(presets=lease.presets if lease is not None else (),
+                                      selected=selected if lease is not None else None, patrol_directory=storage)
             director.apply_mode(item['mode'], item.get('mode_revision', 0))
             previous_control = item.get('camera_control') or {}
             interruption = (previous_control.get('survey_interruption')
@@ -447,6 +451,27 @@ class PreviewPool:
                 retire_source('privacy_shutter_closed')
                 if queue.full():queue.get_nowait()
                 queue.put_nowait({'type':'error','reason':'privacy_shutter_closed'})
+
+            async def watch_privacy():
+                # 周期性米家读回不占用视频识别。已关闭或读回失败时立即撤销本路。
+                while item['source_active'] and not item['privacy_closed']:
+                    await asyncio.sleep(5)
+                    try:
+                        if not await camera_is_open(selected):
+                            privacy_closed()
+                            return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        reason = 'camera_state_unavailable'
+                        retire_source(reason, type(error).__name__)
+                        if queue.full():
+                            queue.get_nowait()
+                        queue.put_nowait({'type': 'error', 'reason': reason})
+                        return
+
+            privacy_task = asyncio.create_task(watch_privacy(), name='friday-camera-privacy')
+
             def current_sample():
                 observation = latest if item.get('source_active') else None
                 return dict(status='live' if observation else 'connecting',
@@ -511,6 +536,10 @@ class PreviewPool:
                                                            director.sound_search_cue))):
                             raise RuntimeError('stale_input')
                         if now >= expires:raise RuntimeError('motor_request_expired')
+                        if director.patrol is not None:
+                            if reference is not None:
+                                raise RuntimeError('camera_view_limit')
+                            director.patrol.dispatched(current, now, direction, automatic=observed is not None)
                         item['last_motor_sent'] = now
                         item['view_state'] = 'adjusting'
                         if recognizer is not None:recognizer.mark_motion(now)
@@ -520,7 +549,7 @@ class PreviewPool:
                         if process.returncode is not None:
                             raise RuntimeError('camera_not_owned')
                         try:
-                            if observed is not None and item.get('mode') == 'cruise':
+                            if observed is not None:
                                 await asyncio.wait_for(lease.require_cruise_control(),
                                                        max(0.0, expires - time.monotonic()))
                             elif not await camera_is_open(selected):
@@ -566,7 +595,7 @@ class PreviewPool:
                             director.yield_to_native(time.monotonic())
                         elif str(error) not in {'stale_input', 'camera_intent_changed', 'motor_request_expired',
                                                 'privacy_shutter_closed', 'capture_source_changed', 'source_closed',
-                                                'capture_stream_unavailable'}:
+                                                'capture_stream_unavailable', 'camera_view_limit'}:
                             director.failed(time.monotonic())
                         self.runtime_log.record('embodied.command','result',correlation=correlation,
                             result='unavailable',code='runtime_error',elapsed_ms=round((time.monotonic()-began)*1000))
@@ -576,19 +605,12 @@ class PreviewPool:
                         if not future.done():future.cancel()
             if lease is not None:item['control'] = send_motion
             async def direct():
-                checked = 0.0
-                while True:
-                    if item['privacy_closed'] or not item['source_active']:return
-                    now = time.monotonic()
-                    if now-checked >= 10:
-                        checked = now
-                        if not await camera_is_open(selected):
-                            privacy_closed()
-                            return
-                    if not item['source_active']:return
+                while item['source_active'] and not item['privacy_closed']:
                     now = time.monotonic()
                     sample = current_sample()
                     epoch = item['control_epoch']
+                    if director.patrol is not None:
+                        director.patrol.observe(sample, now)
                     director.apply_mode(item['mode'], item.get('mode_revision', 0))
                     direction = director.choose(sample, now, focus=self.focus(selected['id']),
                         event_focus=self.event_focus(selected['id'], sample.get('session_id')),
@@ -616,7 +638,6 @@ class PreviewPool:
                             if item['privacy_closed']:return
                     await asyncio.sleep(.3)
             if lease is not None and self.recognize:motion_task=asyncio.create_task(direct())
-            checked_power=0.
             while self.continuous or time.monotonic() < item["expires"]:
                 if item['privacy_closed'] or not item['source_active']:break
                 if motion_task and motion_task.done():
@@ -626,12 +647,6 @@ class PreviewPool:
                     wait_timeout = CAPTURE_IDLE_TIMEOUT if not item['frames'] else 40
                 packet = await asyncio.wait_for(queue.get(), wait_timeout)
                 if not item['source_active']:break
-                if time.monotonic()-checked_power>=5:
-                    checked_power=time.monotonic()
-                    if not await camera_is_open(selected):privacy_closed()
-                    if item['source_active'] and packet.get('type') == 'frame' and not queue.empty():
-                        # 保留原有隐私校验；读回期间收到的最新包替换已经等待的包。
-                        packet = queue.get_nowait()
                 if item['privacy_closed'] or not item['source_active']:break
                 if packet.get("type") == "frame":
                     if recognizer is not None:
@@ -705,6 +720,7 @@ class PreviewPool:
                     finally:
                         cleanup_tasks = list(item['manual_tasks'])
                         if motion_task:cleanup_tasks.append(motion_task)
+                        if privacy_task:cleanup_tasks.append(privacy_task)
                         if receiver:cleanup_tasks.append(receiver)
                         for task in cleanup_tasks:task.cancel()
                         try:

@@ -52,6 +52,19 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.io.values["active_preset"], 1)
         self.assertEqual(json.loads(self.path.read_text())["status"], "restored")
 
+    async def test_background_restore_restores_supported_flags_without_returning_to_a_preset(self):
+        self.io.values.pop("human_close_up")
+        self.io.refs = dict.fromkeys(self.io.values)
+        lease = CameraLease(self.io, self.path, restore_view=False)
+        await lease.acquire()
+        self.assertFalse(self.io.values["cruise"])
+        await lease.require_cruise_control()
+        self.io.writes.clear()
+        self.assertTrue(await lease.release())
+        self.assertTrue(self.io.values["cruise"])
+        self.assertEqual(set(self.io.writes), {("cruise", True), ("pet_tracking", True), ("human_tracking", True)})
+        self.assertNotIn("human_close_up", self.io.values)
+
     async def test_restore_failure_is_durable_and_retryable(self):
         await self.lease.acquire()
         self.io.fail = ("human_tracking", True)
