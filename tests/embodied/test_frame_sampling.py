@@ -21,16 +21,19 @@ def test_sdk_stall_restarts_a_warm_session_without_shortening_the_cold_start():
     for stage in ('sdk_video', 'decoded_video', 'published_video'):
         health.note(stage)
     now[0] += 5
-    health.note('sdk_audio')
+    health.note('sdk_audio', packet_bytes=10_000_000)
     assert health.failure() == 'sdk_video_stalled'
     now[0] += 3
-    health.note('sdk_video')
+    health.note('sdk_video', packet_bytes=4_000_000)
+    health.note('sdk_video', packet_bytes=500_000)
     assert health.failure() == 'video_decode_stalled'
     health.note('decoded_video')
     assert health.failure() == 'video_publish_stalled'
     health.note('published_video')
     assert health.failure() is None
-    assert health.snapshot()['stages']['sdk_audio'] == dict(count=1, last_mono=180.)
+    snapshot = health.snapshot()
+    assert snapshot['stages']['sdk_audio'] == dict(count=1, last_mono=180.)
+    assert snapshot['largest_sdk_video_packet_bytes'] == 4_000_000
 
 
 def test_burst_replaces_pending_frame_without_blocking_control_loop():
