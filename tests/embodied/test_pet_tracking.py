@@ -211,7 +211,8 @@ async def test_primary_persisted_pet_choice_reaches_original_motor_dispatch_once
         time=SimpleNamespace(monotonic=lambda:clock[0],time=lambda:1000+clock[0]),
         camera_intents=store,camera_planner=SimpleNamespace(mode='auto',intent_revision='old',intent_status='default'),
         motor_sequence=0,motor_waiters={},motor_last_sent=-100,motion_generation=0,calibration_frames=CalibrationFrames(),
-        camera_lease=SimpleNamespace(snapshot={'status':'owned'}),room_lock=asyncio.Lock(),
+        camera_lease=SimpleNamespace(snapshot={'status':'owned'}, require_cruise_control=AsyncMock(return_value=None)),
+        room_lock=asyncio.Lock(),
         SELECTED=selected,camera_is_open=AsyncMock(return_value=True),close_primary_view=noop,
         identities=SimpleNamespace(discard=noop),fleet=SimpleNamespace(clear=noop),
         safety=SimpleNamespace(clear_view=noop),
@@ -242,6 +243,7 @@ async def test_primary_persisted_pet_choice_reaches_original_motor_dispatch_once
     scope.update(state=s, last_frame=at)
     reply=await scope['motor_step'](direction,at,expected_intent=restored.revision,
         decision_current=lambda:d.decision_current(scope['state'],clock[0],direction))
+    scope['camera_lease'].require_cruise_control.assert_awaited_once_with()
     assert reply['native_code']==0 and len(sent)==1 and sent[0]['direction']==expected_direction
     assert sent[0]['action']=='motor_step' and sent[0]['expires_mono']==pytest.approx(at+1.5)
     d.sent(at)

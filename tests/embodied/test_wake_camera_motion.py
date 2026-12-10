@@ -110,6 +110,7 @@ def dispatch_for(owner, state, clock, director, h, cue, safety, party):
         item = dict(privacy_closed=False, source_active=True, control_epoch=1)
         scope = dict(time=clock, asyncio=asyncio, secrets=secrets, json=json,
                      director=director, selected=CAMERA, self=motion, item=item, waiters=waiters,
+                     lease=SimpleNamespace(require_cruise_control=AsyncMock(return_value=None)),
                      process=SimpleNamespace(returncode=None,
                          stdin=SimpleNamespace(write=write, drain=AsyncMock())),
                      camera_is_open=AsyncMock(return_value=True), motion_lock=asyncio.Lock(),
