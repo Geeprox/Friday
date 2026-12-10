@@ -120,6 +120,12 @@ class ViewReference:
             # 只有局部匹配时，不能把单应矩阵外推出来的面积当成可见房间。
             return value
         value.update(overlap=round(overlap, 3), state="covered" if overlap >= .55 else "partial")
+        center = transform @ (.5, .5, 1.)
+        if value["state"] == "covered" and abs(center[2]) >= 1e-6:
+            pose = [round(float(coord), 5) for coord in center[:2] / center[2]]
+            if all(0 <= coord <= 1 for coord in pose):
+                value["pose"] = pose
+                value["pose_reference"] = self.revision
         return value
 
 

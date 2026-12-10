@@ -411,18 +411,11 @@ async def test_rejected_requests_do_not_change_or_persist_intent(tmp_path, route
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['revision', 'planner'])
 async def test_pending_primary_auto_decision_is_cancelled_after_intent_changes(change):
-    sent = []
-    noop = lambda *_, **__: None
-    planner = SimpleNamespace(mode='auto', intent_revision='original')
-    scope = dict(asyncio=asyncio, time=time, secrets=secrets, json=json,
-                 capture=SimpleNamespace(stdin=SimpleNamespace(write=sent.append, drain=AsyncMock())),
-                 camera_lease=SimpleNamespace(snapshot={'status': 'owned'}), camera_planner=planner,
-                 state={'status': 'live'}, SELECTED=CAMERA, camera_is_open=AsyncMock(return_value=True),
-                 close_primary_view=noop, motor_sequence=0, motion_generation=0, motor_waiters={},
-                 identities=SimpleNamespace(discard=noop), fleet=SimpleNamespace(clear=noop),
-                 home=SimpleNamespace(selected=True, epoch=0, vad=[], pending_audio=None,
-                                      runtime_log=SimpleNamespace(record=noop)),
-                 room=SimpleNamespace(expect_motion=noop))
+    from tests.embodied.test_motor_recovery import primary_scope as motor_scope
+
+    scope, sent = motor_scope()
+    planner = scope['camera_planner']
+
     class RoomLock:
         async def __aenter__(self):
             await asyncio.sleep(0)
@@ -433,9 +426,8 @@ async def test_pending_primary_auto_decision_is_cancelled_after_intent_changes(c
         async def __aexit__(self, *_):
             pass
     scope['room_lock'] = RoomLock()
-    actual_worker_functions({'motor_step'}, scope)
     with pytest.raises(RuntimeError, match='camera_intent_changed'):
-        await scope['motor_step']('left', time.monotonic(), expected_intent='original')
+        await scope['motor_step']('left', scope['last_frame'], expected_intent='original')
     assert not sent and not scope['motor_waiters']
 
 

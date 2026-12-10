@@ -161,6 +161,12 @@ def primary_scope():
         sent.append(command)
         scope['motor_waiters'][command['request_id']].set_result(dict(native_code=0))
     scope['capture'] = SimpleNamespace(stdin=SimpleNamespace(write=write, drain=AsyncMock()))
+
+    async def confirm_control():
+        if not await scope['camera_is_open'](scope['SELECTED']):
+            raise RuntimeError('privacy_shutter_closed')
+
+    scope['camera_lease'].require_cruise_control = confirm_control
     extract('homeplane/embodied/worker.py', {'motor_step'}, scope)
     return scope, sent
 
@@ -246,6 +252,7 @@ async def test_secondary_checks_latest_observation_after_privacy_read(change):
             scope['event_focus'] = CameraEventFocus('a' * 32, 'fall', 'source', 1, now, now + 15, 1)
         return True
     scope['camera_is_open'] = read_power
+    scope['lease'] = SimpleNamespace(require_cruise_control=lambda: read_power(scope['selected']))
     extract('homeplane/embodied/previews.py', {'current_sample', 'send_motion'}, scope)
     reason = {'epoch':'camera_intent_changed', 'privacy':'privacy_shutter_closed',
               'source':'capture_source_changed'}.get(change, 'stale_input')

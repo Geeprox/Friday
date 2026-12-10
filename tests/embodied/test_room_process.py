@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import signal
 import sys
 import time
 from types import SimpleNamespace
@@ -230,7 +231,8 @@ def fake(folder, mode="ok", **kwargs):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["open", "register", "visible", "layout"])
 async def test_native_room_stalls_are_actually_killed_and_reaped(tmp_path, phase):
-    session = fake(tmp_path, phase, startup_timeout=0.2, timeout=0.12)
+    # 使用真实启动预算，避免冷启动抢占后续指令的挂起测试。
+    session = fake(tmp_path, phase, timeout=0.12)
     job = asyncio.create_task(session.register(b"SYNTHETIC", [], time.monotonic()))
     try:
         await until(lambda: session.owner is not None and session.owner.process is not None)
@@ -244,7 +246,7 @@ async def test_native_room_stalls_are_actually_killed_and_reaped(tmp_path, phase
         assert session.reason == "room_timeout"
     finally:
         assert await session.close()
-    assert process.returncode is not None and not session.owner.slot
+    assert process.returncode == -signal.SIGKILL and not session.owner.slot
 
 
 @pytest.mark.asyncio

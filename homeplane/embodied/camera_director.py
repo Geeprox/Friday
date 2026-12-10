@@ -10,6 +10,7 @@ import numpy as np
 
 from .camera_audio import WakeCameraCue
 from .camera_event_focus import CAMERA_REVIEW_HOLD_SECONDS, CameraEventFocus
+from .camera_patrol import AXES, CameraPatrol
 from .camera_view_recovery import CameraViewRecovery, ViewRecall
 from .camera_intent import CAMERA_MODES, PET_MODES, TARGET_MODES, finish_camera_survey
 from .catalog import MOTION_GAME_MODES
@@ -64,9 +65,16 @@ class CameraDirector:
     TILT_DIRECTIONS = ('up', 'down')
     SURVEY_ATTEMPT_LIMIT = 12
     SURVEY_ROUTE = ('right', 'right', 'down', 'left', 'left', 'left', 'left', 'up', 'right', 'right')
-    PATROL_AXES = {'right': (0, 1), 'left': (0, -1), 'down': (1, 1), 'up': (1, -1)}
+    PATROL_AXES = AXES
 
-    def __init__(self, *, presets=()):
+    def __init__(self, *, presets=(), patrol=None, selected=None, patrol_directory=None):
+        if selected is not None:
+            from .camera_provenance import camera_source_context
+            from .paths import camera_storage
+
+            directory = patrol_directory if patrol_directory is not None else camera_storage(selected['id'])
+            patrol = CameraPatrol(directory, camera_source_context(selected))
+        self.patrol = patrol
         self.view_recovery = CameraViewRecovery(presets)
         self.phase = 'waiting_video'
         self.last_move = -100.0
@@ -235,6 +243,10 @@ class CameraDirector:
         return True
 
     def _aim(self, direction, sample, now):
+        if self.patrol is not None and not self.patrol.permits(sample, now, direction):
+            self.phase = 'patrol_unmapped'
+            self.pending_direction = self.pending_decision = None
+            return None
         if self.mode == 'survey' and self.sound_search_cue is None:
             self.survey_attempts += 1  # Reserve before dispatch, including unknown/failed outcomes.
         if self.failed_moves >= 3:
@@ -468,6 +480,8 @@ class CameraDirector:
                          review_pending=False, fall_pending=False, sound_cue=None):
         """在派发前重新核对用途，不消耗巡视或回位的观察样本。"""
         if self._current_event_focus(sample, now, event_focus):
+            return False
+        if self.patrol is not None and (not isinstance(direction, str) or not self.patrol.permits(sample, now, direction)):
             return False
         if isinstance(direction, ViewRecall):
             return self.view_recovery.current(
@@ -712,6 +726,11 @@ class CameraDirector:
                 self.phase = 'observing'
                 return None
             direction = self.scan_direction
+        if self.patrol is not None:
+            direction = self.patrol.route(sample, now, direction)
+            if direction is None:
+                self.phase = 'patrol_unmapped'
+                return None
         self.phase = 'patrolling'
         return self._aim(direction, sample, now)
 
@@ -853,7 +872,7 @@ class CameraDirector:
         event_held = self._current_event_focus(sample, now, event_focus)
         reference = self.view_recovery.observe(
             sample, now, self._reference_scope(sample),
-            idle=(not event_held and not occupied_elsewhere
+            idle=(self.patrol is None and not event_held and not occupied_elsewhere
                   and self._reference_idle(sample, now, review_pending, fall_pending, sound_cue)),
         )
         if self.mode == 'hold':
@@ -1260,6 +1279,7 @@ class CameraDirector:
                   'patrolling':'环视房间', 'observing':'静候互动', 'held':'停留当前视角',
                   'sound_search':'异响后环视',
                   'confirming_view':'确认新视角', 'patrol_waiting_view':'等待清晰视角',
+                  'patrol_unmapped':'停在当前视角，等待确认可用的转向',
                   'survey_finished':'本轮巡视已结束', 'pet_unavailable':'宠物识别暂不可用',
                   'game_held':'游戏中，镜头保持稳定', 'review_held':'停留观察',
                   'event_held':'重点事件观察中', 'native_held':'米家自动转向已开启'}[self.phase]
@@ -1290,7 +1310,7 @@ class CameraDirector:
                     native_patrol=False, room_view=self.view_recovery.state,
                     view_usable=self.clear and self.view_recovery.state in (None, 'covered') and self.phase in {
                         'following','target_ambiguous','patrolling','sound_search','observing','game_held','pet_unavailable',
-                        'review_held','event_held','patrol_waiting_view','target_reacquiring','target_lost'},
+                        'review_held','event_held','patrol_waiting_view','patrol_unmapped','target_reacquiring','target_lost'},
                     uncover_steps=self.uncover_steps, recovery_steps=self.recovery_steps,
                     survey_attempts=self.survey_attempts, survey_command_limit=self.SURVEY_ATTEMPT_LIMIT,
                     survey_confirmed_moves=self.survey_confirmed_moves, survey_total_steps=len(self.SURVEY_ROUTE),

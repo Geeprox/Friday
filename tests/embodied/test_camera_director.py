@@ -278,6 +278,7 @@ async def test_secondary_camera_rechecks_the_live_tilt_before_writing_to_its_wor
 
     scope = dict(director=director, latest=latest, item=item, selected={'id': 'synthetic-camera'},
         motion_lock=asyncio.Lock(), waiters=waiters, camera_is_open=camera_is_open, recognizer=None,
+        lease=SimpleNamespace(require_cruise_control=lambda: camera_is_open('synthetic-camera')),
         process=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=write, drain=AsyncMock())),
         self=SimpleNamespace(focus=Mock(return_value=None), occupied_elsewhere=Mock(return_value=False),
                              event_focus=Mock(return_value=None), review_pending=Mock(return_value=False), fall_pending=Mock(return_value=False),

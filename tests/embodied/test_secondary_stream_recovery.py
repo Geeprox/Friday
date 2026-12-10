@@ -196,7 +196,7 @@ async def test_continuous_owner_reconnects_after_cleanup_failure(tmp_path, monke
     read_shutter = AsyncMock(side_effect=lambda _: shutter_open)
 
     async def sleep(seconds):
-        if seconds in {5, 15}:
+        if seconds in {5, 15} and asyncio.current_task().get_name() != 'friday-camera-privacy':
             retry_delays.put_nowait(seconds)
             await resume.get()
         else:
@@ -316,9 +316,18 @@ async def test_background_owner_waits_for_native_stream_recovery(
     now = 1000.0
     shutter_open = True
     native_packets, receive_waits, observed = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
-    readback_refresh = False
-    received_latest = asyncio.Event()
+    poll = asyncio.Event()
+    read_started = asyncio.Event()
+    read_release = asyncio.Event()
+    poll_started = False
     selected = dict(CAMERA, device={'did': 'synthetic-readback-camera'})
+
+    async def sleep(seconds):
+        if seconds == 5:
+            await poll.wait()
+            poll.clear()
+            return
+        await asyncio.sleep(seconds)
 
     async def wait_for(awaitable, timeout):
         if timeout < 40:
@@ -337,13 +346,10 @@ async def test_background_owner_waits_for_native_stream_recovery(
     lease = SimpleNamespace(snapshot={'before': {'camera_power': True}}, presets=(), acquire=AsyncMock(),
                             release=AsyncMock(return_value=True))
     async def shutter_read(_):
-        nonlocal now, readback_refresh
-        if readback_refresh:
-            readback_refresh = False
-            now += 2
-            received_latest.clear()
-            native_packets.put_nowait(frame())
-            await received_latest.wait()
+        if poll_started:
+            read_started.set()
+            if refresh_during_readback:
+                await read_release.wait()
         return shutter_open
     read_shutter = AsyncMock(side_effect=shutter_read)
 
@@ -357,7 +363,7 @@ async def test_background_owner_waits_for_native_stream_recovery(
 
     recognition = SimpleNamespace(timing={}, observe=recognize, start=AsyncMock(), close=AsyncMock())
     monkeypatch.setattr(previews, 'asyncio', SimpleNamespace(**(vars(asyncio) | {
-        'wait_for': wait_for, 'create_subprocess_exec': spawn})))
+        'wait_for': wait_for, 'sleep': sleep, 'create_subprocess_exec': spawn})))
     monkeypatch.setattr(previews, 'time', SimpleNamespace(time=lambda: now, monotonic=lambda: now))
     monkeypatch.setattr(previews, 'DATA', tmp_path)
     monkeypatch.setattr(previews, 'camera_is_open', read_shutter)
@@ -369,8 +375,7 @@ async def test_background_owner_waits_for_native_stream_recovery(
     wall = CameraWall([CAMERA], clock=lambda: now)
     cleared = Mock()
     pool = previews.PreviewPool(continuous=True, recognize=True, wall=wall,
-                                on_observation=observation, on_clear=cleared,
-                                on_capture_frame=lambda *_: received_latest.set())
+                                on_observation=observation, on_clear=cleared)
     camera_id = CAMERA['id']
     context = camera_source_context(selected)
     item = dict(state='connecting', mode='hold', mode_revision='synthetic-hold', received_at=0, frames=0,
@@ -411,17 +416,26 @@ async def test_background_owner_waits_for_native_stream_recovery(
             sample_health()
         (fault,) = coverage.faults(now, 30)
         assert fault["start"] == 1005 and fault["recovered_at"] is None
-        readback_refresh = refresh_during_readback and silence < 85
         assert pool.status(camera_id)['state'] == 'stale'
         assert pool.frame(camera_id) is None and wall.frame(camera_id) is None
         assert pool.source_current(camera_id, capture)
-        native_packets.put_nowait(frame())
+        if silence < 85:
+            poll_started = True
+            poll.set()
+            await asyncio.wait_for(read_started.wait(), 2)
+        if outcome != 'shutter_closed':
+            native_packets.put_nowait(frame())
         if outcome == 'live':
             assert await asyncio.wait_for(observed.get(), 2) == (now, capture)
             assert item['frames'] == 2 and pool.frame(camera_id) and wall.frame(camera_id)
             assert read_shutter.await_count > shutter_reads
             cleared.assert_not_called()
+            # 米家查询仍在等待时，原连接已经发布新一张识别结果。
+            if refresh_during_readback:
+                assert not read_release.is_set()
+            read_release.set()
         else:
+            read_release.set()
             await asyncio.wait_for(owner, 2)
             assert observed.empty() and item['frames'] == 1
             assert pool.frame(camera_id) is None and wall.frame(camera_id) is None
@@ -598,7 +612,7 @@ async def test_cleanup_failure_cannot_skip_remaining_owned_resources(fault):
     final = next(n for n in owner.body if isinstance(n, ast.Try)).finalbody
     function = ast.parse('async def cleanup():\n pass').body[0]
     function.body = copy.deepcopy(final)
-    tasks = [asyncio.create_task(asyncio.sleep(60)) for _ in range(3)]
+    tasks = [asyncio.create_task(asyncio.sleep(60)) for _ in range(4)]
     process = SimpleNamespace(returncode=None, wait=AsyncMock())
     def terminate():process.returncode = 0
     process.terminate = process.kill = terminate
@@ -612,7 +626,7 @@ async def test_cleanup_failure_cannot_skip_remaining_owned_resources(fault):
     item = {'manual_tasks': {tasks[0]}, 'control_epoch': 1, 'recognizer': recognizer, 'frame': b'old-private-frame'}
     scope = dict(asyncio=asyncio, item=item,
         retire_source=Mock(side_effect=RuntimeError('synthetic-cleanup-failure') if fault == 'clear' else None),
-        motion_task=tasks[1], receiver=tasks[2], recognizer=recognizer, pipeline=pipeline,
+        motion_task=tasks[1], receiver=tasks[2], privacy_task=tasks[3], recognizer=recognizer, pipeline=pipeline,
         process=process, lease=lease, io=io, close_identity=close_identity)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
                  '<original secondary owner cleanup>', 'exec'), scope)

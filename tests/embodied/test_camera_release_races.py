@@ -94,7 +94,7 @@ async def test_manual_close_during_room_wait_blocks_motor_send():
         home=SimpleNamespace(selected=True,epoch=0,vad=[],pending_audio=None,runtime_log=SimpleNamespace(record=noop)),
         room_lock=RoomLock(),room=SimpleNamespace(expect_motion=noop))
     functions({'motor_step'},scope)
-    with pytest.raises(RuntimeError,match='privacy_shutter_closed'):await scope['motor_step']('left',time.monotonic())
+    with pytest.raises(RuntimeError,match='privacy_shutter_closed'):await scope['motor_step']('left')
     assert reads==2 and not sent
 
 
@@ -121,7 +121,7 @@ def test_capture_reparented_during_imports_never_enters_sdk_main(tmp_path):
 import ast,asyncio,os,sys,time
 from pathlib import Path
 time.sleep(.2)
-async def main():Path(sys.argv[1]).touch()
+async def run_capture():Path(sys.argv[1]).touch()
 node=ast.parse(Path(sys.argv[2]).read_text()).body[-1]
 exec(compile(ast.Module(body=[node],type_ignores=[]),sys.argv[2],'exec'),globals())
 '''

@@ -456,6 +456,11 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
             raise RuntimeError('stale_input')
         if now >= expires:
             raise RuntimeError('motor_request_expired')
+        patrol = getattr(owned_planner, 'patrol', None)
+        if patrol is not None:
+            if reference is not None:
+                raise RuntimeError('camera_view_limit')
+            patrol.dispatched(dict(state, _local_received=last_frame), now, direction, automatic=observed is not None)
         motion_generation += 1
         safety.clear_view(SELECTED['id'])
         calibration_frames.clear()
@@ -489,7 +494,7 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
             return {'status': 'acknowledged'}
         async with room_lock:
             try:
-                if observed is not None and owned_planner and owned_planner.mode == 'cruise':
+                if observed is not None:
                     await asyncio.wait_for(owned_lease.require_cruise_control(),
                                            max(0.0, expires - time.monotonic()))
                 elif not await camera_is_open(SELECTED):
@@ -529,7 +534,7 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
 async def camera_search():
     global camera_lease, camera_planner
     io = Transport()
-    lease = CameraLease(io, open_privacy=False, restore_native=True)
+    lease = CameraLease(io, open_privacy=False, restore_native=True, restore_view=False)
     camera_lease = lease
     planner = None
     try:
@@ -540,7 +545,8 @@ async def camera_search():
         planner.intent_status = intent.status
         if os.environ.get("FRIDAY_CAMERA_HOLD")=="1":planner.mode="hold"
         camera_planner = planner
-        director = CameraDirector(presets=lease.presets)
+        director = CameraDirector(presets=lease.presets, selected=SELECTED)
+        planner.patrol = director.patrol
         from homeplane.embodied.camera_follow_picker import CameraFollowPicker
 
         planner.follow_picker = CameraFollowPicker(director, lambda: primary_follow_sample(),
@@ -559,6 +565,8 @@ async def camera_search():
                     frame_mono=last_frame,now=now))
             elsewhere = any(item.get('people',0) and previews.status(cid)['state']=='live'
                             for cid,item in previews.sessions.items())
+            if director.patrol is not None:
+                director.patrol.observe(sample, now)
             director.apply_mode(planner.mode, planner.intent_revision)
             direction = director.choose(sample, now, focus=getattr(home,'camera_focus',None),
                                         event_focus=safety.event_focus(SELECTED['id'], sample.get('session_id')),
@@ -610,7 +618,7 @@ async def camera_search():
                     # after a new fresh observation, with no queued motor commands.
                     if str(error) == 'native_camera_control_active':
                         director.yield_to_native(time.monotonic())
-                    elif str(error) not in {'stale_input', 'camera_intent_changed', 'motor_busy', 'motor_request_expired', 'capture_source_changed'}:
+                    elif str(error) not in {'stale_input', 'camera_intent_changed', 'motor_busy', 'motor_request_expired', 'capture_source_changed', 'camera_view_limit'}:
                         state['camera_control']['phase'] = 'motor_unavailable'
                         director.failed(time.monotonic())
             await asyncio.sleep(.3)
