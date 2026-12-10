@@ -20,6 +20,7 @@ from miot.types import MIoTCameraCodec, MIoTCameraInfo, MIoTCameraStatus
 from homeplane.embodied.local_motor import LocalMotor, check_motor_deadline
 from homeplane.embodied.frame_sampling import LatestFrameEncoder
 from homeplane.embodied.capture_health import CaptureHealth
+from homeplane.embodied.capture_output import CaptureOutput
 from homeplane.embodied.capture_decoder import install_decoder
 from homeplane.embodied.camera_provenance import bind_capture_packet, camera_source_context
 from homeplane.embodied.camera_audio import PCMFramer, voice_window_deadlines
@@ -33,12 +34,6 @@ os.dup2(NULL, 2)
 logging.disable(logging.CRITICAL)
 os.umask(0o077)
 owner = None
-
-
-def emit(value):
-    data = (json.dumps(value, separators=(",", ":")) + "\n").encode()
-    while data:
-        data = data[os.write(OUTPUT, data) :]
 
 
 class ObservedCamera(MIoTCamera):
@@ -70,8 +65,9 @@ class ObservedCamera(MIoTCamera):
         )
 
 
-async def main():
+async def main(output, health):
     global owner
+    emit = output.offer
     reader = asyncio.StreamReader()
     pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
@@ -93,7 +89,6 @@ async def main():
     owner = ObservedCamera(cloud_server="cn", access_token=login["access_token"])
     owner.diagnostics = collections.deque(maxlen=8)
     parent_pid = int(os.environ['FRIDAY_CAPTURE_OWNER_PID'])
-    health = CaptureHealth()
     started = health.started
     attention_until = 0.0
     audio_until = 0.0
@@ -117,7 +112,6 @@ async def main():
         if decoders and hasattr(decoders[0], 'friday_status'):
             packet.update(decoders[0].friday_status())
         emit(bind_capture_packet(packet, selected))
-        health.note('published_video')
 
     sampler = LatestFrameEncoder(encoded, quality=quality,
         face_enabled=lambda: time.monotonic()<attention_until or request.get('identity') is True)
@@ -139,7 +133,6 @@ async def main():
                 received=recv_unix_ms/1000, decoded=decoded_unix_ms/1000,
                 wall=time.time(), mono=time.monotonic()):
             emit(packet)
-            health.note('published_audio')
 
     owner_camera = []
     recording = None
@@ -233,11 +226,14 @@ async def main():
             now = time.monotonic()
             if sampler_task.done():
                 await sampler_task
+            if control_task.done():
+                await control_task
+                break
             while owner.diagnostics:
                 emit(owner.diagnostics.popleft())
             failure = health.failure()
             if failure or now >= next_progress:
-                emit(dict(health.snapshot(), failure=failure))
+                emit(dict(health.snapshot(), failure=failure, output=output.status()))
                 next_progress = now + .5
             if failure:
                 emit({"type": "error", "reason": failure})
@@ -259,13 +255,42 @@ async def main():
             pass
 
 
+async def run_capture():
+    health = CaptureHealth()
+    stages = {"frame": "published_video", "audio": "published_audio"}
+
+    def sent(kind):
+        if kind in stages:
+            health.note(stages[kind])
+
+    output = CaptureOutput(OUTPUT, on_sent=sent)
+    publisher = asyncio.create_task(output.run(), name="friday-camera-output")
+    capture = asyncio.create_task(main(output, health), name="friday-camera-capture")
+    try:
+        await asyncio.wait({capture, publisher}, return_when=asyncio.FIRST_COMPLETED)
+        if publisher.done():
+            await publisher
+            return
+        try:
+            await capture
+        except Exception as error:
+            output.offer(
+                {"type": "error", "reason": "capture_initialization_failed", "error_class": type(error).__name__}
+            )
+        output.finish()
+        await asyncio.wait_for(publisher, 1)
+    except (BrokenPipeError, TimeoutError):
+        # 父进程关流或停止读取时，回收本路采集和输出任务。
+        pass
+    finally:
+        for task in (capture, publisher):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(capture, publisher, return_exceptions=True)
+
+
 if __name__ == "__main__":
     from homeplane.embodied.camera_guardian import exit_with_owner
     exit_with_owner(int(os.environ.get('FRIDAY_CAPTURE_OWNER_PID', '0')))
-    try:
-        asyncio.run(main())
-    except BaseException as error:
-        emit(
-            {"type": "error", "reason": "capture_initialization_failed", "error_class": type(error).__name__}
-        )
+    asyncio.run(run_capture())
     os._exit(0)

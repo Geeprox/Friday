@@ -39,7 +39,7 @@ def test_actual_capture_encoder_stamps_its_selected_source_without_registry_rere
     assert packet['capture_session'] == 'a'*32
     assert selected['device']['did'] not in repr(packet)
     assert packet['jpeg'] == 'SYNTHETIC'
-    assert health.snapshot()['stages']['published_video']['count'] == 1
+    assert 'published_video' not in health.snapshot()['stages']
 
 
 def test_metadata_catalog_rejects_duplicates_and_synthetic_declarations(monkeypatch):
