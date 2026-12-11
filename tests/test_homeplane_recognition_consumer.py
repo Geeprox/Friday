@@ -441,17 +441,31 @@ sys.stdout.buffer.write(b[19:]);sys.stdout.buffer.flush()
 @pytest.mark.asyncio
 async def test_real_child_timeout_is_killed_and_reaped(tmp_path):
     context, _ = owner(tmp_path)
-    context = replace(context, session=context.session.model_copy(update={'deadline_monotonic': time.monotonic()+.2}))
-    owned = []
+    configured = settings(tmp_path)
+    child = await launch('import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);print("ready",flush=True);time.sleep(20)')
+    remaining = 1.0
+
     async def spawn():
-        p = await launch('import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(20)')
-        owned.append(p)
-        return p
-    probe = RecognitionProbe(settings(tmp_path), launcher=spawn, rss_reader=zero_rss)
-    await probe.start_owner(context)
-    await asyncio.wait_for(probe.task, 5)
-    assert owned[0].returncode == -9 and probe.process is None
-    assert probe.report.reason == 'worker_timeout'
+        nonlocal remaining
+        remaining = .05
+        return child
+
+    probe = RecognitionProbe(configured, launcher=spawn, rss_reader=zero_rss,
+                             clock=lambda: context.session.deadline_monotonic - remaining)
+    try:
+        # 等待子进程确认信号处理器已安装，再启动被测识别窗口。
+        assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
+        assert (await probe.start_owner(context)).state == 'running'
+        await asyncio.wait_for(probe.task, 8)
+        assert child.returncode == -9 and probe.process is None
+        assert probe.report.reason == 'worker_timeout'
+    finally:
+        if child.returncode is None:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
+            await child.wait()
 
 
 @pytest.mark.asyncio
