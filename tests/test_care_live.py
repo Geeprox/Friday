@@ -110,8 +110,11 @@ async def test_four_live_cameras_preserve_original_streams_despite_nas_and_sourc
         for n, (stamp, index, codec, payload) in enumerate(sorted(packets)):
             recorders[index].offer(SimpleNamespace(channel=0, codec_id=codec, data=payload,
                 timestamp=stamp, recv_unix_ms=axis + stamp))
-            if n % 60 == 0:
-                await asyncio.sleep(0.007)
+            if (n + 1) % 60 == 0:
+                # 用录制线程的实际进度给回放定速，保留注入的源缺口。
+                async with asyncio.timeout(10):
+                    while any(not recorder.queue.empty() for recorder in recorders):
+                        await asyncio.sleep(0.003)
         await asyncio.gather(*(asyncio.to_thread(recorder.close) for recorder in recorders))
         assert all(not recorder.thread.is_alive() for recorder in recorders)
 
