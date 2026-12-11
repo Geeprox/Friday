@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import random
 import shutil
 import signal
 import sqlite3
@@ -23,6 +24,7 @@ from homeplane.care_archive import CareOriginalArchive, time_range
 from homeplane.care_live import live_bindings
 from homeplane.embodied.care_buffer import (
     JOURNAL_RECORD,
+    MAX_QUEUE_BYTES,
     CaptureBuffer,
     EncodedPacket,
     Segmenter,
@@ -108,8 +110,11 @@ async def test_four_live_cameras_preserve_original_streams_despite_nas_and_sourc
         for n, (stamp, index, codec, payload) in enumerate(sorted(packets)):
             recorders[index].offer(SimpleNamespace(channel=0, codec_id=codec, data=payload,
                 timestamp=stamp, recv_unix_ms=axis + stamp))
-            if n % 60 == 0:
-                await asyncio.sleep(0.007)
+            if (n + 1) % 60 == 0:
+                # 用录制线程的实际进度给回放定速，保留注入的源缺口。
+                async with asyncio.timeout(10):
+                    while any(not recorder.queue.empty() for recorder in recorders):
+                        await asyncio.sleep(0.003)
         await asyncio.gather(*(asyncio.to_thread(recorder.close) for recorder in recorders))
         assert all(not recorder.thread.is_alive() for recorder in recorders)
 
@@ -335,6 +340,51 @@ async def test_restart_files_important_sealed_clips_before_cleaning_the_old_ring
         await storage.close()
         await archive.close()
         traces.close()
+
+
+def test_large_sdk_keyframe_keeps_the_original_video_and_audio(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("隔离回放需要 ffmpeg")
+    video = tmp_path / "large.h264"
+    pixels = random.Random(23).randbytes(1920 * 1080 * 3 // 2)
+    subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "1920x1080",
+         "-r", "2", "-i", "pipe:0", "-an", "-frames:v", "2", "-c:v", "libx264", "-qp", "0",
+         "-preset", "ultrafast", "-threads", "1", "-x264-params", "keyint=30:scenecut=0:repeat-headers=1",
+         "-f", "h264", str(video)],
+        input=pixels + pixels, check=True, capture_output=True, timeout=20,
+    )
+    with av.open(str(video), format="h264") as source:
+        keyframe, following = [bytes(packet) for packet in source.demux(video=0) if packet.size]
+    assert 2 * 1024 * 1024 < len(keyframe) < MAX_QUEUE_BYTES
+    assert {5, 7, 8} <= {kind for kind, _ in units(keyframe, "h264")}
+
+    database = tmp_path / "care-archive.sqlite"
+    with closing(sqlite3.connect(database)) as config:
+        config.executescript("CREATE TABLE care_destination (key INTEGER PRIMARY KEY);"
+                             "INSERT INTO care_destination VALUES (1);")
+    origin_ms = int(time.time() * 1000)
+    pcm = bytes((0x2A, 0x7F, 0xD5, 0x55)) * 40
+    packets = [(0, 4, keyframe), (500, 4, following)]
+    packets.extend((stamp, 1027, pcm) for stamp in range(0, 500, 20))
+
+    recorder = CaptureBuffer(database, "cam_0000000001", "1" * 64, "2" * 32)
+    try:
+        for stamp, codec, payload in sorted(packets):
+            recorder.offer(SimpleNamespace(channel=0, codec_id=codec, data=payload,
+                                           timestamp=stamp, recv_unix_ms=origin_ms + stamp))
+    finally:
+        recorder.close()
+    assert not recorder.thread.is_alive()
+    marker, = recorder.segmenter.directory.glob("*.json")
+    segment = json.loads(marker.read_text())
+    assert segment["audio"] == "pcm_alaw"
+    media = marker.with_name(segment["name"])
+    with av.open(str(media)) as source:
+        assert len(list(source.decode(video=0))) == 2
+    with av.open(str(media)) as source:
+        assert sum(frame.samples for frame in source.decode(audio=0)) == 25 * len(pcm)
 
 
 @pytest.mark.asyncio

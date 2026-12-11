@@ -29,6 +29,7 @@ VIDEO_GAP_MS = 1500
 AUDIO_DELAY_MS = 300
 MAX_CHUNK_BYTES = 24 * 1024 * 1024
 MAX_QUEUE_BYTES = 8 * 1024 * 1024
+MAX_AUDIO_PACKET_BYTES = 2 * 1024 * 1024
 CODECS = {4: "h264", 5: "hevc", 1026: "pcm_mulaw", 1027: "pcm_alaw", 1032: "opus"}
 VIDEO_HEADERS = {"h264": {7, 8}, "hevc": {32, 33, 34}}
 VIDEO_KEYS = {"h264": {5}, "hevc": {16, 17, 18, 19, 20, 21}}
@@ -66,7 +67,11 @@ class EncodedPacket:
     @classmethod
     def from_sdk(cls, frame):
         codec = CODECS.get(frame.codec_id)
-        if codec and frame.channel == 0 and 0 < len(frame.data) <= 2 * 1024 * 1024 and frame.recv_unix_ms > 0:
+        if codec is None or frame.channel != 0 or frame.recv_unix_ms <= 0:
+            return None
+        # 单个视频关键帧可占用现有队列容量，丢掉它会让整段录像及其音轨无法开始。
+        packet_limit = MAX_QUEUE_BYTES if codec in VIDEO_HEADERS else MAX_AUDIO_PACKET_BYTES
+        if 0 < len(frame.data) <= packet_limit:
             return cls(codec, frame.timestamp, frame.recv_unix_ms, frame.data)
 
 

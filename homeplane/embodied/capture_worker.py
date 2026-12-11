@@ -99,7 +99,10 @@ async def main(output, health):
     def raw_packet(packet):
         if packet.channel == 0:
             video = packet.codec_id in {MIoTCameraCodec.VIDEO_H264, MIoTCameraCodec.VIDEO_H265}
-            health.note('sdk_video' if video else 'sdk_audio')
+            if video:
+                health.note('sdk_video', packet_bytes=len(packet.data))
+            else:
+                health.note('sdk_audio')
         if recording:
             recording.offer(packet)
 
