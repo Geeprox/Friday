@@ -52,6 +52,40 @@ def test_coverage_does_not_credit_expired_frames_or_skipped_samples(monkeypatch)
     assert report["cameras"][CAMERAS[1]["id"]]["missed_publications"] == 0
 
 
+@pytest.mark.parametrize(("first_lane", "fresh", "longest_gap"), [
+    ({"latency_ms": 40}, 1., 0.),
+    ({"latency_ms": 350}, .749, .251),
+    ({"latency_ms": None}, .5, .5),
+    ({"latency_ms": 700}, .5, .5),
+    ({"latency_ms": 40, "frame_counter_id": "replacement"}, .5, .5),
+    ({"latency_ms": 40, "frames": 1}, .5, .5),
+    ({"latency_ms": 40, "capture_gaps": [{"started_at": 100.3, "ended_at": 100.44}]}, .3, .7),
+])
+def test_uses_known_publication_time_without_counting_an_unverified_interval(monkeypatch, first_lane, fresh, longest_gap):
+    monkeypatch.setattr(observe_care, "time", SimpleNamespace(time=lambda: 100., monotonic=lambda: 0.))
+    run = observe_care.Observation(CAMERAS, .5)
+    run.add(status(99., 1), 100., 0.)
+    run.add(status(100.4, 2, changes=(first_lane, *({"latency_ms": 40},) * 3)), 101., 1.)
+
+    report = run.report(True)
+    assert report["four_way_recognizing_seconds"] == fresh
+    assert report["four_way_longest_recognition_gap_seconds"] == longest_gap
+    assert report["four_way_recognition_between_samples_seconds"] == pytest.approx(max(0., fresh - .5))
+    assert report["four_way_usable_seconds"] == min(.5, fresh)
+
+
+def test_latest_receipt_cannot_bridge_a_skipped_status_read(monkeypatch):
+    monkeypatch.setattr(observe_care, "time", SimpleNamespace(time=lambda: 100., monotonic=lambda: 0.))
+    run = observe_care.Observation(CAMERAS, .5)
+    run.add(status(99., 1), 100., 0.)
+    run.add({}, 100.5, .5)
+    run.add(status(100.4, 2, changes=({"latency_ms": 40},) * 4), 101., 1.)
+
+    report = run.report(True)
+    assert report["four_way_recognizing_seconds"] == .5
+    assert report["four_way_recognition_between_samples_seconds"] == 0.
+
+
 def test_latency_goal_accounts_for_missing_publications_and_counter_replacement(monkeypatch):
     monkeypatch.setattr(observe_care, "time", SimpleNamespace(time=lambda: 100., monotonic=lambda: 0.))
     run = observe_care.Observation(CAMERAS, .2)

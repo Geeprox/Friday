@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from homeplane.care_coverage import RECOGNITION_FRESH_SECONDS, camera_signal
+from homeplane.care_coverage import RECOGNITION_FRESH_SECONDS, Signal, camera_signal, capture_evidence
 
 
 @dataclass
@@ -82,6 +82,56 @@ def rounded(counter):
     return {key: round(value, 3) for key, value in counter.items()}
 
 
+@dataclass(frozen=True)
+class Reading:
+    signal: Signal
+    expires: float
+    frame_counter_id: str | None
+    frames: int | None
+    published_at: float | None
+    interrupted_at: float | None
+
+    @classmethod
+    def from_status(cls, row, signal, at, last_at):
+        expires = at
+        published = None
+        if signal.recognition == "running":
+            stamp, latency = row["recognition_at"], row.get("latency_ms")
+            expires = stamp + RECOGNITION_FRESH_SECONDS
+            if type(latency) in (int, float) and 0 <= latency <= RECOGNITION_FRESH_SECONDS * 1000:
+                # 接收时刻与延迟来自同一帧。为延迟取整留出一毫秒。
+                publication = stamp + latency / 1000 + .001
+                if publication <= at:
+                    published = publication
+        counter, count = row.get("frame_counter_id"), row.get("frames")
+        gaps = capture_evidence(row, signal, at, last_at)
+        starts = [gap.start for gap in gaps.completed]
+        if gaps.active is not None:
+            starts.append(gaps.active.start)
+        return cls(
+            signal, expires,
+            counter if isinstance(counter, str) and counter else None,
+            count if type(count) is int and count >= 0 else None,
+            published, min(starts, default=None),
+        )
+
+    def missing_interval(self, following, start, span, *, same_clock):
+        expiry = self.expires
+        if following.interrupted_at is not None:
+            expiry = min(expiry, following.interrupted_at)
+        end = max(0., min(span, expiry - start))
+        resume = span
+        if (same_clock and following.interrupted_at is None
+                and self.signal.feed == following.signal.feed == "live"
+                and self.frame_counter_id is not None
+                and self.frame_counter_id == following.frame_counter_id
+                and self.frames is not None and following.frames is not None
+                and following.frames > self.frames and following.expires > self.expires
+                and following.published_at is not None and following.published_at >= start):
+            resume = min(span, following.published_at - start)
+        return end, max(end, resume)
+
+
 class Observation:
     def __init__(self, cameras, interval):
         self.lanes = {c["id"]: Lane(c["name"]) for c in cameras}
@@ -91,23 +141,16 @@ class Observation:
         self.started, self.begun = time.time(), time.monotonic()
         self.previous = (self.started, self.begun, {})
         self.elapsed = self.fresh = self.usable = self.unknown = 0.
-        self.gap = self.longest_gap = 0.
+        self.between_samples = self.gap = self.longest_gap = 0.
 
     def add(self, state, at, tick):
-        last_at, last_tick, signals = self.previous
+        last_at, last_tick, readings = self.previous
         span = tick - last_tick
+        clock_difference = abs((at - last_at) - span)
         self.elapsed += span
-        if not signals or span > self.interval * 2 or abs((at - last_at) - span) > .25:
+        if not readings or span > self.interval * 2 or clock_difference > .25:
             self.unknown += span
-            signals = {}
-        joint = min((max(0., min(span, expiry - last_at)) for _, expiry in signals.values()), default=0.)
-        self.fresh += joint
-        if joint and all(signal.reason == "usable" for signal, _ in signals.values()):
-            self.usable += joint
-        self.gap = (0. if joint else self.gap) + span - joint
-        self.longest_gap = max(self.longest_gap, self.gap)
-        for identifier, lane in self.lanes.items():
-            lane.seconds[signals[identifier][0].reason if identifier in signals else "unsampled"] += span
+            readings = {}
 
         current = {}
         sessions = state.get("camera_sessions")
@@ -123,10 +166,36 @@ class Observation:
             # 旧版状态缺少帧时间时仍能读取连接状态，无法以它证明识别新鲜度。
             row = {"recognition_at": None, "preview_at": None, **session} if session else {}
             signal = camera_signal(state, row, lane.source, at=at)
-            expiry = row["recognition_at"] + RECOGNITION_FRESH_SECONDS if signal.recognition == "running" else at
-            current[identifier] = signal, expiry
+            current[identifier] = Reading.from_status(row, signal, at, last_at)
             if state.get("owned") is True:
                 lane.record(row, signal)
+
+        missing = [reading.missing_interval(current[identifier], last_at, span, same_clock=clock_difference <= .02)
+                   for identifier, reading in readings.items()] or [(0., span)]
+        snapshot_overlap = min(start for start, _ in missing)
+        if snapshot_overlap and all(reading.signal.reason == "usable" for reading in readings.values()):
+            self.usable += snapshot_overlap
+        for identifier, lane in self.lanes.items():
+            reading = readings.get(identifier)
+            lane.seconds[reading.signal.reason if reading is not None else "unsampled"] += span
+
+        # 任一路缺少新鲜识别的并集，就是四路共同识别的缺口。
+        cursor = total_missing = 0.
+        for start, end in sorted(missing):
+            if end <= max(start, cursor):
+                continue
+            if start > cursor:
+                self.gap = 0.
+            duration = end - max(start, cursor)
+            self.gap += duration
+            self.longest_gap = max(self.longest_gap, self.gap)
+            total_missing += duration
+            cursor = end
+        if cursor < span:
+            self.gap = 0.
+        joint = max(0., span - total_missing)
+        self.fresh += joint
+        self.between_samples += max(0., joint - snapshot_overlap)
         self.previous = at, tick, current
 
     def report(self, complete):
@@ -136,6 +205,7 @@ class Observation:
                     elapsed_seconds=round(seconds, 3), sample_interval_seconds=self.interval,
                     unsampled_seconds=round(self.unknown, 3),
                     four_way_recognizing_seconds=round(self.fresh, 3),
+                    four_way_recognition_between_samples_seconds=round(self.between_samples, 3),
                     four_way_usable_seconds=round(self.usable, 3),
                     four_way_longest_recognition_gap_seconds=round(self.longest_gap, 3),
                     four_way_recognizing_fraction=round(fresh_fraction, 6),
