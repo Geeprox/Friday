@@ -17,6 +17,7 @@ function voiceCommandPresentation(voice){
 const gestureHelp={'body.arms_open':'面对镜头，将双臂向两侧打开并保持片刻。','body.arms_close':'将双臂向身体前方合拢并保持片刻。','body.hands_up':'将双手举过头顶并保持片刻。','hand.ok':'拇指与食指合成圆圈，其余手指伸开。','hand.open_palm':'面向镜头张开手掌，保持手掌清晰可见。','hand.yeah':'面向镜头伸出食指和中指。'};
 export function mountInteractions(root,{data,go,toast}){
  let alive=true,config=null,targets=[],gestures={},report={},policy=null,voicePreferences=null,voiceDraft='',busy=false,mode='voice',editing=null,undo=null,previewToken=null,previewCamera=null,image=null,previewLive=false,anchor=null;
+ const loading=new AbortController();
  let statusRead='loading',refreshController=null;
  let motionLibrary=null,selectedDiagram=null,configuring=false;const cameras=data.devices.filter(d=>d.kind==='camera');const slot=h('div',null,{class:'interaction-workspace'});root.append(slot);
  let previewRevision=0;
@@ -330,7 +331,7 @@ export function mountInteractions(root,{data,go,toast}){
  async function load(){
   slot.replaceChildren(h('p','正在读取互动设置…',{role:'status'}));
   try{
-   const[r,inventory,v]=await Promise.all([api('/api/home/interactions'),api('/api/embodied/devices'),api('/api/embodied/voice-preferences').catch(()=>null)]);
+   const[r,inventory,v]=await Promise.all([api('/api/home/interactions',undefined,loading.signal),api('/api/embodied/devices',undefined,loading.signal),api('/api/embodied/voice-preferences',undefined,loading.signal).catch(()=>null)]);
    if(!alive)return;
    config=r.config;gestures=r.gestures;voicePreferences=v;
    const product=new Map(data.devices.flatMap(d=>(d.controls||[]).map(c=>[c.id,{name:c.name,room:d.room}])));
@@ -342,5 +343,5 @@ export function mountInteractions(root,{data,go,toast}){
  }
  try{if(sessionStorage.getItem('Friday.interactionMode')==='gestures'){mode='gestures';sessionStorage.removeItem('Friday.interactionMode');}}catch(_){}
  void load();const timer=setInterval(()=>{if(!busy)void refresh();},1800);
- return{dispose(){alive=false;cancelRefresh();clearInterval(timer);stopPreview();motionLibrary?.dispose();selectedDiagram?.dispose();slot.remove();}};
+ return{dispose(){alive=false;loading.abort();cancelRefresh();clearInterval(timer);stopPreview();motionLibrary?.dispose();selectedDiagram?.dispose();slot.remove();}};
 }

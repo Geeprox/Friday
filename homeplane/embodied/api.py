@@ -330,7 +330,12 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
 
     @router.get("/api/embodied/devices")
     async def inventory():
-        return dict(devices=await devices.inventory(), authority=core.actions.policy_report())
+        items = await devices.inventory(display=True)
+        authority = core.actions.policy_report()
+        if authority.get("scope") == "miloco_iid":
+            authority["operations"] = sorted({op for item in items if item["controllable"]
+                                              for op in item["capabilities"]})
+        return dict(devices=items, authority=authority)
 
     @router.get("/api/embodied/cameras/{camera_id}/cover-status")
     async def room_cover(camera_id: str, request: Request):

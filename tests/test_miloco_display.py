@@ -278,3 +278,30 @@ async def test_slow_large_device_does_not_hold_other_backfill_or_overwrite_push(
         assert len(display.samples['large']) == 102
     finally:
         await display.close()
+
+
+@pytest.mark.asyncio
+async def test_interaction_inventory_uses_current_grants_without_strict_snapshot(household, monkeypatch):
+    from homeplane.embodied.household import DeviceCommands
+
+    h = household
+    await h.grants()
+    commands = DeviceCommands(h.core, asyncio.Lock())
+    strict, strict_calls = h.core.snapshot, []
+
+    async def record_strict():
+        strict_calls.append(True)
+        return await strict()
+
+    monkeypatch.setattr(h.core, 'snapshot', record_strict)
+    visible = await commands.inventory(display=True)
+    await h.adapter.display.task
+    actions = {i['id']: i['actions'] for i in visible if i['controllable']}
+    assert actions and all(actions.values())
+    assert not strict_calls and not h.adapter.household_controls
+    actual = await commands.inventory()
+    assert strict_calls == [True]
+    assert actions == {i['id']: i['actions'] for i in actual if i['controllable']}
+    await h.grants(False)
+    assert not any(i['controllable'] for i in await commands.inventory(display=True))
+    assert strict_calls == [True]

@@ -133,13 +133,22 @@ class DeviceCommands:
     def __init__(self, core, lock, service=None):
         self.core, self.lock, self.service = core, lock, service
 
-    async def inventory(self):
-        snapshot = await self.core.snapshot()
-        targets = set(self.core.actions.targets(snapshot))
+    async def inventory(self, *, display=False):
+        from homeplane.miloco_home import MilocoHome
+
+        adapter = self.core.adapter
+        # 互动设置只列出当前授权下的能力。配置保存、语音、手势执行仍须独立读回。
+        if display and isinstance(adapter, MilocoHome) and hasattr(adapter.service, "display_reader"):
+            snapshot, controls = await self.core.display_snapshot()
+            targets = set(snapshot.action_targets)
+        else:
+            snapshot = await self.core.snapshot()
+            targets = set(self.core.actions.targets(snapshot))
+            controls = self.core.adapter.household_controls if snapshot.mode == "miloco" else {}
         if snapshot.mode == "miloco":
             out = []
             for entity in snapshot.entities:
-                native = self.core.adapter.household_controls.get(entity.id)
+                native = controls.get(entity.id)
                 if native is None:
                     continue
                 caps = {c.name:c.model_dump() for c in entity.capabilities if c.access == "write"}
