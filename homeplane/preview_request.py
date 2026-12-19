@@ -1,26 +1,26 @@
-"""Cancel bounded preview preparation when its local viewer disconnects."""
+"""在请求方断开时及时收回操作及其派生资源。"""
 
 import asyncio
 import inspect
 
 
 async def prepare_for_viewer(request, operation, *, timeout=195, discard=None, invalidate=None):
-    """Keep rendering owned by the request, including cancellation and timeout.
+    """请求参数已解析。只等待断开事件，不记录或保留消息内容。"""
+    async def disconnected():
+        # 中间件可能先切换任务才能交付断开事件。即时轮询会在事件到达前自行取消。
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
 
-    The body has already been validated by FastAPI. Only disconnection is polled;
-    this helper never inspects, logs or retains household request contents.
-    """
     task = asyncio.create_task(operation(), name="private-preview-request")
+    listener = asyncio.create_task(disconnected(), name="viewer-disconnect")
     delivered = False
     try:
         async with asyncio.timeout(timeout):
-            while not task.done():
-                await asyncio.wait({task}, timeout=0.2)
-                if not task.done() and await request.is_disconnected():
-                    raise ValueError("archive_preview_cancelled")
-            result = task.result()
-            if await request.is_disconnected():
+            await asyncio.wait((task, listener), return_when=asyncio.FIRST_COMPLETED)
+            if listener.done():
+                listener.result()
                 raise ValueError("archive_preview_cancelled")
+            result = task.result()
             delivered = True
             return result
     finally:
@@ -31,9 +31,10 @@ async def prepare_for_viewer(request, operation, *, timeout=195, discard=None, i
                 invalidate()
         finally:
             async def cleanup():
+                listener.cancel()
                 if not task.done():
                     task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.gather(task, listener, return_exceptions=True)
                 # Completion may race the disconnect. Revoke a finished preview
                 # which was never transferred to the caller, as well as cancelling
                 # an unfinished render. A later transport failure is bounded by TTL.
