@@ -277,13 +277,27 @@ class HomeExperience:
             return (payload, None, None) if frames else payload
 
     async def overview(self, *, live=False, automation=False):
-        if live:
-            adapter = self.core.adapter
-            snapshot, native_targets = await self.core.display_snapshot(warm=not automation, reuse=not automation)
-            epoch = adapter.display.epoch
-        else:
+        adapter = self.core.adapter
+        if not live:
             snapshot = await self.core.snapshot()
             native_targets = getattr(self.core.adapter, 'household_controls', {})
+
+        # 本地状态读取期间可能发生订阅重连。展示目录与授权留到最后核验，之后同步生成响应。
+        camera_sessions = {}
+        capture_enabled = True
+        status = getattr(self.embodied, "coverage_status", None) or getattr(self.embodied, "status", None)
+        if callable(status) and self.embodied.cameras():
+            try:
+                report = await status()
+                camera_sessions = {r["camera"]: "recovering" if r.get("recognition") == "recovering"
+                                   else r.get("state", "unknown") for r in report.get("camera_sessions", [])}
+                capture_enabled = report.get("capture_enabled", True)
+            except (OSError, ValueError, KeyError):
+                pass
+        if self.core.adapter is not adapter:
+            raise ValueError("miloco_scope_changed")
+        if live:
+            snapshot, native_targets = await self.core.display_snapshot(warm=not automation, reuse=not automation)
         live_fields = {"display_revision": self.core.adapter.display.revision} if live else {}
         numeric_entities = []
         if automation:
@@ -467,17 +481,8 @@ class HomeExperience:
                 live_fields.setdefault("paused_cameras", []).append({
                     "name": native.name, "room": room_name(native.room),
                 })
-        camera_sessions={}
-        if cameras and callable(getattr(self.embodied,'status',None)):
-            try:
-                report=await self.embodied.status()
-                camera_sessions={r['camera']:'recovering' if r.get('recognition')=='recovering'
-                                 else r.get('state','unknown') for r in report.get('camera_sessions',[])}
-                if not report.get('capture_enabled',True):
-                    camera_sessions={c['id']:'paused' for c in cameras}
-            except (OSError,ValueError,KeyError):pass
-        if live and (self.core.adapter is not adapter or adapter.display.epoch is not epoch):
-            raise ValueError("miloco_scope_changed")
+        if not capture_enabled:
+            camera_sessions = {c["id"]: "paused" for c in cameras}
         for camera in cameras:
             did=camera_ids.get(camera['id'])
             native=camera_catalog.get(did)

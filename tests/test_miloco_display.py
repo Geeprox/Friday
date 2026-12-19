@@ -501,3 +501,32 @@ async def test_view_delta_is_per_window_and_rechecks_source_freshness_and_permis
         assert 'display_token' not in json.loads(await owner.display_bytes(passive=False, known=reset['display_token']))
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_reset_during_local_status_revalidates_before_publishing(household):
+    h = household
+    await h.grants()
+    await h.start_stream()
+    reset = False
+
+    async def status():
+        if reset:
+            h.adapter._receive(dict(kind='gap', scope=h.adapter.scope, reason='catalog_changed'))
+            await h.grants(False)
+        return dict(camera_sessions=[{'camera': 'test', 'state': 'stopped'}])
+
+    camera = dict(id='test', name='合成设备', room='合成房间')
+    embodied = SimpleNamespace(cameras=lambda: [camera], status=status, coverage_status=status)
+    owner = create_router(h.core, asyncio.Lock(), h.settings, embodied, None, SimpleNamespace()).home_owner
+    try:
+        first = json.loads(await owner.display_bytes(passive=True))
+        assert first['control_count']
+        reset = True
+        after = json.loads(await owner.display_bytes(passive=True, known=first['display_token']))
+        assert 'display_base' not in after and after['display_token'] != first['display_token']
+        assert after['connected'] and not after['control_count']
+        assert next(d for d in after['devices'] if d['id'] == 'test')['camera_state'] == 'stopped'
+        assert all(not d['controls'] for d in after['devices'])
+    finally:
+        await owner.close()
