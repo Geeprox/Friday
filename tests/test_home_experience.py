@@ -377,7 +377,7 @@ async def test_passive_overview_rechecks_config_and_never_shares_with_children(t
 
     write("simulated-1")
     before = config.stat()
-    with paths.reading_overview():
+    with paths.reading_configuration():
         old = paths.configuration()
         assert paths.configuration() is old
 
@@ -406,9 +406,9 @@ async def test_passive_overview_rechecks_config_and_never_shares_with_children(t
     contexts = []
 
     async def interrupted():
-        with paths.reading_overview():
+        with paths.reading_configuration():
             paths.configuration()
-            contexts.append(paths._overview.get())
+            contexts.append(paths._read_context.get())
             ready.set()
             await asyncio.Future()
 
@@ -417,7 +417,7 @@ async def test_passive_overview_rechecks_config_and_never_shares_with_children(t
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    assert contexts == [{}] and paths._overview.get() is None
+    assert contexts == [{}] and paths._read_context.get() is None
 
 
 @pytest.mark.asyncio

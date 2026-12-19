@@ -164,3 +164,49 @@ def test_monthly_target_needs_a_complete_observation_and_counts_unknown_time():
     run.fresh = run.elapsed - 259.2
     run.unknown = 259.2
     assert run.report(True)['four_way_30d_target_met'] is True
+
+
+@pytest.mark.asyncio
+async def test_coverage_rechecks_roster_after_await_and_releases_configuration(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from homeplane import care_coverage
+    from homeplane.embodied import paths
+    from homeplane.embodied.camera_provenance import configured_camera_sources
+
+    monkeypatch.setattr(paths, "PRIVATE", tmp_path)
+    config = tmp_path / "config.json"
+
+    def write(did):
+        camera = dict(id="cam_0123456789", name="模拟", device=dict(did=did))
+        config.write_text(json.dumps(dict(version=1, cameras=[camera])))
+        config.chmod(0o600)
+
+    write("old")
+    observed = []
+    snapshots = []
+
+    async def status():
+        current = paths.configuration()
+        assert paths.configuration() is current
+        snapshots.append(current)
+        await asyncio.sleep(0)
+        if len(snapshots) == 1:
+            write("new")
+        return dict(owned=False, capture_enabled=False)
+
+    async def sleep(_):
+        assert paths._read_context.get() is None
+        if len(snapshots) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(care_coverage, "asyncio", SimpleNamespace(sleep=sleep, timeout=asyncio.timeout))
+    observer = care_coverage.CareCoverage(tmp_path)
+    monkeypatch.setattr(observer, "observe", lambda sources, *args, **kwargs: observed.append(sources))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await observer._run(SimpleNamespace(status=status), configured_camera_sources, lambda: True)
+        assert observed == [configured_camera_sources()] * 2
+        assert snapshots[1] is not snapshots[2]
+    finally:
+        await observer.close()

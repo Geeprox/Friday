@@ -241,8 +241,21 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
         raise HTTPException(409, "miloco_source_inactive")
 
     @router.get("/api/embodied/status")
-    async def status(coverage: bool = False):
-        return await service.coverage_status() if coverage else await service.status()
+    async def status(coverage: bool = False, home: bool = False):
+        if coverage:
+            return await service.coverage_status()
+        if not home:
+            return await service.status()
+        from .paths import reading_configuration
+
+        # 首页只消费运行摘要，避免重复请求完整的恢复策略和传递无关的会话详情。
+        with reading_configuration():
+            report = await service.status()
+        fields = ("configured", "capture_enabled", "recovery_pending", "owned", "state",
+                  "interaction_enabled", "voice_input", "voice_sessions", "home",
+                  "camera_sessions", "safety_recording", "safety_review")
+        return {**{key: report[key] for key in fields if key in report},
+                "infrastructure_failure": bool(infrastructure and infrastructure.failure)}
 
     @router.post('/api/embodied/practice/start')
     async def practice_start(request: PracticeStart):

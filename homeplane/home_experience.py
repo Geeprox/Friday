@@ -279,8 +279,8 @@ class HomeExperience:
             if automation:
                 result = await self.overview(live=live, automation=True)
             elif live:
-                from .embodied.paths import reading_overview
-                with reading_overview():
+                from .embodied.paths import reading_configuration
+                with reading_configuration():
                     result = await self.overview(live=True)
             else:
                 result = await self.overview()

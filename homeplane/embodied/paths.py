@@ -20,20 +20,20 @@ VISION = DATA / "bin/friday-vision"
 SOCKETS = DATA / "bin/camera-sockets.dylib"
 
 
-_overview = ContextVar("overview_configuration", default=None)
+_read_context = ContextVar("configuration_read", default=None)
 
 
 @contextmanager
-def reading_overview():
-    """仅在生成被动总览的当前协程中复用解析结果，子任务及其他请求独立读取。"""
+def reading_configuration():
+    """仅在一次只读操作的当前协程中复用解析结果，子任务及其他请求独立读取。"""
     state = {"owner": asyncio.current_task(), "thread": threading.get_ident()}
-    token = _overview.set(state)
+    token = _read_context.set(state)
     try:
         yield
     finally:
         # 已启动的补读任务会继承上下文，不得随它们保留配置或原任务。
         state.clear()
-        _overview.reset(token)
+        _read_context.reset(token)
 
 
 def configuration():
@@ -42,7 +42,7 @@ def configuration():
         raise ValueError("invalid_config")
     # 每次都核对路径、权限和当前文件内容。即使原地等长改写，也不能复用旧状态。
     raw = path.read_text()
-    state = _overview.get()
+    state = _read_context.get()
     same_reader = (state is not None and state.get("thread") == threading.get_ident()
                    and state.get("owner") is asyncio.current_task())
     if same_reader and state.get("raw") == raw:

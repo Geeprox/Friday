@@ -105,13 +105,20 @@ async def test_status_api_keeps_secondary_health_and_retires_it_with_its_owner(t
         pipeline_ms=120))
     owner.request=worker
     app=FastAPI()
-    app.include_router(create_router(owner,SimpleNamespace(),asyncio.Lock()))
+    supervisor=SimpleNamespace(failure="service_unavailable")
+    app.include_router(create_router(owner,SimpleNamespace(),asyncio.Lock(),supervisor))
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
             response=await client.get('/api/embodied/status')
             assert response.status_code==200
             assert response.json()['camera_sessions'][1]['latency_ms']==1090
             worker.assert_awaited_once_with('/api/status')
+            assert 'infrastructure_failure' not in response.json()
+            brief = (await client.get('/api/embodied/status?home=true')).json()
+            assert brief['camera_sessions'] == response.json()['camera_sessions']
+            assert brief['infrastructure_failure'] and 'game' not in brief
+            supervisor.failure = None
+            assert not (await client.get('/api/embodied/status?home=true')).json()['infrastructure_failure']
             slim = (await client.get('/api/embodied/status?coverage=true')).json()
             worker.assert_awaited_with('/api/coverage')
             assert set(slim) == {'owned', 'state', 'capture_enabled', 'camera_sessions'}

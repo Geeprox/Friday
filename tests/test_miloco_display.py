@@ -623,3 +623,105 @@ async def test_automation_catalog_never_waits_for_coverage_and_passive_timeout_r
         assert next(d for d in after['devices'] if d['id'] == 'test')['camera_state'] == 'stopped'
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", ["authorization", "close", "scope"])
+async def test_newly_online_device_progresses_during_slow_read_and_both_retire(reset):
+    from contextlib import asynccontextmanager
+    from homeplane.miloco_display import DisplayReadings
+
+    display = DisplayReadings()
+    iid = "prop.2.1"
+    devices = [dict(did=did, home_id="home", online=True, addressable=True,
+                    spec={iid: dict(type_name="temperature", readable=True)})
+               for did in ("slow", "fast", "other", "excluded")]
+    catalog = dict(scope="scope", devices=devices)
+    display.bind(catalog, "credential")
+    for d in devices[1:]:
+        display.apply(d["did"], dict(iid=iid, code=0, value=12), time.monotonic())
+    calls = []
+    entered, ready, fail = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def reader(*args):
+        async def read(did, keys, **kwargs):
+            calls.append(did)
+            if did == "slow":
+                entered.set()
+                await asyncio.Future()
+            if did == "other":
+                ready.set()
+                await fail.wait()
+                raise MilocoError("miloco_authorization_required")
+            return [dict(iid=iid, code=0, value=21)]
+        yield read
+
+    def refresh():
+        display.refresh(SimpleNamespace(display_reader=reader), continuous=True, excluded={"excluded"})
+
+    try:
+        refresh()
+        first = display.task
+        await asyncio.wait_for(entered.wait(), 2)
+        for d in devices[1:]:
+            display.availability(d["did"], True)
+        for _ in range(20):
+            refresh()
+        second = display.task
+        await asyncio.wait_for(ready.wait(), 2)
+        assert display.read(devices[1])[0][0]["value"] == 21
+        assert not first.done() and not second.done()
+        assert sorted(calls) == ["fast", "other", "slow"]
+        if reset == "scope":
+            display.bind(dict(catalog, scope="other"), "credential")
+        elif reset == "authorization":
+            fail.set()
+        else:
+            await display.close()
+        await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), 2)
+        assert first.cancelled() and not display.samples
+        assert second.cancelled() == (reset != "authorization")
+    finally:
+        await display.close()
+
+
+@pytest.mark.asyncio
+async def test_queued_batch_filters_new_reports_replacements_and_isolates_timeouts():
+    from contextlib import asynccontextmanager
+    from homeplane.miloco_display import DisplayReadings
+
+    display = DisplayReadings()
+    iid = "prop.2.1"
+    devices = [dict(did=str(i), home_id="home", online=True, addressable=True,
+                    spec={iid: dict(type_name="temperature", readable=True)}) for i in range(33)]
+    display.bind(dict(scope="s", devices=devices), "credential")
+    batches = []
+
+    @asynccontextmanager
+    async def reader(*args):
+        async def read(*args, **kwargs):
+            pytest.fail("不应退回逐台读取")
+
+        async def batch(part, *, sync):
+            batches.append(set(part))
+            if "2" in part:
+                raise httpx.ReadTimeout("模拟超时")
+            return {did: [dict(iid=iid, code=0, value=23)] for did in part}
+
+        read.batch = batch
+        yield read
+
+    try:
+        display.refresh(SimpleNamespace(display_reader=reader), continuous=True, excluded=set())
+        display.apply("0", dict(iid=iid, code=0, value=21), time.monotonic())
+        display.availability("1", False)
+        display.availability("1", True)
+        await display.task
+        assert sorted(map(len, batches)) == [1, 14, 16]
+        assert {"0", "1"}.isdisjoint(set.union(*batches))
+        assert display.read(devices[0])[0][0]["value"] == 21
+        assert display.pending("1") and display.pending("2")
+        assert display.read(devices[-1])[0][0]["value"] == 23
+    finally:
+        await display.close()

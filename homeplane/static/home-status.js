@@ -94,7 +94,7 @@ export function homeServiceSummary({worker=null,infrastructure=null,rules=null,a
  const agent=arl?arlRuntimePresentation(arl):null;
  rows.push(service('智能服务',!agent?'unknown':agent.connected?'on':['disabled','sdk_missing','not_running'].includes(agent.state)?'off':['disconnected','unsafe_configuration'].includes(agent.state)?'warning':'waiting',!agent?'未更新':agent.connected?'已连接':['disabled','sdk_missing','not_running'].includes(agent.state)?'未启用':({registering:'正在连接',handshake_required:'尚未连接',upgrade_required:'需要更新'}[agent.state]||agent.label)));
  rows.push(...reviewServices(worker));
- const issue=infrastructure?.failure||rows.some(r=>r.state==='warning');
+ const issue=worker?.infrastructure_failure||infrastructure?.failure||rows.some(r=>r.state==='warning');
  const degraded=rows.some(r=>r.state==='degraded');
  const unknown=rows.some(r=>r.state==='unknown');
  return {rows,label:simulated?'示例运行状态':issue?'有服务需要检查':degraded?'部分服务受影响':unknown?'部分状态未更新':rows.some(r=>r.state==='on')?'按配置运行中':'按配置待命',state:issue||degraded?'warning':unknown?'unknown':'on'};
@@ -115,7 +115,7 @@ export function homeAttention(devices,events=[],runs=[],recording=null,proposals
  return items.sort((a,b)=>a.priority-b.priority);
 }
 export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice=()=>go('Devices'),onCamera=()=>go('Cameras')}={}){
- let alive=true,busy=false,controller=null,timer=null,expiry=null,currentDevices=devices;
+ let alive=true,busy=false,controller=null,timer=null,expiry=null,currentDevices=devices,latest=null;
  const section=h('section',null,{class:'home-runtime','aria-label':'Friday 运行状态'}),status=h('span','正在读取',{class:'runtime-overall',role:'status'}),list=h('dl',null,{class:'runtime-services'}),resources=h('div',null,{class:'runtime-resources'});
  const heading=h('h2','Friday',{tabindex:'-1'});
  section.append(add(h('div',null,{class:'home-aside-heading'}),heading,button(null,()=>go('Settings'),{'aria-label':'Friday 设置',class:'quiet-icon'})),status,list,resources);
@@ -262,20 +262,40 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
    if(latency.textContent!==text)latency.textContent=text;
    latency.dataset.state=slow?'degraded':'on';
   }
+  latest=report;
+  updateNotices(report,pending);
+ }
+ function updateNotices(report,pending){
   drawNotices(homeAttention(report?currentDevices:[],report?.events?.events||[],report?.rules?.runs||[],report?.worker?.owned?report.worker.safety_recording:null,report?.proposals?.proposals||[],report?.rules?.task_attention),report,pending);
  }
  async function refresh(force=false){
   if(!alive||busy||(!force&&document.hidden))return;busy=true;controller=new AbortController();
   const timeout=setTimeout(()=>controller?.abort(),7000);
   try{
-   const paths={worker:'/api/embodied/status',infrastructure:'/api/embodied/infrastructure',rules:'/api/rules/core/runtime',arl:'/api/settings/arl/status',resources:'/api/home/resources',events:'/api/embodied/safety/events',proposals:'/api/home-flow/task-proposals'};
-   const keys=Object.keys(paths),values=await Promise.allSettled(keys.map(k=>api(paths[k],undefined,{signal:controller.signal})));
-   if(!alive)return;const report={};values.forEach((v,i)=>report[keys[i]]=v.status==='fulfilled'?v.value:null);draw(report);
+   const paths={worker:'/api/embodied/status?home=true',rules:'/api/rules/core/runtime',resources:'/api/home/resources',events:'/api/embodied/safety/events',proposals:'/api/home-flow/task-proposals'};
+   const report={};
+   async function read(key,path){
+    try{report[key]=await api(path,undefined,{signal:controller.signal});}
+    catch{report[key]=null;}
+   }
+   // 智能服务的握手可以晚到，不能推迟本机读数或延长这些读数的有效期。
+   const agent=read('arl','/api/settings/arl/status');
+   await Promise.all(Object.entries(paths).map(([key,path])=>read(key,path)));
+   if(!alive)return;
+   const waiting=!Object.hasOwn(report,'arl');
+   draw(report);
    clearTimeout(expiry);expiry=setTimeout(()=>{if(alive)draw(null);},16000);
+   if(waiting){
+    await agent;
+    if(alive&&latest===report)draw(report);
+   }
   }finally{clearTimeout(timeout);busy=false;}
  }
  const visibility=()=>{if(!document.hidden)void refresh();};
  document.addEventListener('visibilitychange',visibility);
  draw(null,true);void refresh(true);timer=setInterval(()=>void refresh(),10000);
- return{refresh:()=>refresh(true),update(next){currentDevices=next;},dispose(){alive=false;controller?.abort();document.removeEventListener('visibilitychange',visibility);clearInterval(timer);clearTimeout(expiry);section.remove();attention.remove();}};
+ return{refresh:()=>refresh(true),update(next){
+  currentDevices=next;
+  if(alive&&latest)updateNotices(latest,false);
+ },dispose(){alive=false;latest=null;controller?.abort();document.removeEventListener('visibilitychange',visibility);clearInterval(timer);clearTimeout(expiry);section.remove();attention.remove();}};
 }

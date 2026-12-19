@@ -202,16 +202,21 @@ class RuntimeLog:
         # openat/NOFOLLOW on every component prevents ancestor and leaf substitution.
         fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
         try:
-            for index, part in enumerate(path.parts[1:]):
+            parts = path.parts[1:]
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            for index, part in enumerate(parts):
                 if part in {'.', '..'}:
                     raise OSError('unsafe_directory')
-                final = index == len(path.parts[1:]) - 1
-                if final:
+                try:
+                    child = os.open(part, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if index != len(parts) - 1:
+                        raise
                     try:
                         os.mkdir(part, mode=0o700, dir_fd=fd)
                     except FileExistsError:
                         pass
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    child = os.open(part, flags, dir_fd=fd)
                 os.close(fd)
                 fd = child
             info = os.fstat(fd)
@@ -242,7 +247,7 @@ class RuntimeLog:
             # Contention is reported as a dropped disk write; business execution never waits.
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
             # Validate every occupied rotation slot before mutating any file.
-            for name in ('runtime.jsonl', 'runtime.1.jsonl', 'runtime.2.jsonl'):
+            for name in ('runtime.1.jsonl', 'runtime.2.jsonl'):
                 try:
                     fd, size = self._file(directory, name)
                 except FileNotFoundError:
@@ -251,6 +256,9 @@ class RuntimeLog:
                 if size > FILE_BYTES:
                     raise OSError('oversized_file')
             fd, size = self._file(directory, 'runtime.jsonl', create=True)
+            if size > FILE_BYTES:
+                os.close(fd)
+                raise OSError('oversized_file')
             if size + len(raw) > FILE_BYTES:
                 os.close(fd)
                 try:

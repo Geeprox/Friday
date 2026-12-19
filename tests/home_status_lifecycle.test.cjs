@@ -11,7 +11,7 @@ function mount({hidden=false,read=null}={}){
   assert.equal(body,undefined);assert(options.signal instanceof AbortSignal);calls.push(path);
   if(read)await read(path,options.signal);
   if(path==='/api/home/resources')return {available:true,cpu_percent:cpu,memory_used_bytes:1073741824,memory_total_bytes:8589934592,sampled_at:new Date().toISOString(),valid_for_seconds:15};
-  if(path==='/api/embodied/status')return {configured:false};
+  if(path==='/api/embodied/status?home=true')return {configured:false};
   if(path==='/api/rules/core/runtime')return {available:true,automatic_enabled:true,execution_state:'ready'};
   if(path==='/api/settings/arl/status')return null;
   return {events:[],proposals:[]};
@@ -28,24 +28,44 @@ function mount({hidden=false,read=null}={}){
 test('a background-created homepage reads once and returning to it refreshes immediately',async()=>{
  const f=mount({hidden:true});await settle();
  try{
-  assert.equal(f.calls.length,7);assert.match(f.root.textContent,/14%/);assert.doesNotMatch(f.root.textContent,/正在更新待处理/);
-  f.poll();await settle();assert.equal(f.calls.length,7);
+  assert.equal(f.calls.length,6);assert.match(f.root.textContent,/14%/);assert.doesNotMatch(f.root.textContent,/正在更新待处理/);
+  f.poll();await settle();assert.equal(f.calls.length,6);
   f.expire();assert.doesNotMatch(f.root.textContent,/14%|正在更新待处理/);assert.match(f.root.textContent,/提醒暂未更新/);
-  f.cpu(31);f.show(true);await settle();assert.equal(f.calls.length,14);assert.match(f.root.textContent,/31%/);
+  f.cpu(31);f.show(true);await settle();assert.equal(f.calls.length,12);assert.match(f.root.textContent,/31%/);
  }finally{f.owner.dispose();}
- assert.equal(f.timers.size,0);assert.equal(f.intervals.size,0);f.show(true);await settle();assert.equal(f.calls.length,14);
+ assert.equal(f.timers.size,0);assert.equal(f.intervals.size,0);f.show(true);await settle();assert.equal(f.calls.length,12);
 });
 
 test('manual refresh remains available while background polling stays suspended',async()=>{
  const f=mount({hidden:true});await settle();
- try{f.cpu(22);await f.owner.refresh();assert.equal(f.calls.length,14);assert.match(f.root.textContent,/22%/);}
+ try{f.cpu(22);await f.owner.refresh();assert.equal(f.calls.length,12);assert.match(f.root.textContent,/22%/);}
  finally{f.owner.dispose();}
 });
 
 test('leaving during a status read aborts the old owner and late data cannot revive it',async()=>{
  let release,aborted=false;
  const f=mount({read:async(path,signal)=>{if(path==='/api/home/resources')await new Promise(resolve=>{release=resolve;signal.addEventListener('abort',()=>{aborted=true;resolve();},{once:true});});}});
- assert.equal(f.calls.length,7);f.owner.dispose();release();await settle();
+ assert.equal(f.calls.length,6);f.owner.dispose();release();await settle();
  assert(aborted);assert.equal(f.root.children.length,0);assert.equal(f.timers.size,0);assert.equal(f.intervals.size,0);
- f.show(true);await settle();assert.equal(f.calls.length,7);
+ f.show(true);await settle();assert.equal(f.calls.length,6);
+});
+
+test('device notices follow events while the optional agent is slow and expire independently',async()=>{
+ let release;
+ const f=mount({read:path=>path==='/api/settings/arl/status'?new Promise(resolve=>{release=resolve;}):null});
+ try{
+  await settle();
+  assert.match(f.root.textContent,/14%/);
+  assert.equal(f.calls.length,6);
+  assert(f.calls.includes('/api/embodied/status?home=true'));
+  const device={id:'test',name:'模拟灯',room:'示例',available:false};
+  f.owner.update([device]);
+  assert.match(f.root.textContent,/模拟灯暂时不可用/);
+  f.owner.update([{...device,available:true}]);
+  assert.doesNotMatch(f.root.textContent,/模拟灯暂时不可用/);
+  f.expire();
+  f.owner.update([device]);release();await settle();
+  assert.doesNotMatch(f.root.textContent,/14%|模拟灯暂时不可用/);
+  assert.equal(f.calls.length,6);
+ }finally{f.owner.dispose();}
 });

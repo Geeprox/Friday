@@ -90,6 +90,10 @@ class DisplayReadings:
         self.samples = {}
         self.blocked = set()
         self.task = None
+        self._flights = {}
+        self._reads = asyncio.Semaphore(8)
+        self._secondary = asyncio.Semaphore(4)
+        self._batches = asyncio.Semaphore(4)
         self.retry_after = 0
         self.changed = asyncio.Event()
         self.revision = uuid4().hex
@@ -110,15 +114,18 @@ class DisplayReadings:
         self.summary.clear()
         self.failures.clear()
         self.blocked.clear()
-        if self.task and not self.task.done() and not self.task.cancelling():
-            self.task.cancel()
+        self._cancel_reads()
         self.signal()
+
+    def _cancel_reads(self):
+        for task in self._flights:
+            if not task.done() and not task.cancelling() and task is not asyncio.current_task():
+                task.cancel()
 
     async def close(self):
         self.closed = True
         self.clear()
-        if self.task:
-            await asyncio.gather(self.task, return_exceptions=True)
+        await asyncio.gather(*self._flights, return_exceptions=True)
 
     def availability(self, did, online):
         if did not in self.devices:
@@ -217,14 +224,17 @@ class DisplayReadings:
         return rows, reports, stamps
 
     def refresh(self, service, *, continuous, excluded):
-        if self.closed or not self.binding or self.task and not self.task.done() and not self.task.cancelling():
-            return
-        due = {}
         now = time.monotonic()
-        if now < self.retry_after:
+        if self.closed or not self.binding or now < self.retry_after:
             return
+        # 慢批次尚未结束时，给新上线或刚到期的其他设备留一次补读机会。
+        active = [plan for task, plan in self._flights.items() if not task.done() and not task.cancelling()]
+        if len(active) >= 2:
+            return
+        busy = active[0] if active else ()
+        due = {}
         for did, device in self.devices.items():
-            if (did in excluded or did in self.blocked or not device.get("online")
+            if (did in busy or did in excluded or did in self.blocked or not device.get("online")
                     or device.get("addressable") is False):
                 continue
             values = self.samples.setdefault(did, {})
@@ -236,34 +246,44 @@ class DisplayReadings:
                 if not sample or now - sample.received >= interval:
                     due.setdefault(did, []).append(iid)
         if due:
-            self.task = asyncio.create_task(self._fill(service, due), name="miloco-display-reconcile")
+            sources = {did: self.samples[did] for did in due}
+            self.task = asyncio.create_task(self._fill(service, due, self.devices, sources, now),
+                                            name="miloco-display-reconcile")
+            self._flights[self.task] = due
+            self.task.add_done_callback(self._flights.pop)
 
     @observe("miloco.reconcile", upstream="miloco")
-    async def _fill(self, service, plan):
-        pending = _batches(self.devices, plan)
-        scheduled = time.monotonic()
+    async def _fill(self, service, plan, devices, sources, scheduled):
+        pending = _batches(devices, plan)
         scope, credential = self.binding
-        devices = self.devices
         session = self.samples
 
+        def current(did):
+            return (self.samples is session and session.get(did) is sources[did]
+                    and devices[did] == self.devices.get(did) and did not in self.blocked)
+
+        def remaining(did, keys):
+            # 排队期间的推送和主动读回都比计划新，原设备被替换时整组作废。
+            if not current(did):
+                return []
+            values = sources[did]
+            return [iid for iid in keys if iid not in values or values[iid].accepted < scheduled]
+
         # 先给短请求八个槽。后续长属性列表降至四个，且同设备最多一路。
-        secondary = asyncio.Semaphore(4)
         locks = {did: asyncio.Lock() for did in plan}
 
         async def worker(read, jobs):
             for did, iids, deferred in jobs:
-                async with locks[did], secondary if deferred else nullcontext():
+                async with locks[did], self._secondary if deferred else nullcontext():
                     # 大设备分段交付，避免上百个串行属性共用一次 HTTP 超时。
                     for offset in range(0, len(iids), 16):
-                        if not await reconcile(read, did, iids[offset:offset + 16]):
-                            break
+                        async with self._reads:
+                            if not await reconcile(read, did, iids[offset:offset + 16]):
+                                break
 
         async def reconcile(read, did, iids):
             device = devices[did]
-            values = session.get(did)
-            if self.samples is not session or values is None or device != self.devices.get(did):
-                return
-            iids = [iid for iid in iids if iid not in values or values[iid].accepted < scheduled]
+            iids = remaining(did, iids)
             if not iids:
                 return True
             started = time.monotonic()
@@ -275,15 +295,19 @@ class DisplayReadings:
                 if str(exc) == "miloco_unavailable":
                     return
                 raise
-            if self.samples.get(did) is not values or device != self.devices.get(did):
+            if not current(did):
                 return
             self.accept(device, rows, started, time.monotonic())
             return True
 
         async def backfill(read, part, *, sync):
-            before = {did: session.get(did) for did in part}
+            part = {did: due for did, keys in part.items() if (due := remaining(did, keys))}
+            if not part:
+                return
             try:
                 results = await read.batch(part, sync=sync)
+            except (httpx.TransportError, TimeoutError):
+                return
             except MilocoError as exc:
                 if str(exc) == "miloco_batch_unavailable":
                     # 组件切换期间旧端点可能消失。只有明确不支持批读才转为逐台只读。
@@ -293,7 +317,7 @@ class DisplayReadings:
                 return
             received = time.monotonic()
             for did, rows in results.items():
-                if self.samples is session and self.samples.get(did) is before[did]:
+                if current(did):
                     self.accept(devices[did], rows, scheduled, received)
 
         try:
@@ -310,10 +334,9 @@ class DisplayReadings:
                     # 全屋进入时按网关的 16 个读槽分组交付。少量增量直接读。
                     if len(plan) >= 16:
                         primary = [(did, keys) for did, keys, later in parts if not later]
-                        slots = asyncio.Semaphore(4)
 
                         async def local(chunk):
-                            async with slots:
+                            async with self._batches:
                                 await backfill(read, dict(chunk), sync=False)
 
                         for start in range(0, len(primary), 16):
@@ -324,6 +347,7 @@ class DisplayReadings:
                     group.create_task(worker(read, pending))
         except* (ValueError, OSError, httpx.HTTPError):
             if self.samples is session and self.binding == (scope, credential):
+                self._cancel_reads()
                 self.projections.clear()
                 self.samples = {}
                 self.retry_after = time.monotonic() + 5

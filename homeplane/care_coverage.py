@@ -13,6 +13,7 @@ import httpx
 
 from . import care_health
 from .embodied.care_regions import CARE_REGIONS
+from .embodied.paths import reading_configuration
 
 LOGGER = logging.getLogger(__name__)
 POLL_SECONDS = 5
@@ -223,19 +224,21 @@ class CareCoverage:
                 if not admitted():
                     self._pause_sampling()
                 else:
-                    sources = roster()
-                    try:
-                        async with asyncio.timeout(self.poll / 2):
-                            status = await read_status()
-                    except (TimeoutError, OSError, ValueError, httpx.HTTPError):
-                        status = {"owned": False, "camera_sessions": [],
-                                  "capture_enabled": getattr(service, "capture_enabled", None)}
-                    if not admitted():
-                        self._pause_sampling()
-                    elif sources and sources == roster() and isinstance(status, dict):
-                        self.observe(sources, status, at=self.clock(), tick=self.steady())
-                    else:
-                        self.previous.clear()
+                    # 仅合并本次采样内的重复解析，等待状态前后仍分别核对名单。
+                    with reading_configuration():
+                        sources = roster()
+                        try:
+                            async with asyncio.timeout(self.poll / 2):
+                                status = await read_status()
+                        except (TimeoutError, OSError, ValueError, httpx.HTTPError):
+                            status = {"owned": False, "camera_sessions": [],
+                                      "capture_enabled": getattr(service, "capture_enabled", None)}
+                        if not admitted():
+                            self._pause_sampling()
+                        elif sources and sources == roster() and isinstance(status, dict):
+                            self.observe(sources, status, at=self.clock(), tick=self.steady())
+                        else:
+                            self.previous.clear()
                 self.error = None
             except (OSError, sqlite3.Error):
                 self.previous.clear()

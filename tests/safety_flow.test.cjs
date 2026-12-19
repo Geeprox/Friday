@@ -39,7 +39,7 @@ function fixture(initial=[event('b'),event('a')]){
    data={policy,worker:{status:workerStatus,cameras:[],recording},supervision,visual_review:{available:false},sound_review:{available:false},capabilities:[],posture_review:postureReview};
    if(holdStatus)return new Promise(resolve=>heldStatus=ok=>resolve({ok,status:ok?200:503,json:async()=>structuredClone(data)}));
   }
-  else if(path==='/api/embodied/status')data={configured:true,owned:true,state:'live',safety_recording:recording};
+  else if(path==='/api/embodied/status?home=true')data={configured:true,owned:true,state:'live',safety_recording:recording};
   else data={};
   const snapshot=structuredClone(data);return{ok:true,json:async()=>snapshot};
  };
