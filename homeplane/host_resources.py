@@ -4,12 +4,44 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
-import re
-import subprocess
+from functools import cache
 import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+
+
+class _VMStats(ctypes.Structure):
+    """macOS SDK 的 vm_statistics64 到 HOST_VM_INFO64_REV1_COUNT 为止，计数单位为页。"""
+    _fields_ = [
+        ("resident_counters", ctypes.c_uint32 * 3), ("wired", ctypes.c_uint32),
+        ("paging_counters", ctypes.c_uint64 * 9),
+        ("purgeable", ctypes.c_uint32), ("speculative", ctypes.c_uint32),
+        ("swap_counters", ctypes.c_uint64 * 4),
+        ("compressor", ctypes.c_uint32), ("throttled", ctypes.c_uint32),
+        ("external", ctypes.c_uint32), ("anonymous", ctypes.c_uint32),
+        ("uncompressed", ctypes.c_uint64),
+    ]
+
+    def used(self, page_size):
+        return (max(0, self.anonymous - self.purgeable) + self.wired + self.compressor) * page_size
+
+
+@cache
+def _host_library():
+    library = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    library.mach_host_self.restype = ctypes.c_uint
+    library.host_statistics.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint)]
+    library.host_statistics64.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(_VMStats),
+                                         ctypes.POINTER(ctypes.c_uint)]
+    library.mach_port_deallocate.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    library.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                    ctypes.c_void_p, ctypes.c_size_t]
+    return library
+
+
+def _task_port(library):
+    return ctypes.c_uint.in_dll(library, 'mach_task_self_').value
 
 
 def _read_host():
@@ -20,9 +52,7 @@ def _read_host():
         return sum(ticks), ticks[3] + ticks[4], memory['MemTotal'] - memory['MemAvailable'], memory['MemTotal']
     if platform.system() != 'Darwin':
         raise OSError('resource_sampling_unavailable')
-    library = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
-    library.mach_host_self.restype = ctypes.c_uint
-    library.host_statistics.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint)]
+    library = _host_library()
     host = library.mach_host_self()
     ticks = (ctypes.c_int * 4)()
     count = ctypes.c_uint(4)
@@ -30,22 +60,19 @@ def _read_host():
         if library.host_statistics(host, 3, ticks, ctypes.byref(count)) != 0 or count.value != 4:
             raise OSError('resource_sampling_unavailable')
         unsigned = [value & 0xffffffff for value in ticks]
+        vm = _VMStats()
+        words = ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int)
+        count.value = words
+        # HOST_VM_INFO64 与 CPU 采样共享本次端口，避免每轮启动 vm_stat 子进程。
+        if library.host_statistics64(host, 4, ctypes.byref(vm), ctypes.byref(count)) or count.value != words:
+            raise OSError('resource_sampling_unavailable')
     finally:
-        library.mach_port_deallocate.argtypes = [ctypes.c_uint, ctypes.c_uint]
-        library.mach_port_deallocate(ctypes.c_uint.in_dll(library, 'mach_task_self_').value, host)
+        library.mach_port_deallocate(_task_port(library), host)
     total = ctypes.c_uint64()
     length = ctypes.c_size_t(ctypes.sizeof(total))
-    library.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
     if library.sysctlbyname(b'hw.memsize', ctypes.byref(total), ctypes.byref(length), None, 0) != 0:
         raise OSError('resource_sampling_unavailable')
-    result = subprocess.run(['/usr/bin/vm_stat'], capture_output=True, text=True, timeout=1, check=True)
-    page = re.search(r'page size of (\d+) bytes', result.stdout)
-    rows = {name.strip(): int(value) for name, value in re.findall(r'^([^:\n]+):\s+(\d+)\.', result.stdout, re.M)}
-    if page is None or not {'Anonymous pages', 'Pages purgeable', 'Pages wired down', 'Pages occupied by compressor'} <= rows.keys():
-        raise OSError('resource_sampling_unavailable')
-    used = (max(0, rows['Anonymous pages'] - rows['Pages purgeable']) + rows['Pages wired down']
-            + rows['Pages occupied by compressor']) * int(page[1])
-    return sum(unsigned), unsigned[2], used, total.value
+    return sum(unsigned), unsigned[2], vm.used(os.sysconf("SC_PAGE_SIZE")), total.value
 
 
 class HostResources:
@@ -74,7 +101,7 @@ class HostResources:
                         cpu = round((elapsed - waiting) * 100 / elapsed, 1)
                 self.previous = (ticks, idle)
                 available = True
-            except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+            except (OSError, ValueError, KeyError, IndexError):
                 self.previous = None
                 used, total = None, None
             self.sampled = now

@@ -187,7 +187,7 @@ class HomeExperience:
                 cleaned.append(row)
             updated['rooms'] = cleaned
         if edit.recording_names is not None:
-            from .recordings import FOLDER
+            from .recording_index import FOLDER
             if len(edit.recording_names) > 8 or any(not FOLDER.fullmatch(k) or not isinstance(v,str) or not 1 <= len(v) <= 64 for k,v in edit.recording_names.items()):
                 raise ValueError('invalid_recording_name')
             updated['recording_names'] = edit.recording_names
@@ -223,11 +223,13 @@ class HomeExperience:
 
     def _frames(self, result, epoch):
         # 只记一版摘要。单次读取的多个窗口各自选择完整结果或差量，慢窗口不会错套补丁。
+        layout = result.pop("_view_layout")
         devices = result.pop("devices")
         rows = [_json_bytes(d) for d in devices]
         stamps = [sha256(row).digest() for row in rows]
         head = {k: result.pop(k) for k in ("generated_at", "display_revision")}
-        identity = epoch, tuple(d["id"] for d in devices), sha256(_json_bytes(result)).digest()
+        identity = (epoch, tuple(d["id"] for d in devices), sha256(_json_bytes(result)).digest(),
+                    sha256(layout).digest())
         base = delta = None
         token = uuid4().hex
         if self._baseline and self._baseline[0] == identity:
@@ -240,9 +242,9 @@ class HomeExperience:
         full = _json_bytes(dict(**head, **result, display_token=token))[:-1] + (
             b',"devices":[' + b','.join(rows) + b']}')
         self._baseline = identity, token, stamps
-        return full, base, delta
+        return full, base, delta, layout
 
-    async def display_bytes(self, *, passive, known=None):
+    async def display_bytes(self, *, passive, known=None, with_layout=False):
         """只共用同一实例正在进行的后台展示读取。主动刷新和写后核验始终独立。"""
         if not passive:
             return await self._encode_overview()
@@ -255,8 +257,12 @@ class HomeExperience:
                 self._viewers = 0
             self._viewers += 1
             try:
-                full, base, delta = await asyncio.shield(task)
-                return delta if base and base == known else full
+                full, base, delta, layout = await asyncio.shield(task)
+                if base and base == known:
+                    return delta
+                if with_layout and layout is not None:
+                    return full[:-1] + b',"layout":' + layout + b'}'
+                return full
             finally:
                 if task is self._display_read:
                     self._viewers -= 1
@@ -281,7 +287,7 @@ class HomeExperience:
                     raise ValueError("miloco_scope_changed")
                 return self._frames(result, adapter.display.epoch)
             payload = _json_bytes(result)
-            return (payload, None, None) if frames else payload
+            return (payload, None, None, None) if frames else payload
 
     async def overview(self, *, live=False, automation=False):
         adapter = self.core.adapter
@@ -513,6 +519,11 @@ class HomeExperience:
             layout=LayoutStore(PRIVATE/'home-layout.json').current()
         except (OSError,ValueError):
             layout=None
+        if live and not automation:
+            # 房间投影与传给首页的图纸必须属于同一份已校验文档，不能在第二次请求中混入另一版。
+            if layout and layout.source.get('miloco_scope') not in (None, scope):
+                layout = None
+            live_fields['_view_layout'] = layout.model_dump_json().encode() if layout else b'null'
         try:
             membership=home_spatial.load(PRIVATE/'home-room-membership.json',layout)
         except (OSError,ValueError):
@@ -704,7 +715,8 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         if passive and request.headers.get('x-friday-view') == 'automations':
             payload = await owner._encode_overview(passive=True, automation=True)
         else:
-            payload = await owner.display_bytes(passive=passive, known=request.headers.get("x-friday-base"))
+            payload = await owner.display_bytes(passive=passive, known=request.headers.get("x-friday-base"),
+                                                with_layout=request.headers.get("x-friday-view") == "home")
         return Response(payload, media_type='application/json', headers={'Cache-Control': 'no-store'})
 
     @router.post('/preferences')

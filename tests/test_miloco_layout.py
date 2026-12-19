@@ -139,3 +139,51 @@ async def test_miloco_overview_never_consults_legacy_aliases(tmp_path, monkeypat
         assert any(item['id'].startswith('miloco:') for item in report['devices'])
     finally:
         house.close()
+
+
+@pytest.mark.asyncio
+async def test_passive_home_layout_is_atomic_and_not_sent_to_other_subscribers(tmp_path, monkeypatch):
+    import asyncio
+
+    private = tmp_path / 'private'
+    private.mkdir()
+    monkeypatch.setattr(paths, 'PRIVATE', private)
+    house = House(tmp_path, 'light', [(prop('on', 'bool'), False)])
+    owner = house.app.state.home_experience
+    monkeypatch.setattr(house.home_adapter.display, "refresh", lambda *args, **kwargs: None)
+    try:
+        floor = layout()
+        path = private / 'home-layout.json'
+        floor.source['miloco_scope'] = (await house.devices.catalog())['scope']
+        path.write_text(floor.model_dump_json())
+        origin = 'http://127.0.0.1:8740'
+        async with httpx.AsyncClient(base_url=origin, transport=httpx.ASGITransport(house.app)) as client:
+            async def fetch(view='home', base=None):
+                headers = {'X-Friday-View': view, 'X-Friday-Refresh': 'passive'}
+                if base:
+                    headers['X-Friday-Base'] = base
+                resp = await client.get('/api/home/overview', headers=headers)
+                assert resp.status_code == 200 and resp.headers['Cache-Control'] == 'no-store'
+                return resp.json()
+
+            home, devices = await asyncio.gather(fetch(), fetch('devices'))
+            assert home['layout'] == floor.model_dump(mode='json')
+            assert 'layout' not in devices and '_view_layout' not in devices
+            latest = await fetch()
+            delta = await fetch(base=latest['display_token'])
+            assert 'layout' not in delta and not delta['changed']
+            # 同一修订号的文件被外部替换，不能靠修订号复用上次空间图。
+            floor.rooms[0].name = '合成新房间'
+            path.write_text(floor.model_dump_json())
+            moved = await fetch(base=delta['display_token'])
+            assert 'display_base' not in moved and moved['layout']['rooms'][0]['name'] == '合成新房间'
+            house.home = 'unrelated'
+            switched = await fetch(base=moved['display_token'])
+            assert switched['layout'] is None and '合成新房间' not in switched['rooms']
+            assert 'display_base' not in switched
+            path.write_text('invalid')
+            assert (await fetch())['layout'] is None
+    finally:
+        await owner.close()
+        await house.home_adapter.close()
+        house.close()

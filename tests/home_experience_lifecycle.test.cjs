@@ -188,15 +188,18 @@ test('合并展示通知，切到后台和退出时关闭订阅，旧事件不�
  f.reads[0].resolve({...f.overview('on',1),display_revision:'a'});await settle();
  const stream=streams[0];
  stream.onmessage({data:'a'});assert.equal(callback,null);
- stream.onmessage({data:'b'});stream.onmessage({data:'c'});
+ f.tick();
+ f.reads[1].resolve({...f.overview('on',2),display_revision:'b'});await settle();
+ assert.equal(callback,null);
+ stream.onmessage({data:'c'});stream.onmessage({data:'d'});stream.onmessage({data:'b'});
  const run=callback;callback=null;run();
- assert.equal(f.reads.length,2);
- f.reads[1].resolve({...f.overview('off',2),display_revision:'c'});await settle();
+ assert.equal(f.reads.length,3);
+ f.reads[2].resolve({...f.overview('off',3),display_revision:'d'});await settle();
  assert.equal(callback,null);
  f.context.document.hidden=true;f.context.document.visibilitychange();
- assert.equal(stream.closed,true);stream.onmessage({data:'d'});assert.equal(callback,null);
+ assert.equal(stream.closed,true);stream.onmessage({data:'e'});assert.equal(callback,null);
  f.context.document.hidden=false;f.context.document.visibilitychange();
- f.reads[2].resolve({...f.overview('on',3),display_revision:'e'});await settle();
+ f.reads[3].resolve({...f.overview('on',4),display_revision:'f'});await settle();
  assert.equal(streams.length,2);f.dispose();assert.equal(streams[1].closed,true);
 });
 
@@ -271,4 +274,29 @@ test('回看刷新和离开页面会取消旧的录像列表请求',async()=>{
  assert.equal(pending[1].url,'/api/home/recordings?refresh=true&camera=cam_0000000000');
  view.dispose();await refresh;
  assert.equal(pending[1].signal.aborted,true);
+});
+
+
+test('首页沿用同一份户型，跨页交接先重新确认，户型删除立即生效',async()=>{
+ const f=fixture();
+ const request=f.context.api;
+ let layouts=0;
+ f.context.api=(...args)=>{if(args[0]==='/api/home/layout')layouts++;return request(...args);};
+ const full={...f.overview('on',1),simulated:false,display_token:'known',layout:{rooms:[],revision:5}};
+ const first=f.load(true);
+ assert.equal(f.reads.at(-1).headers['X-Friday-View'],'home');
+ f.reads.at(-1).resolve(full);await first;
+ const second=f.context.load(false,true);
+ f.reads.at(-1).resolve({display_base:'known',display_token:'next',generated_at:2,changed:[]});
+ await second;assert.equal(f.context.data.layout,full.layout);assert.equal(layouts,0);
+ const blank=f.context.load(false,true);
+ f.reads.at(-1).resolve({...full,display_token:'blank',layout:null});
+ await blank;assert.equal(f.context.data.layout,null);assert.equal(layouts,0);f.dispose();
+
+ const again=fixture();
+ again.context.handoff={data:full,layout:full.layout,receivedAt:0};
+ const returned=again.load(true);
+ assert.equal(again.reads.at(-1).headers['X-Friday-Base'],undefined);
+ again.reads.at(-1).resolve({...full,display_token:'other',layout:null});
+ await returned;assert.equal(again.context.data.layout,null);again.dispose();
 });

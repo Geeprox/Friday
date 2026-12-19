@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from homeplane.home_experience import HomeExperience,Preferences,create_router,room_name
-from homeplane.recordings import Recordings,listing
+from homeplane.recording_index import listing
+from homeplane.recordings import Recordings
 from homeplane.embodied.interaction import Configuration,Binding,InteractionEngine,save
 from fastapi import FastAPI
 from test_homeplane_device_controls import rig
@@ -187,7 +188,9 @@ def test_nas_worker_imports_from_owned_source_outside_repository(tmp_path):
     command=module_command('homeplane.settings','--scan-nas',str(root))
     result=subprocess.run(command,cwd=tmp_path,env={'PATH':os.defpath},capture_output=True,text=True,timeout=10)
     assert result.returncode==0 and json.loads(result.stdout)['readable']is True
-    result=subprocess.run(module_command('homeplane.recordings'),input=json.dumps({'root':str(root)}),cwd=tmp_path,env={'PATH':os.defpath},capture_output=True,text=True,timeout=10)
+    listing_command = module_command('homeplane.recording_index')
+    assert '-S' in listing_command
+    result=subprocess.run(listing_command,input=json.dumps({'root':str(root)}),cwd=tmp_path,env={'PATH':os.defpath},capture_output=True,text=True,timeout=10)
     assert result.returncode==0 and json.loads(result.stdout)['files']==[]
 
 

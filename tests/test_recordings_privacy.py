@@ -1,5 +1,6 @@
 """Production recording routes over generated media; no household NAS or footage."""
 
+import asyncio
 import hashlib
 import shutil
 import subprocess
@@ -246,7 +247,7 @@ def test_installed_gui_path_can_prepare_existing_recording(session,monkeypatch):
 
 
 def test_listing_merges_folders_and_never_opens_or_follows_media(tmp_path, monkeypatch):
-    from homeplane import recordings
+    from homeplane import recording_index as recordings
     from homeplane.archive_worker import signature
 
     root = tmp_path.resolve()
@@ -283,7 +284,7 @@ def test_listing_merges_folders_and_never_opens_or_follows_media(tmp_path, monke
 def test_listing_work_budget_is_shared_by_all_directories(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from types import SimpleNamespace
-    from homeplane import recordings
+    from homeplane import recording_index as recordings
 
     for n in range(4):
         (tmp_path / f'XiaomiCamera_{n:02d}_AABBCCDDEE{n:02d}').mkdir()
@@ -305,7 +306,7 @@ def test_listing_work_budget_is_shared_by_all_directories(tmp_path, monkeypatch)
 
 
 def test_recording_index_rechecks_each_directory_and_file_and_expires(tmp_path):
-    from homeplane import recordings
+    from homeplane import recording_index as recordings
 
     root = tmp_path.resolve()
     index = {}
@@ -372,3 +373,40 @@ def test_listing_worker_index_stays_private_and_manual_refresh_ignores_it(sessio
     app.state.archive._root = changed_root
     moved = client.get('/api/home/recordings').json()
     assert moved['connected'] and [row['recorded_start'] for row in moved['files']] == ['20261103000000']
+
+
+@pytest.mark.parametrize("case", ["filter", "refresh", "root", "family"])
+def test_cancelled_list_does_not_extend_or_leak_previous_index(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from homeplane.recordings import Recordings
+
+    async def run():
+        archive = SimpleNamespace(context=lambda: {"fingerprint": "current"},
+                                  _root=AsyncMock(return_value="nas"), _check=Mock())
+        owner = Recordings(archive, directory=tmp_path)
+        owner._index_scope = ("old" if case == "family" else "current", "old" if case == "root" else "nas")
+        old = owner._directory_index = {"folder": {}}
+        timer = owner._index_expiry = asyncio.get_running_loop().call_later(60, owner._forget_index)
+        started = asyncio.Event()
+
+        async def wait_for_cancel(request):
+            started.set()
+            await asyncio.Future()
+
+        process = SimpleNamespace(returncode=None, communicate=wait_for_cancel, kill=Mock(), wait=AsyncMock())
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+        load = asyncio.create_task(owner.browse(date="20261219", refresh=case == "refresh"))
+        await asyncio.wait_for(started.wait(), 2)
+        load.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await load
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+        if case == "filter":
+            assert owner._directory_index is old and owner._index_expiry is timer and not timer.cancelled()
+        else:
+            assert not owner._directory_index and owner._index_expiry is None and timer.cancelled()
+        owner._forget_index()
+
+    asyncio.run(run())

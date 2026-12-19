@@ -90,7 +90,7 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
   try{const id=sessionStorage.getItem('Friday.cameraFocus');sessionStorage.removeItem('Friday.cameraFocus');const d=data.devices.find(d=>d.kind==='camera'&&d.id===id);if(d)inspect(d);}catch(_){}
  }
  // 只在本窗口的首页与设备页间交接最近一次成功的展示。切页不延长有效期。
- let receivedAt=null,navigationLayout=null;
+ let receivedAt=null,navigationLayout=null,layoutSource=null;
  let updates=null,unseen=null,followUp=null;
  function stopUpdates(){
   updates?.close();updates=null;unseen=null;
@@ -102,7 +102,8 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
   if(!updates&&data?.display_revision&&typeof EventSource==='function'){
    const stream=updates=new EventSource('/api/home/updates');
    stream.onmessage=event=>{
-    if(stream!==updates)return;
+    // 重连可能重放当前版本，不能覆盖已排队的新通知或在下次轮询后触发回读。
+    if(stream!==updates||event.data===data?.display_revision)return;
     unseen=event.data;
     syncUpdates();
    };
@@ -159,11 +160,15 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
    }
    if(initial&&['Home','Devices','Cameras','Interaction','Activity'].includes(page))passive=true;
    const headers={'X-Friday-Refresh':'passive'};
-   const base=passive&&hasDrawn&&receivedAt!==null&&data?.display_token;
+   const home=page==='Home';
+   if(home)headers['X-Friday-View']='home';
+   // 从设备页交接的旧图只用于首次绘制，必须收到首页自己的目录才能接收后续差量。
+   const base=passive&&hasDrawn&&receivedAt!==null&&(!home||layoutSource)&&data?.display_token;
    if(base)headers['X-Friday-Base']=base;
-   const [reply,layout]=await Promise.all([
+   const readLayout=()=>api('/api/home/layout',undefined,options).catch(()=>null);
+   const [reply,manualLayout]=await Promise.all([
     api('/api/home/overview',undefined,passive?{...options,headers}:options),
-    page==='Home'?api('/api/home/layout',undefined,options).catch(()=>null):null,
+    home&&!passive?readLayout():null,
    ]);
    if(!alive||version!==loadVersion)return;
    let next=reply;
@@ -173,7 +178,14 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
     next={...data,generated_at:reply.generated_at,display_revision:reply.display_revision,
      display_token:reply.display_token,devices:data.devices.map(d=>changed.get(d.id)??d)};
    }
-   const layoutChanged=hasDrawn&&(page==='Cameras'&&JSON.stringify(data?.paused_cameras)!==JSON.stringify(next.paused_cameras)||data?.connected!==next.connected||data?.simulated!==next.simulated||data?.layout_scope!==next.layout_scope||data?.layout?.revision!==layout?.revision);
+   const embedded=home&&('layout' in reply||!!reply.display_base&&layoutSource==='inline');
+   let layout=manualLayout;
+   if(home&&passive)layout=embedded?next.layout:await readLayout();
+   if(!alive||version!==loadVersion)return;
+   if(layout?.source?.miloco_scope&&layout.source.miloco_scope!==next.layout_scope)layout=null;
+   layoutSource=home&&reply.display_token?(embedded?'inline':'legacy'):null;
+   const layoutChanged=hasDrawn&&(page==='Cameras'&&JSON.stringify(data?.paused_cameras)!==JSON.stringify(next.paused_cameras)||data?.connected!==next.connected||data?.simulated!==next.simulated||data?.layout_scope!==next.layout_scope||data?.layout?.revision!==layout?.revision||
+    home&&!reply.display_base&&JSON.stringify(data?.layout)!==JSON.stringify(layout));
    if(layoutChanged){spatialDevice=null;spatialRoom=null;spatialRoomId=null;selected=null;requestedPositions.clear();}
    if(next.simulated===true&&entityLabel&&roomName){
     for(const d of next.devices){
