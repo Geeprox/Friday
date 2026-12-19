@@ -60,12 +60,13 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
   function recordingState(icon,title,description,...actions){
     return append(element('section',null,{class:'recording-state',role:'status'}),element('span',null,{class:'icon icon-'+icon,'aria-hidden':'true'}),element('h2',title),element('p',description),append(element('div',null,{class:'recording-state-actions'}),...actions.filter(Boolean)));
   }
-  async function load(){
+  async function load(refresh=false){
     stop();const version=++listingGeneration;
     listingRequest?.abort();
     const controller=listingRequest=new AbortController();
     recordingsRoot.replaceChildren(element('p','正在读取录像…',{class:'recording-loading',role:'status'}));
     const query=new URLSearchParams();
+    if(refresh)query.set('refresh','true');
     if(camera)query.set('camera',camera);
     else if(folderValue)query.set('folder',folderValue);
     if(dateValue)query.set('date',dateValue.replaceAll('-',''));
@@ -104,7 +105,7 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
       date.addEventListener('change',()=>{dateValue=date.value;void load();});
       header.append(date);
       if(dateValue)header.append(button('最新录像',()=>{dateValue='';void load();}));
-      header.append(button('刷新录像',()=>void load()));
+      header.append(button('刷新录像',()=>void load(true)));
       const list=element('div',null,{class:'recording-list'});
       const player=element('section',null,{class:'recording-player','aria-label':'隐私录像播放器',tabindex:'-1',hidden:''});
       const layout=append(element('div',null,{class:'recording-layout','data-playback':'idle'}),list,player);
@@ -243,5 +244,5 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
   }
   contextTimer=setInterval(checkSource,15000);
   void load();
-  return {refresh(){evidence?.refresh();return plan?checkSource():request?undefined:load();},dispose(){alive=false;listingGeneration++;listingRequest?.abort();stop();clearInterval(contextTimer);evidence?.dispose();clearEvidence();shell.remove();}};
+  return {refresh(){evidence?.refresh();return plan?checkSource():request?undefined:load(true);},dispose(){alive=false;listingGeneration++;listingRequest?.abort();stop();clearInterval(contextTimer);evidence?.dispose();clearEvidence();shell.remove();}};
 }

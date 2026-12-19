@@ -268,6 +268,7 @@ test('回看刷新和离开页面会取消旧的录像列表请求',async()=>{
  const refresh=view.refresh();
  assert.equal(pending[0].signal.aborted,true);
  assert.equal(pending[1].signal.aborted,false);
+ assert.equal(pending[1].url,'/api/home/recordings?refresh=true&camera=cam_0000000000');
  view.dispose();await refresh;
  assert.equal(pending[1].signal.aborted,true);
 });

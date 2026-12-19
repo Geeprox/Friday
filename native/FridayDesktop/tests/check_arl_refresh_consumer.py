@@ -81,7 +81,6 @@ class RefreshChecks(fixture.LocalConsumerChecks):
             self.assertEqual(current['metadata_refresh_source'],'local_worker')
             self.assertTrue(current['metadata_refresh_pending'])
         self.assertEqual(self.peer.calls,1,'Busy status must not queue or call the SDK')
-        self.wrapper.arl=await backend.arl_status(self.runtime)
         native=(await self.client.get('/desktop/status')).json()['arl']
         self.assertTrue(native['ready']);self.assertTrue(native['refreshPending'])
         self.assertEqual(native['refreshSource'],'local_worker')

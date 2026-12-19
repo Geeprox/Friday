@@ -36,8 +36,8 @@ enum FridayPaths {
 @MainActor
 struct DesktopClient {
     static var pending: [CheckedContinuation<DesktopStatus, Error>] = []
-    func request(_ path: String) async throws -> DesktopStatus {
-        precondition(path == "desktop/status")
+    func request(_ path: String, includeARL: Bool) async throws -> DesktopStatus {
+        precondition(path == "desktop/status" && !includeARL)
         return try await withCheckedThrowingContinuation { Self.pending.append($0) }
     }
 }
@@ -72,6 +72,20 @@ struct NativeStateConsumerProbe {
         DesktopClient.pending.removeFirst().resume(returning: report("not_connected"))
         await start.value
         precondition(service.phase == .running && service.status?.homeReadable == false)
+
+        service.setVisible(true)
+        await waiting(1)
+        service.setVisible(true)
+        service.setVisible(false)
+        DesktopClient.pending.removeFirst().resume(returning: report())
+        try? await Task.sleep(nanoseconds: 3_200_000_000)
+        precondition(DesktopClient.pending.isEmpty && service.status?.homeReadable == false)
+        service.setVisible(true)
+        await waiting(1)
+        DesktopClient.pending.removeFirst().resume(returning: report())
+        for _ in 0..<4000 where service.status?.homeReadable != true { await Task.yield() }
+        precondition(service.status?.homeReadable == true)
+        service.setVisible(false)
 
         let old = Task { await service.refresh() }
         await waiting(1)

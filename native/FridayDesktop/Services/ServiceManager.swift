@@ -14,6 +14,7 @@ final class ServiceManager: ObservableObject {
     private var lifecycleRevision: UInt64 = 0
     private var statusRevision: UInt64 = 0
     private var refreshTask: Task<Void, Never>?
+    private var visible = false
     private let client = DesktopClient()
     private let logger = Logger(subsystem: "com.friday.home.desktop", category: "lifecycle")
     private(set) var servicePID: Int32?
@@ -58,7 +59,7 @@ final class ServiceManager: ObservableObject {
             UserDefaults.standard.set(false, forKey: "householdServicePaused")
             for _ in 0..<80 {
                 guard lifecycleRevision == lifecycle else { return }
-                let received = try? await client.request("desktop/status")
+                let received = try? await client.request("desktop/status", includeARL: CommandLine.arguments.contains("--self-check"))
                 guard lifecycleRevision == lifecycle else { return }
                 if let report = received, owned(report) {
                     servicePID = report.pid
@@ -66,13 +67,7 @@ final class ServiceManager: ObservableObject {
                     statusReadAvailable = true
                     phase = .running
                     logger.notice("stage=start result=ok")
-                    refreshTask = Task { [weak self] in
-                        while !Task.isCancelled {
-                            try? await Task.sleep(nanoseconds: 3_000_000_000)
-                            guard !Task.isCancelled, let self else { return }
-                            await self.refresh()
-                        }
-                    }
+                    scheduleRefresh(immediate: false)
                     return
                 }
                 try await Task.sleep(nanoseconds: 150_000_000)
@@ -87,19 +82,40 @@ final class ServiceManager: ObservableObject {
         }
     }
 
+    // 只暂停展示请求。常驻家庭服务、授权恢复和事件订阅由后台持有。
+    func setVisible(_ value: Bool) {
+        guard value != visible else { return }
+        visible = value
+        scheduleRefresh(immediate: true)
+    }
+
+    private func scheduleRefresh(immediate: Bool) {
+        refreshTask?.cancel()
+        refreshTask = nil
+        guard visible, phase == .running else { return }
+        refreshTask = Task { [weak self] in
+            if immediate && !Task.isCancelled { await self?.refresh() }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                await self.refresh()
+            }
+        }
+    }
+
     func refresh() async {
         guard phase == .running else { return }
         let lifecycle = lifecycleRevision
         statusRevision &+= 1
         let request = statusRevision
-        let report = try? await client.request("desktop/status")
-        guard lifecycle == lifecycleRevision, request == statusRevision else { return }
+        let report = try? await client.request("desktop/status", includeARL: false)
+        guard !Task.isCancelled, lifecycle == lifecycleRevision, request == statusRevision else { return }
         if let report, owned(report) {
             servicePID = report.pid
-            status = report
-            statusReadAvailable = true
-            message = nil
-        } else {
+            if status != report { status = report }
+            if !statusReadAvailable { statusReadAvailable = true }
+            if message != nil { message = nil }
+        } else if statusReadAvailable {
             statusReadAvailable = false
             message = "家庭服务正在恢复连接。"
         }

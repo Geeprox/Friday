@@ -258,14 +258,12 @@ class DesktopService:
         self.entity_count = 0
         self.gate = asyncio.Lock()
         self.arl_runtime = arl_runtime()
-        self.arl_task = None
         self.home_task = None
         self.persistent = False
-        self.arl = {'status': 'not_checked', 'sdkVersion': '0.1.1', 'ready': False, 'inferenceAttempted': False}
         self.ktv_owner = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
         self.ktv_owner.include_router(ktv_owner_router())
         self.metadata = FastAPI()
-        self.metadata.add_api_route('/desktop/status', self.status, methods=['GET'])
+        self.metadata.add_api_route('/desktop/status', self.desktop_status, methods=['GET'])
         self.metadata.add_api_route('/desktop/capabilities', self.capabilities, methods=['GET'])
         self.metadata.add_api_route('/desktop/connect', self.connect, methods=['POST'])
         self.metadata.add_api_route('/desktop/disconnect', self.disconnect, methods=['POST'])
@@ -416,7 +414,12 @@ class DesktopService:
             return 'miloco_configuration_or_protocol_error'
         return None
 
-    async def status(self):
+    async def desktop_status(self, include_arl: bool = True):
+        # 仅连接详情页需要 SDK 概览。宿主检测与家庭重连不等可选服务。
+        report = await arl_status(self.arl_runtime) if include_arl else None
+        return await self.status(report)
+
+    async def status(self, arl=None):
         facts = connection_configuration()
         observed_failure = self.connection_failure()
         connection = 'failed' if observed_failure else self.connection
@@ -433,14 +436,9 @@ class DesktopService:
                 'homeReadable': self.inner is not None and not observed_failure and self.connection == 'connected',
                 'providerReads': self.provider_reads,
                 'entityCount': self.entity_count, 'deviceWrites': 'scoped' if self.adapter and self.adapter.grants() else 'disabled',
-                'arl': self.arl, 'simulated': False, 'pid': os.getpid(),
+                'arl': arl or {'status': 'not_checked', 'ready': False, 'inferenceAttempted': False},
+                'simulated': False, 'pid': os.getpid(),
                 'lifetime': 'persistent' if self.persistent else 'parent'}
-
-    @observe('desktop.arl', upstream='arl')
-    async def refresh_arl(self):
-        while True:
-            await asyncio.sleep(3)
-            self.arl = await arl_status(self.arl_runtime)
 
     @observe('desktop.connect', upstream='miloco')
     async def connect(self):
@@ -466,6 +464,9 @@ class DesktopService:
                     if (self.binding and self.binding[1] == 'login_required' or
                             self.failure in {'miloco_authorization_required', 'miloco_invalid_credentials'}):
                         delay = 15
+                # SDK 自己维护已注册会话的心跳。首次创建失败时仍随家庭恢复周期重试。
+                if isinstance(self.arl_runtime, ARLRuntime) and self.arl_runtime.application.session is None:
+                    await self.arl_runtime.start_application()
             except Exception:
                 self.runtime_log.record('desktop.health', 'result', result='unavailable', code='service_unavailable')
             await asyncio.sleep(delay)
@@ -807,8 +808,6 @@ class DesktopService:
                 if event['type'] == 'lifespan.startup':
                     if callable(getattr(self.arl_runtime, 'start_application', None)):
                         await self.arl_runtime.start_application()
-                    self.arl = await arl_status(self.arl_runtime)
-                    self.arl_task = asyncio.create_task(self.refresh_arl())
                     if self.persistent:
                         self.home_task = asyncio.create_task(self.restore_home())
                     await send({'type': 'lifespan.startup.complete'})
@@ -816,12 +815,6 @@ class DesktopService:
                     if self.home_task:
                         self.home_task.cancel()
                         await asyncio.gather(self.home_task, return_exceptions=True)
-                    if self.arl_task:
-                        self.arl_task.cancel()
-                        try:
-                            await self.arl_task
-                        except asyncio.CancelledError:
-                            pass
                     await self.close()
                     if callable(getattr(self.arl_runtime, 'close', None)):
                         await self.arl_runtime.close()

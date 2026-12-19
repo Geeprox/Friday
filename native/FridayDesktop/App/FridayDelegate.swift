@@ -23,11 +23,17 @@ final class FridayDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        ServiceManager.shared.setVisible(NSApp.occlusionState.contains(.visible))
         Task {
             await ServiceManager.shared.start()
             if CommandLine.arguments.contains("--self-check") { await self.selfCheck() }
         }
     }
+    func applicationDidChangeOcclusionState(_ notification: Notification) {
+        guard !FridayVisualPreview.active else { return }
+        ServiceManager.shared.setVisible(NSApp.occlusionState.contains(.visible))
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { FridayVisualPreview.active }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if !hasVisibleWindows { NSApp.windows.first?.makeKeyAndOrderFront(nil) }

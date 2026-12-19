@@ -284,11 +284,13 @@ class HomeExperience:
 
         # 本地状态读取期间可能发生订阅重连。展示目录与授权留到最后核验，之后同步生成响应。
         camera_sessions = {}
-        capture_enabled = True
+        capture_enabled = getattr(self.embodied, "capture_enabled", True)
         status = getattr(self.embodied, "coverage_status", None) or getattr(self.embodied, "status", None)
-        if callable(status) and self.embodied.cameras():
+        if not automation and callable(status) and self.embodied.cameras():
             try:
-                report = await status()
+                # 被动展示的感知标签超时后保留未知。编辑能力目录无需读取镜头运行状态。
+                async with asyncio.timeout(0.4 if live else None):
+                    report = await status()
                 camera_sessions = {r["camera"]: "recovering" if r.get("recognition") == "recovering"
                                    else r.get("state", "unknown") for r in report.get("camera_sessions", [])}
                 capture_enabled = report.get("capture_enabled", True)
@@ -758,12 +760,12 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
             raise HTTPException(409,detail='household_mode_unavailable') from None
 
     @router.get('/recordings')
-    async def recordings(request:Request,folder:str|None=None,date:str|None=None,
+    async def recordings(request:Request,folder:str|None=None,date:str|None=None,refresh:bool=False,
                          camera:str|None=Query(default=None,pattern=r'^cam_[a-f0-9]{10}$')):
         if folder is not None and camera is not None:
             raise HTTPException(422, detail='invalid_recording_camera_filter')
         try:
-            result=await prepare_for_viewer(request, lambda: owner.recordings.browse(folder,date,camera=camera))
+            result=await prepare_for_viewer(request, lambda: owner.recordings.browse(folder,date,camera=camera,refresh=refresh))
             return dict(**result,names=owner.preferences['recording_names'])
         except (ValueError,OSError,TimeoutError)as exc:
             code='recordings_temporarily_unavailable'

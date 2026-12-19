@@ -46,6 +46,8 @@ class PeopleCatalog:
         self.connection = connection
         self._lock = threading.RLock()
         self._cluster_factory = _cluster_factory
+        self._identity_version = None
+        self._identity_rows = ()
         with connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS people_state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"
@@ -79,19 +81,35 @@ class PeopleCatalog:
             raise PeopleError("people_schema_unavailable")
         return state
 
-    def _page(self, state):
+    @staticmethod
+    def _people(state):
         counts = {}
         for cluster in state["clusters"]:
             if cluster["person_id"]:
                 counts[cluster["person_id"]] = counts.get(cluster["person_id"], 0) + len(
                     cluster["sample_ids"]
                 )
+        return [
+            Person(**person, sample_count=counts.get(pid, 0))
+            for pid, person in sorted(state["people"].items())
+        ]
+
+    @serialized
+    def identity_people(self):
+        # 本连接写入由 total_changes 捕获，其他进程提交由 data_version 捕获。
+        # 事务内不缓存，回滚后也不能复用未提交内容。
+        if self.connection.in_transaction:
+            return self._people(self._read())
+        version = (self.connection.total_changes, self.connection.execute("PRAGMA data_version").fetchone()[0])
+        if self._identity_version != version:
+            self._identity_rows = self._people(self._read())
+            self._identity_version = version
+        return [person.model_copy() for person in self._identity_rows]
+
+    def _page(self, state):
         return PeoplePage(
             revision=state["revision"],
-            people=[
-                Person(**person, sample_count=counts.get(pid, 0))
-                for pid, person in sorted(state["people"].items())
-            ],
+            people=self._people(state),
             clusters=[Cluster(**value) for value in state["clusters"]],
             samples=[Sample(**value) for _, value in sorted(state["samples"].items())],
             voice_links=[VoiceLink(**value) for _, value in sorted(state["voice_links"].items())],

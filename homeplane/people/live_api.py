@@ -125,7 +125,7 @@ def create_router(catalog, service):
 
     @router.get('/{person_id}/portrait')
     async def portrait(person_id: str):
-        if not any(p.person_id==person_id and p.name and not p.merged_into for p in catalog.page().people):
+        if not any(p.person_id==person_id and p.name and not p.merged_into for p in catalog.identity_people()):
             raise HTTPException(404)
         db=store()
         try:photo=db.portrait(person_id)

@@ -156,7 +156,7 @@ class HouseholdInfrastructure:
                 await self.service.ensure_background(interaction=self.policy.interaction,
                     open_privacy=False)
                 if self.people is not None:
-                    await self.service.sync_people(self.people.page().people)
+                    await self.service.sync_people(self.people.identity_people())
                 self.failure, self.failures, self.retry_at = None, 0, 0
                 self.advice_incident = None
                 self.advice_state = None

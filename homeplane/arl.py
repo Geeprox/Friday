@@ -151,6 +151,14 @@ def safe_code(exc):
     return code if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum() and len(code) < 80 else "runtime_error"
 
 
+@dataclass
+class _OverviewRead:
+    generation: int
+    timeout: float
+    task: asyncio.Task
+    readers: int = 0
+
+
 class ARLRuntime:
     def __init__(self, home: Callable[[], Path] | None = None, *, client_factory=sdk_client,
                  settings_client_factory=sdk_settings_client, state_directory=None, application_factory=None):
@@ -160,6 +168,8 @@ class ARLRuntime:
         # SDK calls can outlive asyncio cancellation until their bounded socket timeout.
         # Keep the gate held in the worker until it finishes: no accumulating backlog.
         self._busy = threading.Lock()
+        self._overview_gate = threading.Lock()
+        self._overview: _OverviewRead | None = None
         # Public metadata only, never identity, grants or model results.
         self._status_cache = None
         self._status_cache_home = None
@@ -200,10 +210,12 @@ class ARLRuntime:
 
 
     @observe('arl.worker', upstream='arl')
-    async def _bounded(self, operation, timeout):
+    async def _bounded(self, operation, timeout, *, overview=False):
         if not math.isfinite(timeout) or not 0 < timeout <= 30:
             raise ARLError("invalid_timeout")
-        if not self._busy.acquire(blocking=False):
+        # 只读设置客户端与任务客户端独立。已发出的慢查询不阻拦新任务。
+        gate = self._overview_gate if overview else self._busy
+        if not gate.acquire(blocking=False):
             raise _LocalWorkerBusy("runtime_busy")
         stop = threading.Event()
         def run():
@@ -215,7 +227,7 @@ class ARLRuntime:
             except Exception as exc:
                 raise ARLError(safe_code(exc)) from None
             finally:
-                self._busy.release()
+                gate.release()
         task = asyncio.create_task(asyncio.to_thread(run))
         # Drain late exceptions; late results never reach a caller or trigger an action.
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
@@ -227,6 +239,27 @@ class ARLRuntime:
         except asyncio.CancelledError:
             stop.set()
             raise
+
+    async def _read_overview(self, probe, generation, timeout):
+        read = self._overview
+        if read is None or read.task.done() or (read.generation, read.timeout) != (generation, timeout):
+            # 任务占用时沿用明确标注的上次结果。其他配置或预算不能加入现有查询。
+            if self._busy.locked() or self._overview_gate.locked() or (read and not read.task.done()):
+                raise _LocalWorkerBusy("runtime_busy")
+            task = asyncio.create_task(self._bounded(probe, timeout, overview=True))
+            self._overview = read = _OverviewRead(generation, timeout, task)
+        read.readers += 1
+        try:
+            return copy.deepcopy(await asyncio.shield(read.task))
+        finally:
+            read.readers -= 1
+            if not read.readers:
+                if self._overview is read:
+                    self._overview = None
+                if not read.task.done():
+                    read.task.cancel()
+                elif not read.task.cancelled():
+                    read.task.exception()
 
     async def status(self, *, start=False, timeout=3):
         if start or self.application.started:
@@ -262,7 +295,7 @@ class ARLRuntime:
                 raise ARLError("discarded_configuration_changed")
             return {**base, **project_overview(report)}
         try:
-            report = await self._bounded(probe, timeout)
+            report = await self._read_overview(probe, generation, timeout)
             if home != self.home() or generation != self._status_generation:
                 raise ARLError("discarded_configuration_changed")
             return remembered({**report, "metadata_freshness": "current", "metadata_refresh_pending": False,

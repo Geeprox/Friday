@@ -31,7 +31,16 @@ FOLDER = re.compile(r"XiaomiCamera_[0-9]{2}_[A-Fa-f0-9]{12}")
 FILE = re.compile(r"[0-9]{2}_([0-9]{14})_([0-9]{14})\.(?:mp4|mov)", re.I)
 
 
-def listing(root, selected=None, date=None, limit=80, *, only_selected=False):
+INDEX_TTL = 60
+INDEX_MESSAGE_LIMIT = 1_048_576
+
+
+def _directory_stamp(fd):
+    info = os.fstat(fd)
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def listing(root, selected=None, date=None, limit=80, *, only_selected=False, directory_index=None):
     with ExitStack() as stack:
         fd = root_handle(root)
         stack.callback(os.close, fd)
@@ -59,13 +68,31 @@ def listing(root, selected=None, date=None, limit=80, *, only_selected=False):
         counter = count(1)
 
         def candidates(folder):
-            with os.scandir(handles[folder]) as entries:
-                for entry in entries:
+            sub = handles[folder]
+            stamp = _directory_stamp(sub)
+            previous = directory_index.get(folder) if directory_index is not None else None
+            reuse = previous and previous["stamp"] == stamp and 0 <= time.time() - previous["at"] < INDEX_TTL
+            with ExitStack() as scope:
+                if reuse:
+                    names = previous["names"]
+                else:
+                    entries = scope.enter_context(os.scandir(sub))
+                    names = (entry.name for entry in entries)
+                    snapshot = dict(at=time.time(), stamp=stamp, names=[])
+                for name in names:
                     if next(counter) > 20000:
-                        break
-                    match = FILE.fullmatch(entry.name)
+                        return
+                    match = FILE.fullmatch(name) if name else None
+                    # 不记录无关文件名，空占位保留原有遍历预算。命中后仍校验格式和日期。
+                    if not reuse and directory_index is not None:
+                        snapshot["names"].append(name if match else None)
                     if match and (not date or match[1][:8] == date):
-                        yield match[1], folder, entry.name, match[2]
+                        yield match[1], folder, name, match[2]
+            if not reuse and directory_index is not None:
+                if stamp == _directory_stamp(sub):
+                    directory_index[folder] = snapshot
+                else:
+                    directory_index.pop(folder, None)
 
         def latest(folder):
             return heapq.nlargest(limit, candidates(folder))
@@ -86,6 +113,12 @@ def listing(root, selected=None, date=None, limit=80, *, only_selected=False):
             newest = heapq.nlargest(limit, chain.from_iterable(pool.map(latest, handles)))
             files = [row for row in pool.map(metadata, newest) if row]
         visited = min(20001, next(counter) - 1)
+        if directory_index is not None:
+            for name in list(directory_index):
+                if visited > 20000 or name not in folders:
+                    del directory_index[name]
+            if sum(len(item["names"]) for item in directory_index.values()) > 20000:
+                directory_index.clear()
         return dict(folders=folders, files=files, visited=visited, partial=visited > 20000)
 
 
@@ -104,6 +137,8 @@ class Recordings:
     def __init__(self, archive, *, directory=None, privacy=None, range_launcher=None):
         self.archive = archive
         self.files, self.leases = {}, {}
+        self._index_scope, self._directory_index = None, {}
+        self._index_expiry = None
         self.lock = asyncio.Lock()
         directory = (
             Path(directory) if directory is not None else archive.settings.path.parent / "recording-previews"
@@ -131,7 +166,13 @@ class Recordings:
         return folder, capture
 
     @observe("archive.listing")
-    async def browse(self, folder=None, date=None, *, camera=None):
+    def _forget_index(self):
+        if self._index_expiry is not None:
+            self._index_expiry.cancel()
+            self._index_expiry = None
+        self._index_scope, self._directory_index = None, {}
+
+    async def browse(self, folder=None, date=None, *, camera=None, refresh=False):
         if self.closed:
             raise ValueError("archive_playback_expired")
         if folder is not None and not FOLDER.fullmatch(folder):
@@ -146,6 +187,9 @@ class Recordings:
                 folder, capture = self._capture_folder(camera, state)
             root = await self.archive._root()
             self.archive._check(context)
+            scope = (context, root)
+            index = self._directory_index if not refresh and scope == self._index_scope else {}
+            self._forget_index()
             proc = await asyncio.create_subprocess_exec(
                 *module_command("homeplane.recordings"),
                 stdin=asyncio.subprocess.PIPE,
@@ -155,10 +199,10 @@ class Recordings:
             try:
                 out, _ = await asyncio.wait_for(
                     proc.communicate(json.dumps(dict(
-                        root=root, folder=folder, date=date, only_selected=capture is not None
+                        root=root, folder=folder, date=date, only_selected=capture is not None, index=index
                     )).encode()), 25
                 )
-                if len(out) > 256000 or proc.returncode:
+                if len(out) > INDEX_MESSAGE_LIMIT or proc.returncode:
                     raise ValueError("recordings_unavailable")
                 result = json.loads(out)
                 self.archive._check(context)
@@ -169,6 +213,9 @@ class Recordings:
                         raise ValueError("recording_camera_folder_unavailable")
                     result["folders"] = [folder]
                     result["camera"] = capture
+                self._directory_index = result.pop("index")
+                self._index_scope = scope
+                self._index_expiry = asyncio.get_running_loop().call_later(INDEX_TTL, self._forget_index)
                 self.files.clear()
                 for row in result["files"]:
                     ref = secrets.token_hex(16)
@@ -356,13 +403,16 @@ class Recordings:
             for reader in list(self.readers):
                 await reader.close()
             self.files.clear()
+            self._forget_index()
             await self.privacy.close()
 
 
 if __name__ == "__main__":
     try:
-        request = json.loads(sys.stdin.read(4096))
-        print(json.dumps(listing(request["root"], request.get("folder"), request.get("date"),
-                                 only_selected=request.get("only_selected") is True)))
+        request = json.loads(sys.stdin.read(INDEX_MESSAGE_LIMIT))
+        index = request.get("index", {})
+        result = listing(request["root"], request.get("folder"), request.get("date"),
+                         only_selected=request.get("only_selected") is True, directory_index=index)
+        print(json.dumps(dict(result, index=index), separators=(",", ":")))
     except (OSError, ValueError, KeyError, TypeError):
         sys.exit(1)

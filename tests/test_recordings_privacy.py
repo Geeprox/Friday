@@ -60,6 +60,7 @@ def session(tmp_path,request):
     assert hashlib.sha256(source.read_bytes()).hexdigest() == before
     owner = app.state.home_experience.recordings
     assert owner.closed and not owner.leases and not owner.readers and not owner.privacy.files
+    assert not owner._directory_index and owner._index_expiry is None
     if owner.privacy.directory is not None:
         assert not owner.privacy.directory.exists()
 
@@ -301,3 +302,73 @@ def test_listing_work_budget_is_shared_by_all_directories(tmp_path, monkeypatch)
         patch.setattr(recordings.os, 'scandir', scan)
         report = recordings.listing(str(tmp_path.resolve()))
     assert report['visited'] == 20001 and report['partial'] and not report['files']
+
+
+def test_recording_index_rechecks_each_directory_and_file_and_expires(tmp_path):
+    from homeplane import recordings
+
+    root = tmp_path.resolve()
+    index = {}
+    clips = []
+    for n in range(2):
+        folder = root / f'XiaomiCamera_{n:02d}_AABBCCDDEE{n:02d}'
+        folder.mkdir()
+        clip = folder / '00_20261202000000_20261202000003.mp4'
+        clip.write_bytes(b'original')
+        clips.append(clip)
+        (folder / 'unrelated').touch()
+
+    def browse(**options):
+        return recordings.listing(str(root), directory_index=index, **options)
+
+    report = browse()
+    assert len(report['files']) == 2 and report['visited'] == 4
+    assert 'unrelated' not in str(index)
+    previous = index.copy()
+    clips[0].write_bytes(b'')
+    assert [v['folder'] for v in browse()['files']] == [clips[1].parent.name]
+    assert not browse(date='20261201')['files']
+    assert all(index[key] is previous[key] for key in previous)
+
+    second = clips[1].parent
+    added = second / '00_20261203000000_20261203000003.mp4'
+    added.write_bytes(b'added')
+    assert browse()['files'][0]['name'] == added.name
+    assert index[second.name] is not previous[second.name]
+    assert index[clips[0].parent.name] is previous[clips[0].parent.name]
+    index[second.name]['at'] -= recordings.INDEX_TTL
+    previous = index.copy()
+    browse()
+    assert index[second.name] is not previous[second.name]
+
+    # 即使索引异常也不能读取目录外的文件或沿链接查找。
+    index[second.name]['names'].append('../' + clips[0].name)
+    assert len(browse()['files']) == 2
+    second.rename(root / 'old')
+    second.symlink_to(root / 'old', target_is_directory=True)
+    assert browse()['files'] == [] and second.name not in index
+
+
+def test_listing_worker_index_stays_private_and_manual_refresh_ignores_it(session):
+    client, app, source = session
+    owner = app.state.home_experience.recordings
+    ref = listed(client)
+    first = owner._directory_index[source.parent.name]
+    first['names'] = []
+    stale = client.get('/api/home/recordings').json()
+    assert 'index' not in stale and not stale['files']
+    refreshed = client.get('/api/home/recordings?refresh=true').json()
+    assert 'index' not in refreshed and len(refreshed['files']) == 1
+    assert refreshed['files'][0]['id'] != ref
+
+    # 同名目录切到新的挂载根路径，已授权的旧目录记录不能复用。
+    alternate = source.parents[2] / 'SIMULATED-other'
+    (alternate / source.parent.name).mkdir(parents=True)
+    (alternate / source.parent.name / '00_20261103000000_20261103000002.mp4').write_bytes(b'synthetic')
+
+    async def changed_root():
+        return str(alternate)
+
+    app.state.archive._root = changed_root
+    moved = client.get('/api/home/recordings').json()
+    assert moved['connected'] and [row['recorded_start'] for row in moved['files']] == ['20261103000000']

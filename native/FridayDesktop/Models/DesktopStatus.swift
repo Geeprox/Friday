@@ -1,6 +1,6 @@
 import Foundation
 
-struct ARLApplicationStatus: Decodable {
+struct ARLApplicationStatus: Decodable, Equatable {
     var appID: String?
     var connected: Bool
     var state: String
@@ -9,7 +9,7 @@ struct ARLApplicationStatus: Decodable {
     var identityBasis: String?
 }
 
-struct ARLStatus: Decodable {
+struct ARLStatus: Decodable, Equatable {
     var status: String
     var sdkVersion: String?
     var ready: Bool
@@ -93,7 +93,7 @@ struct ARLStatus: Decodable {
     }
 }
 
-struct DesktopStatus: Decodable {
+struct DesktopStatus: Decodable, Equatable {
     var connection: String
     var source: String
     var deviceWrites: String

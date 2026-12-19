@@ -1,11 +1,14 @@
 """Actual desktop metadata response consumed by the Web presentation; no live SDK."""
 
+import asyncio
 import importlib.util
+import threading
 import json
 import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from homeplane.arl import ARLError, ARLRuntime
@@ -272,3 +275,70 @@ async def test_native_and_web_use_the_same_actual_backend_responses(backend, tmp
         web = web_projection(report)
         assert projection == {key: web[key] for key in ('state', 'description', 'recovery')}
         assert projection['state'] == report['connectionState']
+
+
+@pytest.mark.asyncio
+async def test_desktop_health_is_optional_and_slow_overview_does_not_block_work(backend, tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowPeer(MetadataPeer):
+        def rpc(self, method):
+            entered.set()
+            assert release.wait(3)
+            return super().rpc(method)
+
+    peer = SlowPeer()
+    runtime = ARLRuntime(lambda: tmp_path, settings_client_factory=lambda _: peer)
+    monkeypatch.setattr(backend, 'arl_runtime', lambda: runtime)
+    monkeypatch.setattr(backend, 'connection_configuration', lambda: {'configured': False})
+    service = backend.DesktopService()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service), base_url=backend.ORIGIN) as client:
+        light = (await client.get('/desktop/status?include_arl=false')).json()
+        assert light['arl']['status'] == 'not_checked' and not entered.is_set()
+        first = asyncio.create_task(client.get('/desktop/status'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            copies = [asyncio.create_task(runtime.status()) for _ in range(3)]
+            await asyncio.sleep(0)
+            copies[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await copies[0]
+            assert await runtime._bounded(lambda stop: 'interactive', 1) == 'interactive'
+        finally:
+            release.set()
+        assert (await first).json()['arl']['metadataFreshness'] == 'current'
+        a, b = await asyncio.gather(*copies[1:])
+        assert a == b and peer.calls == ['overview']
+        a['providers'].clear()
+        assert b['providers'] and runtime._overview is None
+        assert (await runtime.status())['ready'] and len(peer.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_cancel_last_overview_reader_does_not_free_a_still_blocked_socket(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    class StuckPeer(MetadataPeer):
+        def rpc(self, method):
+            entered.set()
+            assert release.wait(3)
+            return super().rpc(method)
+
+    peer = StuckPeer()
+    runtime = ARLRuntime(lambda: tmp_path, settings_client_factory=lambda _: peer)
+    request = asyncio.create_task(runtime.status())
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert (await runtime.status())['metadata_refresh_code'] == 'runtime_busy'
+        assert not runtime._busy.locked()
+    finally:
+        release.set()
+    for _ in range(100):
+        if not runtime._overview_gate.locked():
+            break
+        await asyncio.sleep(.01)
+    assert (await runtime.status())['metadata_freshness'] == 'current'
+    assert peer.calls == ['overview', 'overview']

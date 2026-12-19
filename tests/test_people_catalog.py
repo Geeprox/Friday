@@ -18,6 +18,29 @@ def group(page, sid):
     return next(c for c in page.clusters if sid in c.sample_ids)
 
 
+def test_identity_people_invalidates_local_external_and_rolled_back_changes(tmp_path, monkeypatch):
+    path = tmp_path / "people.db"
+    first, other = catalog(path), catalog(path)
+    try:
+        page = seed(first)
+        assert first.identity_people() == page.people
+        first.identity_people()[0].name = "不应污染缓存"
+        with monkeypatch.context() as patch:
+            patch.setattr(first, "_read", lambda: pytest.fail("未变更时不应加载样本"))
+            assert first.identity_people() == page.people
+        first.register_profile("本地", page.revision)
+        assert first.identity_people() == first.page().people
+        other.register_profile("外部", other.page().revision)
+        assert first.identity_people() == other.page().people
+        first.connection.execute("UPDATE people_state SET body=json_set(body, '$.people', json('{}'))")
+        assert first.identity_people() == []
+        first.connection.rollback()
+        assert first.identity_people() == other.page().people
+    finally:
+        first.connection.close()
+        other.connection.close()
+
+
 def test_persistence_label_survives_reorder_and_missing_observations(tmp_path):
     c = catalog(tmp_path / "people.db")
     p = seed(c)

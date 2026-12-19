@@ -254,7 +254,7 @@ async def test_production_desktop_diagnostics_before_connection_and_failure_life
     assert any(r['stage'] == 'http.request' and r['http_status'] == 409 and r['code'] == 'desktop_read_only'
                for r in journal.rows if 'http_status' in r)
     assert {'service.start','service.stop'} <= {r['stage'] for r in journal.rows}
-    assert service.arl_task.done()
+    assert not any(row['stage'] == 'arl.status' for row in journal.rows)
     assert session_counts == dict(created=1, started=1, closed=1)
     check_private(journal)
 

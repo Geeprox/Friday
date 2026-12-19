@@ -530,3 +530,34 @@ async def test_stream_reset_during_local_status_revalidates_before_publishing(ho
         assert all(not d['controls'] for d in after['devices'])
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_automation_catalog_never_waits_for_coverage_and_passive_timeout_recovers(household):
+    h = household
+    await h.grants()
+    await h.start_stream()
+    calls, cancelled = [], asyncio.Event()
+
+    async def status():
+        calls.append(True)
+        if len(calls) == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return dict(camera_sessions=[{'camera': 'test', 'state': 'stopped'}])
+
+    camera = dict(id='test', name='合成设备', room='合成房间')
+    embodied = SimpleNamespace(cameras=lambda: [camera], coverage_status=status)
+    owner = create_router(h.core, asyncio.Lock(), h.settings, embodied, None, SimpleNamespace()).home_owner
+    try:
+        editor = json.loads(await asyncio.wait_for(owner._encode_overview(passive=True, automation=True), 2))
+        assert editor['automation_catalog']['entities'] and editor['control_count'] and not calls
+        first = json.loads(await asyncio.wait_for(owner.display_bytes(passive=True), 2))
+        assert first['control_count'] and cancelled.is_set()
+        assert next(d for d in first['devices'] if d['id'] == 'test')['camera_state'] == 'unknown'
+        after = json.loads(await owner.display_bytes(passive=True))
+        assert next(d for d in after['devices'] if d['id'] == 'test')['camera_state'] == 'stopped'
+    finally:
+        await owner.close()
