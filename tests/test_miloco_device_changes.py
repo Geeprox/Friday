@@ -533,3 +533,63 @@ async def test_switching_to_simulator_during_route_lookup_retires_response():
         release.set()
         result = await task
         assert result.status_code == 409 and result.json()["detail"] == "miloco_source_inactive"
+
+
+@pytest.mark.asyncio
+async def test_official_roster_missing_room_id_uses_scoped_bridge_and_tracks_moves(tmp_path, monkeypatch):
+    from homeplane.miloco_devices import MilocoError
+    api = Upstream(tmp_path)
+    manager, _, asgi = _install_fixture(api, monkeypatch)
+    proxy = manager.miot_proxy
+    current = proxy.cached_devices[api.did]
+    current.room_id, current.model = 'example-room', api.model
+    other = proxy.cached_devices["other"]
+    other.room_id, other.model = "foreign", "other.model"
+
+    async def serve(request):
+        if request.url.path.endswith("/features"):
+            response = await asgi.handle_async_request(request)
+            await response.aread()
+            assert 'other' not in response.json()['data']['rooms']
+            return response
+        response = await api.serve(request)
+        if request.url.path.endswith("/device_list"):
+            data = response.json()
+            del data['data'][0]['room_id']
+            return httpx.Response(200, json=data)
+        return response
+
+    api.settings.transport = httpx.MockTransport(serve)
+    first = await api.devices.snapshot_catalog()
+    assert first['devices'][0]['room_id'] == 'example-room'
+    assert await api.devices.snapshot_catalog() is first
+    current.room_id = 'new-room'
+    assert (await api.devices.snapshot_catalog())['devices'][0]['room_id'] == 'new-room'
+    current.model = 'changed.model'
+    with pytest.raises(MilocoError, match='miloco_scope_changed'):
+        await api.devices.snapshot_catalog()
+    manager.denied.add(api.did)
+    assert (await api.devices.snapshot_catalog())['devices'][0]['room_id'] is None
+
+
+@pytest.mark.asyncio
+async def test_immediate_event_disconnect_after_open_keeps_backoff(monkeypatch):
+    from homeplane import miloco_device_changes as events
+    from homeplane.miloco_protocol import MilocoError
+    attempts = []
+    service = SimpleNamespace(catalog=AsyncMock(return_value=dict(scope='simulated')))
+
+    async def faulty(service, catalog):
+        yield dict(kind='open')
+        raise MilocoError('catalog_changed')
+
+    async def wait(seconds):
+        attempts.append(seconds)
+
+    monkeypatch.setattr(events, '_frames', faulty)
+    monkeypatch.setattr(events, 'asyncio', SimpleNamespace(sleep=wait, get_running_loop=asyncio.get_running_loop))
+    async with aclosing(events.changes(service)) as frames:
+        for _ in range(9):
+            assert (await anext(frames))['kind'] == 'open'
+            assert (await anext(frames))['reason'] == 'catalog_changed'
+    assert attempts == [.5, 1, 2, 4, 8, 16, 30, 30]

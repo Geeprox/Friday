@@ -125,21 +125,25 @@ async def changes(service):
     delay = .5
     last_gap = None
     while True:
-        scope = None
+        scope = opened_at = None
         try:
             catalog = await service.catalog()
             scope = catalog["scope"]
+            opened_at = asyncio.get_running_loop().time()
             async with aclosing(_frames(service, catalog)) as frames:
                 async for frame in frames:
                     if frame["kind"] == "gap":
                         last_gap = (scope, frame["reason"])
                     else:
-                        last_gap, delay = None, .5
+                        last_gap = None
                     yield frame
         except (httpx.HTTPError, TypeError, ValueError, TimeoutError) as exc:
             reason = str(exc) if isinstance(exc, MilocoError) else "stream_interrupted"
             if last_gap != (scope, reason):
                 last_gap = (scope, reason)
                 yield {"kind": "gap", "reason": reason, "scope": scope}
+        # 收到 open 后立即断开的连接仍然在失败。稳定运行后才恢复快速重试。
+        if opened_at is not None and asyncio.get_running_loop().time() - opened_at >= 30:
+            delay = .5
         await asyncio.sleep(delay)
         delay = min(delay * 2, 30.0)

@@ -448,9 +448,21 @@ def mount(router, get_manager, verify_token):
         )
 
     @router.get("/friday/device/features", dependencies=auth)
-    async def features(request: Request, home_id: str, scope: str):
-        await selected(request, home_id, scope)
-        return {"code": 0, "data": {"scope": scope, "query_ids": True}}
+    async def features(request: Request, home_id: str, scope: str, rooms: bool = False):
+        mgr, permitted = await selected(request, home_id, scope)
+        data = {"scope": scope, "query_ids": True}
+        if rooms:
+            # 官方列表只公开房间名。基于当前同一家庭的代理缓存补充事件所用的稳定标识。
+            data["rooms"] = {
+                did: {"model": device.model, "room_id": device.room_id}
+                for did, device in mgr.miot_proxy.cached_devices.items()
+                if device.home_id == home_id and event_allowed(mgr, did)
+                and isinstance(getattr(device, "room_id", None), str) and device.room_id
+                and isinstance(getattr(device, "model", None), str)
+            }
+            if not permitted():
+                raise HTTPException(409, "miloco_scope_changed")
+        return {"code": 0, "data": data}
 
     @router.get("/friday/device/routes", dependencies=auth)
     async def routes(request: Request, home_id: str, scope: str, did: str):

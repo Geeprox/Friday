@@ -167,9 +167,6 @@ class MilocoDevices:
                         empty_home = active_home(await self._request(client, "GET", "scope/homes"), allow_empty=True)
                 if self.settings.miloco_origin != origin:
                     raise MilocoError("miloco_scope_changed")
-                key = (origin, credential, fingerprints, empty_home)
-                if key == self._catalog_key and self._catalog_view is not None:
-                    return self._view_with_grants(self._catalog_view)
                 devices = index_rows(home["devices"], "did")
                 registered = index_rows(roster, "did")
                 if devices.keys() != registered.keys():
@@ -184,15 +181,31 @@ class MilocoDevices:
                 scope = miloco_digest([origin, uid, home_id]) if home_id else None
                 query_addressable = False
                 needs_bridge = any(not _path_addressable(did) for did in devices)
-                if needs_bridge:
+                missing_rooms = any("room_id" not in row for row in registered.values())
+                rooms = {}
+                if needs_bridge or missing_rooms:
+                    params = {"scope": scope, "home_id": home_id}
+                    if missing_rooms:
+                        params["rooms"] = "true"
                     async with self._client(expected_origin=origin) as client:
+                        if sha256(client.headers["Authorization"].encode()).digest() != credential:
+                            raise MilocoError("miloco_scope_changed")
                         try:
                             features = await self._request(client, "GET", "friday/device/features",
-                                                           params={"scope": scope, "home_id": home_id})
-                        except MilocoError:
+                                                           params=params, fingerprints=fingerprints)
+                        except MilocoError as exc:
+                            if str(exc) == "miloco_authorization_required":
+                                raise
                             features = {}
-                    query_addressable = (isinstance(features, dict) and features.get("scope") == scope
-                                         and features.get("query_ids") is True)
+                    if self.settings.miloco_origin != origin:
+                        raise MilocoError("miloco_scope_changed")
+                    if isinstance(features, dict) and features.get("scope") == scope:
+                        query_addressable = features.get("query_ids") is True
+                        if missing_rooms and isinstance(features.get("rooms"), dict):
+                            rooms = features["rooms"]
+                key = (origin, credential, fingerprints, empty_home)
+                if key == self._catalog_key and self._catalog_view is not None:
+                    return self._view_with_grants(self._catalog_view)
                 result = {}
                 for did, row in devices.items():
                     detail = registered[did]
@@ -200,11 +213,19 @@ class MilocoDevices:
                         raise MilocoError("miloco_scope_changed")
                     if not isinstance(row.get("name"), str):
                         raise MilocoError("miloco_invalid_response")
+                    # 不按名称推断归属，也不覆盖上游明确返回的空房间。
+                    room_id = detail.get("room_id")
+                    if "room_id" not in detail and did in rooms:
+                        mapping = rooms[did]
+                        if (not isinstance(mapping, dict) or mapping.get("model") != row.get("model")
+                                or not isinstance(mapping.get("room_id"), str) or not mapping["room_id"]):
+                            raise MilocoError("miloco_scope_changed")
+                        room_id = mapping["room_id"]
                     addressing = "path" if _path_addressable(did) else "query" if query_addressable else None
                     result[did] = {
                         "addressable": addressing is not None, "addressing": addressing,
                         "did": did, "name": row["name"], "model": row.get("model"), "room": row.get("room"),
-                        "home_id": home_id, "room_id": detail.get("room_id"), "category": row.get("category"),
+                        "home_id": home_id, "room_id": room_id, "category": row.get("category"),
                         "online": row.get("online") if type(row.get("online")) is bool else None,
                         "sub_devices": row.get("sub_devices"),
                         "spec": _capabilities(row["spec"], [scope, did, row.get("model")]),
