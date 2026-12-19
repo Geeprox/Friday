@@ -61,6 +61,50 @@ def forbid_network(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_recording_listing_timer_includes_root_wait_and_skips_cache_eviction(tmp_path):
+    from types import SimpleNamespace
+    from homeplane.recordings import Recordings
+
+    journal = RuntimeLog(tmp_path.resolve() / 'logs')
+    started = asyncio.Event()
+
+    async def root():
+        started.set()
+        await asyncio.Event().wait()
+
+    recordings = Recordings(SimpleNamespace(context=lambda: {"fingerprint": PRIVATE[0]}, _root=root),
+                            directory=tmp_path / "recording-previews")
+    with binding(journal):
+        task = asyncio.create_task(recordings.browse())
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.sleep(.02)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await recordings.close()
+    rows = [r for r in journal.rows if r['stage'] == 'archive.listing']
+    assert [r['event'] for r in rows] == ['start', 'result']
+    assert rows[-1]['result'] == 'cancelled' and rows[-1]['elapsed_ms'] >= 15
+    check_private(journal)
+
+
+@pytest.mark.asyncio
+async def test_home_subscription_lifetime_is_not_http_latency(tmp_path):
+    from homeplane.runtime_log import RuntimeLogMiddleware
+
+    journal = RuntimeLog(tmp_path.resolve() / 'logs')
+    app = RuntimeLogMiddleware(Response(status_code=200), journal=journal)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        for path in ('/api/home/updates', '/api/home/updates/' + PRIVATE[0], '/api/home/overview'):
+            await client.get(path, params={'q': PRIVATE[1]})
+    assert [r['stage'] for r in journal.rows if r['event'] == 'result'] == [
+        'home.updates', 'http.request', 'http.request']
+    check_private(journal)
+
+
+@pytest.mark.asyncio
 async def test_production_plan_approval_dispatch_readback_share_cross_request_correlation(tmp_path):
     journal = RuntimeLog(tmp_path.resolve() / 'logs', session='1' * 32)
     core, _, _, calls, _, _, _ = await rig(tmp_path.resolve())

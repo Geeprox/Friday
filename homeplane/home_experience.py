@@ -26,6 +26,13 @@ from . import home_presentation
 from .runtime_log import stage_span
 
 HOME_NAME = '我的家'
+_KIND_ORDER = {'light': 0, 'climate': 1, 'humidifier': 1, 'water_heater': 1, 'cover': 2, 'fan': 3,
+               'camera': 4, 'media_player': 5, 'lock': 6, 'sensor': 7, 'binary_sensor': 8, 'switch': 9}
+
+
+def _primary_kind(functions, fallback):
+    primary = min(functions, key=lambda item: _KIND_ORDER.get(item.kind, 20), default=None)
+    return primary.kind if primary else fallback
 
 
 def room_name(value):
@@ -371,7 +378,6 @@ class HomeExperience:
                 continue
             functions=[entities[x] for x in device.function_ids if x in entities]
             # 同一物理设备的原生属性、服务与动作归入同一张家庭卡片。
-            primary = sorted(functions, key=lambda e: {'light':0,'climate':1,'humidifier':1,'water_heater':1,'cover':2,'fan':3,'camera':4,'media_player':5,'lock':6,'sensor':7,'binary_sensor':8,'switch':9}.get(e.kind,20))
             controls=[]
             named_control = False
             triggers = native_buttons(device, native_did) if scope and native_did and native_buttons else []
@@ -381,7 +387,8 @@ class HomeExperience:
                               if b.source == 'ha' and b.external_id in aliases), {}) if aliases else {}
                 caps=[c.model_dump(mode='json') for c in e.capabilities if c.access=='write' and c.support=='supported' and c.name in {'humidifier.power','humidifier.humidity','humidifier.mode','water_heater.power','water_heater.mode','light.set','light.color_temperature','switch.set','fan.set','fan.percentage','climate.mode','climate.power','climate.temperature','climate.fan_mode','cover.position','cover.tilt','cover.state','lock.set','media_player.power','media_player.volume','media_player.mute','media_player.playback'}] if e.id in authorized else []
                 native = native_targets.get(e.id)
-                if native is None and not home_presentation.household_function(e,alias,functions):caps=[]
+                if caps and native is None and not home_presentation.household_function(e, alias, functions):
+                    caps = []
                 if caps:
                     if alias:
                         named_control = True
@@ -430,9 +437,12 @@ class HomeExperience:
                             measured_at=o.measured_at,basis=basis,transport=o.transport_health,
                             on_demand=bool(live and native_did and native_iid and not passive
                                            and native_iid not in self.core.adapter.display.summary.get(native_did, ()))))
-            kind=controls[0]['kind'] if controls else ('lock' if '门锁' in device.name else primary[0].kind if primary else device.kind)
-            if triggers and not controls:
-                kind = next((f.kind for f in primary if f.id in native_targets and f.kind != 'switch'), 'trigger')
+            if controls:
+                kind = controls[0]['kind']
+            elif triggers:
+                kind = _primary_kind((f for f in functions if f.id in native_targets and f.kind != 'switch'), 'trigger')
+            else:
+                kind = 'lock' if '门锁' in device.name else _primary_kind(functions, device.kind)
             if not triggers and not controls and readings and kind in {'light','switch'}:
                 kind='binary_sensor' if all(e.kind=='binary_sensor' for e in functions if e.kind in {'sensor','binary_sensor'}) else 'sensor'
             if snapshot.mode == 'simulator' and device.simulated and not controls and len(functions) == 1:

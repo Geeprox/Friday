@@ -27,7 +27,7 @@ FILE_BYTES = 262144
 BACKUPS = 2
 MEMORY_ROWS = 256
 EXPORT_ROWS = 64
-STAGES = frozenset('''service.construct service.start service.stop http.request
+STAGES = frozenset('''service.construct service.start service.stop http.request home.updates
 embodied.start embodied.stop embodied.command embodied.preview embodied.voice
 people.collect people.enroll
 infrastructure.reconcile infrastructure.configure
@@ -407,6 +407,9 @@ async def logged_asgi(app, scope, receive, send, journal):
         response_code = None
         stage = 'http.request'
         if scope['type'] == 'http':
+            # 首页事件流随窗口保持连接。只匹配固定路径，不记录地址、查询串或事件内容。
+            if scope.get('method') == 'GET' and scope.get('path') == '/api/home/updates':
+                stage = 'home.updates'
             journal.record(stage, 'start')
         async def incoming():
             nonlocal started, stage

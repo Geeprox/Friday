@@ -165,13 +165,13 @@ class Recordings:
             raise ValueError("recording_camera_mapping_required")
         return folder, capture
 
-    @observe("archive.listing")
     def _forget_index(self):
         if self._index_expiry is not None:
             self._index_expiry.cancel()
             self._index_expiry = None
         self._index_scope, self._directory_index = None, {}
 
+    @observe("archive.listing")
     async def browse(self, folder=None, date=None, *, camera=None, refresh=False):
         if self.closed:
             raise ValueError("archive_playback_expired")
