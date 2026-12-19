@@ -733,3 +733,112 @@ async def test_sync_uses_official_batches_and_confirms_invalid_values_locally(sd
     assert result['c']['properties'][0]['code'] == -704010000
     local.assert_awaited_once_with('a', 2, 1, timeout_ms=900)
     cloud.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_slow_cloud_rechecks_only_pending_chunk_and_releases_cloud_slot(sdk_reads):
+    manager, local, cloud = sdk_reads
+    reader = bridge.PropertyReader()
+    reader.SYNC_LOCAL_AFTER = .04
+    released = asyncio.Event()
+
+    async def split(params):
+        if len(params) < 100:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                released.set()
+        return [dict(vars(p), code=0, value=False) for p in params]
+
+    cloud.side_effect = split
+    local.return_value = {'code': 0, 'value': 0}
+    plan = {f'd{i}': ['prop.2.1'] for i in range(101)}
+    result = await asyncio.wait_for(reader.read_many(manager, lambda: True, plan, sync=True), 1)
+    assert released.is_set()
+    local.assert_awaited_once_with('d100', 2, 1, timeout_ms=900)
+    assert result['d0']['properties'][0]['value'] is False
+    assert result['d100']['properties'][0]['route'] == 'local'
+    assert result['d100']['properties'][0]['value'] == 0
+
+
+@pytest.mark.asyncio
+async def test_late_cloud_preserves_gateway_success_explicit_rejection_and_cloud_only(sdk_reads):
+    manager, local, cloud = sdk_reads
+    reader = bridge.PropertyReader()
+    reader.SYNC_LOCAL_AFTER = .01
+    started, finished = asyncio.Event(), asyncio.Event()
+    manager.miot_proxy.miot_client.central_hub.can_control = lambda did: did != 'remote'
+
+    async def delayed(params):
+        await started.wait()
+        finished.set()
+        return [dict(vars(p), code=-704010000 if p.did == 'denied' else 0, value=1) for p in params]
+
+    async def direct(*args, **kwargs):
+        started.set()
+        await finished.wait()
+        return {'code': 0, 'value': 2}
+
+    cloud.side_effect, local.side_effect = delayed, direct
+    plan = {did: ['prop.2.1'] for did in ('room', 'remote', 'denied')}
+    result = await asyncio.wait_for(reader.read_many(manager, lambda: True, plan, sync=True), 1)
+    rows = [result[did]['properties'][0] for did in plan]
+    assert [r['value'] for r in rows] == [2, 1, None]
+    assert rows[-1]['code'] == -704010000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('revoke', [False, True])
+async def test_display_deadline_returns_only_current_verified_values_and_drains_requests(sdk_reads, revoke):
+    manager, local, cloud = sdk_reads
+    reader = bridge.PropertyReader()
+    reader.SYNC_LOCAL_AFTER, reader.SYNC_DEADLINE = .01, .12
+    allowed, ended = True, set()
+
+    async def hang(*args, **kwargs):
+        nonlocal allowed
+        try:
+            await asyncio.Event().wait()
+        finally:
+            allowed = not revoke
+            ended.add('cloud' if len(args) == 1 else 'local')
+
+    async def direct(did, siid, piid, **kwargs):
+        if did == 'quick':
+            return {'code': 0, 'value': False}
+        return await hang(did, siid, piid)
+
+    local.side_effect, cloud.side_effect = direct, hang
+    plan = {did: ['prop.2.1'] for did in ('quick', 'stuck')}
+    request = reader.read_many(manager, lambda: allowed, plan, sync=True)
+    if revoke:
+        with pytest.raises(HTTPException) as changed:
+            await request
+        assert changed.value.status_code == 409
+        manager.miot_service._safe_lru_touch.assert_not_called()
+    else:
+        result = await request
+        assert result['quick']['properties'][0]['value'] is False
+        assert result['stuck']['properties'][0]['code'] is None
+        assert result['stuck']['properties'][0]['value'] is None
+    assert ended == {'cloud', 'local'}
+    assert reader.local._value == 16 and reader.cloud._value == 4
+
+
+@pytest.mark.asyncio
+async def test_display_queue_wait_counts_toward_budget_and_caller_cancel_never_replays(sdk_reads):
+    manager, local, cloud = sdk_reads
+    reader = bridge.PropertyReader()
+    reader.SYNC_LOCAL_AFTER, reader.SYNC_DEADLINE = .01, .06
+    reader.local, reader.cloud = asyncio.Semaphore(0), asyncio.Semaphore(0)
+    plan = {'only': ['prop.2.1']}
+    task = asyncio.create_task(reader.read_many(manager, lambda: True, plan, sync=True))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    manager.miot_service._safe_lru_touch.assert_not_called()
+    result = await asyncio.wait_for(reader.read_many(manager, lambda: True, plan, sync=True), 1)
+    assert result['only']['properties'][0]['value'] is None
+    local.assert_not_awaited()
+    cloud.assert_not_awaited()

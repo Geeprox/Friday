@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import struct
 import time
 import weakref
@@ -398,6 +399,10 @@ class LocalEventStream:
 class PropertyReader:
     """已授权只读接口共用的网关调度器。保持 SDK 的写操作和动作路径原样。"""
 
+    # 只用于可增量补齐的展示批次。严格读回、控制前校验和单设备查询沿用原路径。
+    SYNC_LOCAL_AFTER = 2.2
+    SYNC_DEADLINE = 4.0
+
     def __init__(self):
         self.local = asyncio.Semaphore(16)
         self.cloud = asyncio.Semaphore(4)
@@ -455,6 +460,10 @@ class PropertyReader:
                 queues[did].append(MIoTGetPropertyParam(did=did, siid=int(siid), piid=int(piid)))
         active = dict.fromkeys(plan, 0)
         completed, misses = {}, {}
+        cloud_rows = {} if sync else completed
+
+        def needs_local(key):
+            return cloud_rows.get(key, {}).get("code") in (None, -704083036, -704220043)
 
         async def worker():
             while True:
@@ -469,6 +478,8 @@ class PropertyReader:
                     async with self.local:
                         validate()
                         key = did, param.siid, param.piid
+                        if sync and not needs_local(key):
+                            continue
                         gateway = self.gateway(client, did)
                         if gateway is None:
                             misses[key] = param, None
@@ -512,35 +523,61 @@ class PropertyReader:
                 code = row.get("code")
                 if type(code) is not int or (code == 0 and row.get("value") is None):
                     code = None
-                completed[key] = {"code": code, "value": row.get("value") if code == 0 else None,
-                                  "route": "cloud", "local_code": misses[key][1]}
+                cloud_rows[key] = {"code": code, "value": row.get("value") if code == 0 else None,
+                                   "route": "cloud", "local_code": misses[key][1]}
 
-        async def cloud_batches():
+        def cloud_batches(group):
             pending = list(misses)
-            async with asyncio.TaskGroup() as group:
-                for start in range(0, len(pending), 100):
-                    group.create_task(backfill(pending[start:start + 100]))
+            return [group.create_task(backfill(pending[start:start + 100]))
+                    for start in range(0, len(pending), 100)]
 
-        try:
-            if sync:
-                # 只对整屋同步使用米家 SDK 原有的多设备批读。缺失、超时或无效值再由网关复核。
-                # 设备控制前置检查、写后回读及实时查询保持本地优先。
-                for did, params in queues.items():
-                    for param in reversed(params):
-                        misses[did, param.siid, param.piid] = param, None
-                queues.clear()
-                await cloud_batches()
-                for key, (param, _) in misses.items():
-                    if completed[key]["code"] in (None, -704083036, -704220043):
-                        queues.setdefault(param.did, []).append(param)
-                misses.clear()
+        async def local_reads():
             async with asyncio.TaskGroup() as group:
                 for _ in range(min(16, sum(map(len, queues.values())))):
                     group.create_task(worker())
-            if not sync:
-                await cloud_batches()
+
+        async def sync_read():
+            for did, params in queues.items():
+                for param in reversed(params):
+                    misses[did, param.siid, param.piid] = param, None
+            queues.clear()
+            async with asyncio.TaskGroup() as group:
+                batches = cloud_batches(group)
+                if batches:
+                    await asyncio.wait(batches, timeout=self.SYNC_LOCAL_AFTER)
+                validate()
+                # 只复核缺失、超时的属性。等待网关时仍可接收慢批次，纯云设备也有机会返回。
+                for key, (param, _) in misses.items():
+                    if needs_local(key):
+                        queues.setdefault(param.did, []).append(param)
+                await local_reads()
+                if all(key in completed or key in cloud_rows for key in misses):
+                    for task in batches:
+                        task.cancel()
+
+        try:
+            if sync:
+                # SDK 的默认云超时长于调用方等待。连同排队一并限时，只交付已核验的结果。
+                try:
+                    async with asyncio.timeout(self.SYNC_DEADLINE):
+                        await sync_read()
+                except TimeoutError:
+                    logging.getLogger(__name__).warning("Friday 家庭展示补读超时，保留已确认的属性")
+                validate()
+                for key in misses:
+                    # 迟到的云端旧值不覆盖后发网关的有效值，明确拒绝仍以云端为准。
+                    cloud = cloud_rows.get(key)
+                    if key not in completed or cloud and cloud["code"] != 0 and not needs_local(key):
+                        completed[key] = cloud or {"code": None, "value": None, "route": "unknown"}
+            else:
+                await local_reads()
+                async with asyncio.TaskGroup() as group:
+                    cloud_batches(group)
         except ExceptionGroup as exc:
-            raise exc.exceptions[0] from None
+            error = exc
+            while isinstance(error, ExceptionGroup):
+                error = error.exceptions[0]
+            raise error from None
         validate()
         output = {}
         for did, iids in plan.items():
