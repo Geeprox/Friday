@@ -251,6 +251,7 @@ class DesktopService:
         self.failure = None
         self.failure_evidence = None
         self._last_health_result = None
+        self.binding = None
         self._cleanup_task = None
         self._cleanup_state = 'idle'
         self.provider_reads = []
@@ -285,6 +286,9 @@ class DesktopService:
                             headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
 
     async def setup_asset(self, name: str):
+        if name == 'friday.png':
+            from homeplane import onboarding
+            return FileResponse(Path(onboarding.__file__).with_name('static') / 'brand' / name)
         if name not in {'style.css', 'interface.css', 'connection-setup.css', 'connection-setup.js', 'connection-setup-page.js'}:
             return JSONResponse({'code': 'not_found'}, status_code=404)
         from homeplane import onboarding
@@ -371,14 +375,20 @@ class DesktopService:
     async def authorization_status(self):
         facts = connection_configuration()
         phase = self.failure_evidence.get("phase") if isinstance(self.failure_evidence, dict) else None
+        failure = self.connection_failure() or self.failure
+        state = facts['authorizationState']
+        if self.binding and self.binding[0] == facts['authorizationRevision'] and self.binding[1] in (
+                'renewal_rejected', 'login_required'):
+            state = self.binding[1]
+        elif failure == 'miloco_authorization_required':
+            state = 'login_required'
         return JSONResponse({
             'configured': facts['configurationAvailable'],
             'credential_available': facts['credentialAvailable'],
-            'authorization_state': facts['authorizationState'],
+            'authorization_state': state,
             'home_readable': self.inner is not None and self.connection_failure() is None and self.connection == 'connected',
             'connection_phase': phase if isinstance(phase, str) and phase in CONNECTION_PHASES else None,
-            'server_acceptance': 'unavailable' if (
-                self.connection_failure() or self.failure) == 'miloco_authorization_required' else (
+            'server_acceptance': 'unavailable' if failure == 'miloco_authorization_required' else (
                     'not_checked' if self.inner is None else 'previously_observed'),
             'source_activation': 'explicit_required', 'device_writes': 'disabled',
         }, headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
@@ -394,6 +404,8 @@ class DesktopService:
         """读取已记录的连接结果，不建立新的设备会话。"""
         if self.inner is None:
             return None
+        if self.binding and self.binding[1] == 'login_required':
+            return 'miloco_authorization_required'
         try:
             health = self.adapter.health()
             if health.get('mode') != 'miloco':
@@ -433,28 +445,61 @@ class DesktopService:
     @observe('desktop.connect', upstream='miloco')
     async def connect(self):
         (STATE / 'connection-paused').unlink(missing_ok=True)
+        if self.binding and self.binding[1] in ('login_required', 'renewal_rejected'):
+            revision = connection_configuration().get('authorizationRevision')
+            if revision and self.binding[0] == revision:
+                return await self._restore_revision(revision, explicit=True)
         return await self._connect()
 
     async def restore_home(self):
-        """根据现有授权恢复米家读取。账号拒绝后等待本机凭据变化。"""
+        """服务凭据与小米授权独立变化。后台只恢复读取，不重放操作或替换存活实例。"""
         attempt = 0
-        rejected_revision = None
         while True:
-            facts = connection_configuration()
-            revision = facts.get('authorizationRevision')
-            if (self.inner is None and not (STATE / 'connection-paused').exists()
-                    and facts.get('configurationAvailable') and facts.get('credentialAvailable')
-                    and (rejected_revision is None or revision != rejected_revision)):
+            delay = 5
+            try:
+                facts = connection_configuration()
+                revision = facts.get('authorizationRevision')
+                if revision and not (STATE / 'connection-paused').exists() and not self.gate.locked():
+                    await self._restore_revision(revision)
+                    attempt = 0 if self.inner is not None else min(attempt + 1, 6)
+                    delay = 60 if self.inner is not None else min(60, 2 ** attempt)
+                    if (self.binding and self.binding[1] == 'login_required' or
+                            self.failure in {'miloco_authorization_required', 'miloco_invalid_credentials'}):
+                        delay = 15
+            except Exception:
+                self.runtime_log.record('desktop.health', 'result', result='unavailable', code='service_unavailable')
+            await asyncio.sleep(delay)
+
+    async def _restore_revision(self, revision, *, explicit=False):
+        previous = self.binding
+        rejected = (previous and previous[0] == revision and self.failure in
+                    {'miloco_authorization_required', 'miloco_invalid_credentials'})
+        try:
+            state = await MilocoDevices(home_settings()).binding_state()
+        except (ValueError, OSError, httpx.HTTPError):
+            state = 'unknown'
+        if ((STATE / 'connection-paused').exists() or self.gate.locked()
+                or revision != connection_configuration().get('authorizationRevision')):
+            return await self.status() if explicit else None
+        if state != 'unknown' or not previous or previous[0] != revision:
+            self.binding = revision, state
+        if state == 'login_required':
+            if self.inner is None:
+                self.connection, self.failure = 'failed', 'miloco_authorization_required'
+                self.failure_evidence = {'source': 'miloco', 'phase': 'saved_login'}
+        elif (self.inner is not None and state == 'bound' and previous and previous[0] == revision
+              and self.adapter.url == self.setup_settings().miloco_origin
+              and (previous[1] in ('login_required', 'renewal_rejected') or self.connection_failure())):
+            # 复用原会话的只读刷新，避免重新构造摄像头、语音和后台任务。
+            async with self.gate:
                 try:
-                    await self._connect()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    self.runtime_log.record('desktop.health', 'result', result='unavailable', code='service_unavailable')
-                if self.failure in {'miloco_authorization_required', 'miloco_invalid_credentials'}:
-                    rejected_revision = revision
-                attempt = 0 if self.inner is not None else min(attempt + 1, 6)
-            await asyncio.sleep(min(60, 2 ** attempt) if attempt else 5)
+                    async with asyncio.timeout(15):
+                        await self.adapter.snapshot()
+                except (ValueError, OSError, httpx.HTTPError):
+                    self.binding = previous
+        elif explicit or self.inner is None and (state == 'bound' or not rejected):
+            return await self._connect()
+        return await self.status() if explicit else None
 
     async def _connect(self):
         if self.gate.locked() or self._cleanup_state in {'running', 'failed'}:
@@ -475,6 +520,8 @@ class DesktopService:
                         raise
                     return await self.status()
             self.connection, self.failure = 'connecting', None
+            if self.binding and self.binding[1] == 'login_required':
+                self.binding = None
             self.failure_evidence = None
             self.provider_reads = []
             adapter = lifespan = people = None

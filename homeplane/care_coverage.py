@@ -118,9 +118,10 @@ def four_way_overlap(cameras, start, end, *, field, value):
     edges = defaultdict(Counter, {end: Counter()})
     for camera in cameras:
         for part in camera["intervals"]:
-            if part[field] == value:
-                edges[part["start"]][camera["id"]] += 1
-                edges[part["end"]][camera["id"]] -= 1
+            left, right = max(start, part["start"]), min(end, part["end"])
+            if part[field] == value and left < right:
+                edges[left][camera["id"]] += 1
+                edges[right][camera["id"]] -= 1
     # 换源可在日报留下同一逻辑镜头的两行。交集按镜头 ID 计一次。
     active = Counter()
     previous = start
@@ -215,6 +216,7 @@ class CareCoverage:
         self.db.close()
 
     async def _run(self, service, roster, admitted):
+        read_status = getattr(service, "coverage_status", service.status)
         while True:
             began = self.steady()
             try:
@@ -224,7 +226,7 @@ class CareCoverage:
                     sources = roster()
                     try:
                         async with asyncio.timeout(self.poll / 2):
-                            status = await service.status()
+                            status = await read_status()
                     except (TimeoutError, OSError, ValueError, httpx.HTTPError):
                         status = {"owned": False, "camera_sessions": [],
                                   "capture_enabled": getattr(service, "capture_enabled", None)}

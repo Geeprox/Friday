@@ -201,7 +201,16 @@ class Observation:
     def report(self, complete):
         seconds = self.elapsed
         fresh_fraction = self.fresh / seconds if seconds else 0.
-        return dict(complete=complete, started_at=datetime.fromtimestamp(self.started, UTC).isoformat(),
+        # 未采样时段仍占用预算，短测不能代表连续 30 天的表现。
+        missing = max(0., seconds - self.fresh)
+        budget = seconds / 10000
+        met = self.fresh >= seconds - budget
+        return dict(four_way_recognition_missing_seconds=round(missing, 6),
+                    four_way_recognition_budget_seconds=round(budget, 6),
+                    four_way_recognition_budget_remaining_seconds=round(budget - missing, 6),
+                    four_way_at_least_99_99_percent=met if complete and seconds > 0 else None,
+                    four_way_30d_target_met=met if complete and seconds >= 30 * 86400 else None,
+                    complete=complete, started_at=datetime.fromtimestamp(self.started, UTC).isoformat(),
                     elapsed_seconds=round(seconds, 3), sample_interval_seconds=self.interval,
                     unsampled_seconds=round(self.unknown, 3),
                     four_way_recognizing_seconds=round(self.fresh, 3),
@@ -237,7 +246,7 @@ async def observe(client, seconds, interval, checkpoint):
             started = time.monotonic()
             try:
                 async with asyncio.timeout(interval * 2):
-                    state = (await client.get("/api/embodied/status")).raise_for_status().json()
+                    state = (await client.get("/api/embodied/status", params={"coverage": "true"})).raise_for_status().json()
             except (TimeoutError, httpx.HTTPError, ValueError):
                 state = {}
             tick, at = time.monotonic(), time.time()

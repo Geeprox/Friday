@@ -218,7 +218,13 @@ class EmbodiedService:
                 raise ValueError('game_state_changed')
             return await self._send_game_command(data, snapshot['game'])
 
-    async def status(self):
+    async def coverage_status(self):
+        """看护只读使用与完整状态相同的换源、暂停及退出判定。"""
+        report = await self.status(coverage=True)
+        return {key: report[key] for key in ('owned', 'state', 'capture_enabled', 'camera_sessions')
+                if key in report}
+
+    async def status(self, *, coverage=False):
         source = self._game_source()
         base = dict(
             configured=self.configured(),
@@ -241,7 +247,7 @@ class EmbodiedService:
         if self.process is not None and self.process.returncode is None:
             base.update(owned=True, state="connecting")
             try:
-                value = await self.request("/api/status")
+                value = await self.request("/api/coverage" if coverage else "/api/status")
                 if not isinstance(value, dict):
                     raise ValueError('game_state_unavailable')
                 base.update(
@@ -275,7 +281,7 @@ class EmbodiedService:
             base.pop('safety_review', None)
             base.update(state='unavailable', owned=False, capture_enabled=self.capture_enabled,
                         recovery_pending=self.recovery_pending, camera_sessions=[], latency_ms=None)
-        elif base['state'] != 'unavailable':
+        elif not coverage and base['state'] != 'unavailable':
             base['game_intent'] = self._game_intent(base.get('game'))
         return base
 

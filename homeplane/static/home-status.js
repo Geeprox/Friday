@@ -21,6 +21,19 @@ function reviewServices(worker){
  });
 }
 
+function cameraReading(session){
+ const live=session.state==='live',detecting=live&&session.recognition==='running';
+ const ms=detecting&&Number.isFinite(session.latency_ms)&&session.latency_ms>=0?session.latency_ms:null;
+ const reading=(state,text)=>({id:session.camera,state,text,ms,detecting});
+ if(session.state==='shutter_closed')return reading('off','已关闭');
+ if(['stale','unavailable','failed'].includes(session.state))return reading('warning','画面中断');
+ if(session.recognition==='recovering')return reading('recovering','感知恢复中');
+ if(!detecting)return reading('waiting',({connecting:'正在连接',stopped:'待命',live:'等待识别'})[session.state]||'状态未更新');
+ if(session.view_state==='limited')return reading('limited','视角受限');
+ if(session.view_state==='adjusting')return reading('waiting','视角调整中');
+ return ms>1000?reading('limited','处理较慢'):reading('on','识别中');
+}
+
 function perceptionService(worker) {
  const row=(state,text)=>service('家庭感知',state,text);
  if(!worker)return row('unknown','未更新');
@@ -32,31 +45,27 @@ function perceptionService(worker) {
  const sessions=(Array.isArray(worker.camera_sessions)?worker.camera_sessions:[])
   .filter(session=>typeof session?.camera==='string'&&session.camera);
  if(!sessions.length)return unavailable?row('degraded','暂不可用'):row('unknown','未更新');
- const open=sessions.filter(session=>session.state!=='shutter_closed');
- if(!open.length)return row('off','镜头已关闭');
-
- const recognizing=session=>session.state==='live'&&session.recognition==='running';
- const active=open.filter(recognizing);
- const waiting=open.filter(session=>!recognizing(session));
- const interrupted=waiting.find(session=>['stale','unavailable','failed'].includes(session.state));
- const recovering=waiting.find(session=>session.recognition==='recovering');
- const measured=active.filter(session=>Number.isFinite(session.latency_ms)&&session.latency_ms>=0);
- const slowest=measured.reduce((latest,session)=>!latest||session.latency_ms>latest.latency_ms?session:latest,null);
- const slow=slowest?.latency_ms>1000;
- const source=interrupted||recovering||waiting[0]||(slow?slowest:null);
- const sourceText=interrupted?'画面中断':recovering?'感知恢复中':waiting.length?({
-  connecting:'正在连接',stopped:'待命',live:'等待画面',
- }[source.state]||'状态未更新'):'处理较慢';
-
+ if(new Set(sessions.map(s=>s.camera)).size!==sessions.length)return row('unknown','未更新');
+ const lanes=sessions.map(cameraReading);
+ const open=lanes.filter(s=>s.state!=='off');
+ if(!open.length)return {...row('off','镜头已关闭'),lanes};
+ const active=open.filter(s=>s.detecting),waiting=open.filter(s=>!s.detecting);
+ const interrupted=waiting.find(s=>s.state==='warning');
+ const recovering=waiting.find(s=>s.state==='recovering');
+ const measured=active.filter(s=>s.ms!==null);
+ const slowest=measured.reduce((latest,s)=>!latest||s.ms>latest.ms?s:latest,null);
+ const slow=slowest?.ms>1000;
+ const limited=active.find(s=>s.state==='limited'||s.state==='waiting');
+ const source=interrupted||recovering||waiting[0]||(slow?slowest:limited);
  let summary;
  if(active.length) {
   const count=waiting.length?active.length+' / '+open.length:active.length;
-  summary=row(interrupted||recovering||slow?'degraded':waiting.length?'waiting':'on',count+' 台感知中');
+  summary=row(interrupted||recovering||limited?'degraded':waiting.length?'waiting':'on',count+' 台感知中');
  }else{
   summary=interrupted?row('degraded','暂不可用'):recovering?row('degraded','正在恢复'):row('waiting','等待画面');
  }
- return {...summary,source:source?{camera:source.camera,text:sourceText}:null,
-  latency:slowest?{ms:slowest.latency_ms,slow,multiple:measured.length>1}:null};
+ return {...summary,lanes,source:source?{camera:source.id,text:source.text}:null,
+  latency:slowest?{ms:slowest.ms,slow,multiple:measured.length>1}:null};
 }
 
 function voiceService(worker){
@@ -112,11 +121,32 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
  section.append(add(h('div',null,{class:'home-aside-heading'}),heading,button(null,()=>go('Settings'),{'aria-label':'Friday 设置',class:'quiet-icon'})),status,list,resources);
  section.querySelector('button').append(icon('settings'));
  const perceptionTitle=h('dt','家庭感知',{tabindex:'-1'}),perceptionValue=h('dd');
- const sourceName=h('span',null,{class:'runtime-camera-name'}),sourceState=h('small');
- let cameraId=null;
- const sourceButton=add(button(null,()=>{if(cameraId)onCamera(cameraId);},{class:'runtime-camera-open'}),
-  icon('video'),sourceName,sourceState,icon('chevron-right'));
- const sourceDetail=add(h('dd',null,{class:'runtime-camera-detail'}),sourceButton);
+ const sourceDetail=h('dd',null,{class:'runtime-camera-detail'});
+ const cameraRows=new Map();
+ function drawCameras(lanes=[]){
+  sourceDetail.hidden=!lanes.length;
+  const wanted=new Set(lanes.map(lane=>lane.id));
+  for(const [id,row] of cameraRows)if(!wanted.has(id)){
+   if(document.activeElement===row.open)perceptionTitle.focus({preventScroll:true});
+   row.open.remove();cameraRows.delete(id);
+  }
+  lanes.forEach(({id,state,text,ms},index)=>{
+   let row=cameraRows.get(id);
+   if(!row){
+    const name=h('span',null,{class:'runtime-camera-name'}),value=h('small');
+    const open=add(button(null,()=>onCamera(id),{class:'runtime-camera-open'}),icon('video'),name,value,icon('chevron-right'));
+    row={name,value,open};cameraRows.set(id,row);
+   }
+   const {open,name,value}=row;
+   const caption=currentDevices.find(d=>d.kind==='camera'&&d.id===id)?.name||'镜头 '+(index+1);
+   const detail=ms===null?text:text+' · '+Math.round(ms)+' ms';
+   if(name.textContent!==caption)name.textContent=caption;
+   if(value.textContent!==detail)value.textContent=detail;
+   open.dataset.state=state;
+   open.setAttribute('aria-label','查看'+caption+'，'+detail);
+   if(sourceDetail.children[index]!==open)sourceDetail.insertBefore(open,sourceDetail.children[index]||null);
+  });
+ }
  const perception=add(h('div',null,{class:'runtime-perception'}),perceptionTitle,perceptionValue,sourceDetail);
  list.append(perception);
  const serviceRows=new Map();
@@ -197,18 +227,7 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
   const [camera,...otherServices]=summary.rows;
   perception.dataset.state=camera.state;
   if(perceptionValue.textContent!==camera.text)perceptionValue.textContent=camera.text;
-  const nextCameraId=camera.source?.camera??null;
-  if(cameraId!==nextCameraId&&document.activeElement===sourceButton)perceptionTitle.focus({preventScroll:true});
-  cameraId=nextCameraId;
-  sourceDetail.hidden=!cameraId;
-  if(cameraId){
-   const name=currentDevices.find(d=>d.kind==='camera'&&d.id===cameraId)?.name;
-   const caption=name||'查看镜头';
-   if(sourceName.textContent!==caption)sourceName.textContent=caption;
-   if(sourceState.textContent!==camera.source.text)sourceState.textContent=camera.source.text;
-   const label=(name?'查看'+name:caption)+'，'+camera.source.text;
-   if(sourceButton.getAttribute('aria-label')!==label)sourceButton.setAttribute('aria-label',label);
-  }
+  drawCameras(camera.lanes);
   for(const [label,{group,value,control}] of serviceRows){
    const row=otherServices.find(item=>item.label===label);
    if(!row&&control&&document.activeElement===control)heading.focus({preventScroll:true});

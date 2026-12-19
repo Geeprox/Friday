@@ -444,7 +444,7 @@ function render() {
   if(page==='Settings'&&!snapshot&&!loading)void refresh();
   if(document.body.dataset.consoleSurface!=='legacy'&&basicExperiencePage!==page&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings'||startsWithOverview())){
     experiencePage=page;
-    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:renderCoreRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
+    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:renderCoreRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
       if(experienceCurrent!==experienceVersion||experiencePage!==page)return;
       experiencePage=null;
       const fallback={Home:renderHome,Devices:renderDevices,Activity:renderActivity,Automations:renderAutomations,Settings:renderSettings}[page];
@@ -1717,7 +1717,8 @@ function showArlConsumers(output, report) {
 }
 function showMilocoStatus(output) {
   const state = milocoStatus;
-  const text = state?.home_readable ? '已读取米家家庭。'
+  const text = state?.authorization_state === 'renewal_rejected' ? '米家续期失败。请在 Miloco 控制台重新绑定原账号。'
+    : state?.home_readable ? '已读取米家家庭。'
     : state?.authorization_state === 'login_required' ? '请在 Miloco 控制台完成账号绑定。'
     : state?.credential_available ? '本机服务凭据已保存，连接后可核对家庭授权。'
     : '暂时无法核对本机凭据，请检查 Miloco 服务。';

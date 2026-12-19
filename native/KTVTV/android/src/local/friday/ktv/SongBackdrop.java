@@ -6,6 +6,9 @@ public final class SongBackdrop {
     private boolean pendingUhd,appliedUhd,attemptedUhd;
     private int attempts=0;
     private long epoch=0,retryAt=0;
+    static boolean preferImage(boolean preferArtwork,boolean enabled,boolean decoded){
+        return preferArtwork&&enabled&&decoded;
+    }
     public boolean select(String value){
         if(song.equals(value))return false;
         song=value;clear();return true;

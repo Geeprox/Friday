@@ -659,29 +659,13 @@ class RecognitionConsumer:
         await self._run(operation)
 
     async def finish(self):
-        if self._native_mode:
-            self._supplied_finishing = True
-            self._expire_if_due()
-            if self._call is not None:
-                try:
-                    await asyncio.shield(self._async_owned_call())
-                except asyncio.CancelledError:
-                    self.invalidate("stopped")
-                    raise
-                except Exception:
-                    if not self._expire_if_due():
-                        self.invalidate("native_failed")
-            self._expire_if_due()
-            if self._report.state == "running":
-                self._set("unknown", "no_input")
-            self.active = False
-            self._native_finished = True
-            self._native_seen.clear()
-            return self.private_worker_result()
-        if self.context is not None and self.context._supplied_faces:
+        supplied = not self._native_mode and self.context is not None and self.context._supplied_faces
+        if self._native_mode or supplied:
             self._supplied_finishing = True
         self._expire_if_due()
-        if self.context is not None and self.context._supplied_faces and self._call is not None and not self._call.done():
+        # 原生模式还要接收已经结束的调用结果。外部人脸只等待未完成的调用。
+        waiting = self._call is not None and (self._native_mode or (supplied and not self._call.done()))
+        if waiting:
             try:
                 await asyncio.shield(self._async_owned_call())
             except asyncio.CancelledError:
@@ -690,7 +674,15 @@ class RecognitionConsumer:
             except Exception:
                 if not self._expire_if_due():
                     self.invalidate("native_failed")
+        if waiting or self._native_mode:
             self._expire_if_due()
+        if self._native_mode:
+            if self._report.state == "running":
+                self._set("unknown", "no_input")
+            self.active = False
+            self._native_finished = True
+            self._native_seen.clear()
+            return self.private_worker_result()
         await self.flush_audio()
         self._expire_if_due()
         if self._feature_sink is not None and self.active and not self.context._people_owner.admits(self.session, self.context.provenance):

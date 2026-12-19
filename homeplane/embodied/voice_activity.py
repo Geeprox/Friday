@@ -1,12 +1,31 @@
 """Local Silero neural speech activity; bounded recurrent state, CPU only."""
 
-from functools import lru_cache
+from threading import Lock
 
 import numpy as np
 
 
-@lru_cache(maxsize=1)
+_session = None
+_session_lock = Lock()
+
+
 def _model_session():
+    global _session
+    # 只串行化首次加载，四个镜头的语音推理仍可并行。
+    with _session_lock:
+        if _session is None:
+            _session = _load_model()
+        return _session
+
+
+def _discard(session):
+    global _session
+    with _session_lock:
+        if _session is session:
+            _session = None
+
+
+def _load_model():
     # 各镜头保留独立的循环状态，模型权重与执行会话共用。
     import onnxruntime as ort
     from homeplane.embodied.paths import MODELS
@@ -46,15 +65,19 @@ class VoiceActivity:
             self.pending = self.pending[512:]
             window = np.concatenate((self.context, chunk), axis=1)
             try:
-                output, self.state = session.run(
+                output, state = session.run(
                     None, {"input": window, "state": self.state, "sr": np.array(16000, dtype=np.int64)}
                 )
+                probability = float(output.reshape(-1)[0])
+                if not 0 <= probability <= 1 or not np.isfinite(state).all():
+                    raise ValueError("invalid_voice_activity")
             except Exception:
-                # 保留语音服务原有的故障退避与重建能力。
-                _model_session.cache_clear()
+                # 旧会话的迟到故障不能清除其他镜头已成功重建的会话。
+                _discard(session)
                 raise
+            self.state = state
             self.context = window[:, -64:]
-            probabilities.append(float(output.reshape(-1)[0]))
+            probabilities.append(probability)
         self.probability = float(np.mean(probabilities)) if probabilities else 0.0
         ratio = sum(p >= 0.5 for p in probabilities) / max(1, len(probabilities))
         return bool(ratio >= 0.3 and rms >= 0.00025), ratio, rms

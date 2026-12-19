@@ -654,7 +654,12 @@ async def test_identity_cleanup_error_still_reaps_the_original_native_vision_chi
     async def wait():process.returncode = 0;return 0
     process.wait = AsyncMock(side_effect=wait)
     recognizer.vision = camera_recognition.VisionProcess('synthetic-vision')
-    recognizer.vision.process = process
+    process.stdin = SimpleNamespace(close=Mock())
+    process.stdout = SimpleNamespace(read=AsyncMock(return_value=b''))
+    spawn = AsyncMock(return_value=process)
+    from unittest.mock import patch
+    with patch('asyncio.create_subprocess_exec', spawn):
+        await recognizer.vision.start()
     recognizer.room = None
     with pytest.raises(RuntimeError, match='^synthetic-identity-close$'):
         await recognizer.close()

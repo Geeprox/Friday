@@ -103,6 +103,22 @@ test('phone distinguishes a retained room from incomplete TV and worker readines
  h.context.state.readiness.ready=true;assert.equal(h.run('readinessHint(state)'),'');
  assert.doesNotMatch(h.run('readinessHint({mac_online:false})'),/房间.*离线|本场.*结束/);
 });
+test('存储告警反映电视现状，房间断线后清除旧的就绪状态',()=>{
+ const h=harness({validRoom:true});
+ h.context.state={mac_online:true,songs:[],queue_revision:0,readiness:{state:'degraded',ready:false,gates:{link_tv:true,tv_media:false}},
+  playback:{online:true,played:[],state:'idle'}};
+ h.run('earEnabled=false;mode="find";applyStatus(state)');
+ assert.equal(h.element('hint').textContent,'电视存储暂不可用，已点歌曲会保留。');
+ assert.equal(h.element('now-title').textContent,'等待点歌');
+ h.run('lastStatusSuccess=roomResumeAt=performance.now()-13000;statusFailure({code:"request_timeout"})');
+ assert.equal(h.element('hint').textContent,'');
+ assert.equal(h.element('player-status').textContent,'正在连接房间');
+ assert.equal(h.element('play-toggle').disabled,true);
+ h.context.state.readiness={ready:true,gates:{link_tv:true,tv_media:true}};
+ h.run('applyStatus(state)');
+ assert.equal(h.element('hint').textContent,'');
+ assert.equal(h.element('connection-status').hidden,true);
+});
 test('background readiness checks stay out of an active performance',()=>{
  const h=harness();
  h.context.state={mac_online:false,readiness:{state:'degraded',ready:false,gates:{link_tv:true,tv_playback:true,

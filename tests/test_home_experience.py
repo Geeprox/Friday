@@ -292,3 +292,30 @@ async def test_media_state_remains_visible_without_control_authority(tmp_path,st
     finally:
         await source.close()
         core.store.close()
+
+
+@pytest.mark.asyncio
+async def test_demo_device_states_are_read_only_and_follow_transport(tmp_path):
+    from homeplane.core import HomeCore
+    from homeplane.simulator import Simulator
+    from homeplane.store import TraceStore
+
+    source = Simulator()
+    core = HomeCore(source, TraceStore(tmp_path / 'sim.sqlite'))
+    owner = HomeExperience(core, SimpleNamespace(path=tmp_path / 'settings.json'), Embodied(), None, Runtime())
+    try:
+        for scenario in ('baseline', 'transport-gap'):
+            source.set_scenario(scenario)
+            result = await owner.overview()
+            devices = {d['id']: d for d in result['devices']}
+            assert result['simulated'] and result['control_count'] == 0
+            assert devices['device:climate.living']['kind'] == 'climate'
+            for entity, kind in [('binary_sensor.door', 'binary_sensor'), ('light.hall', 'light')]:
+                item = devices['device:' + entity]
+                assert item['kind'] == kind and not item['controls']
+                assert item['available'] == (scenario == 'baseline')
+                assert item['readings'][0]['value'] == ('已关闭' if scenario == 'baseline' else None)
+            assert source.managed_actions == []
+    finally:
+        await source.close()
+        core.store.close()

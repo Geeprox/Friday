@@ -5,6 +5,7 @@ import ctypes
 from contextlib import contextmanager, redirect_stderr
 from contextvars import ContextVar
 import argparse
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -34,6 +35,29 @@ def local_host(value: str) -> str:
     return str(address)
 
 
+def _restore_unbound_lan(listener, host, port, *, sleep=time.sleep):
+    """登录时网络尚未就绪，系统可能只交回未绑定的局域网套接字。"""
+    if (listener.getsockname() != ("0.0.0.0", 0) or listener.family != socket.AF_INET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            or type(port) is not int or not 1024 <= port <= 65535
+            or local_host(host) != host or ipaddress.ip_address(host).is_loopback):
+        raise ValueError("launchd_socket_mismatch")
+    # 只在原描述符补绑原地址。地址冲突、权限错误或其他网卡均不能作为后备。
+    for delay in (0, 1, 2, 4, 8, 15):
+        if delay:
+            sleep(delay)
+        try:
+            listener.bind((host, port))
+            break
+        except OSError as error:
+            if error.errno != errno.EADDRNOTAVAIL:
+                raise
+    else:
+        raise ValueError("launchd_socket_unavailable")
+    listener.listen(128)
+
+
 def activate(host, port, *, library=None):
     """Adopt only the exact LAN/loopback listeners declared by our launch agent."""
     lib = library or ctypes.CDLL(None)
@@ -55,6 +79,9 @@ def activate(host, port, *, library=None):
                     listeners.append(listener)
             finally:
                 lib.free(descriptors)
+        if (len(listeners) == 2 and listeners[1].getsockname() == ("127.0.0.1", port)
+                and listeners[0].getsockname() == ("0.0.0.0", 0)):
+            _restore_unbound_lan(listeners[0], host, port)
         expected = {(host, port), ("127.0.0.1", port)}
         actual = {s.getsockname() for s in listeners}
         if (len(listeners) != len(expected) or actual != expected
@@ -84,7 +111,8 @@ def installed_workspace(root, installed_root):
     try:
         if (installed.resolve() != installed or installed.stat().st_uid != os.getuid()
                 or root.resolve() != root or root.stat().st_uid != os.getuid()
-                or root.parent != installed / ".private/worktrees"):
+                or not (root.parent == installed / ".private/worktrees" or
+                        root.parent.parent == Path.home() / ".codex/worktrees" and root.name == installed.name)):
             raise ValueError()
         link = root / ".git"
         pointer = read_pointer(link)

@@ -334,15 +334,58 @@ def test_cameras_share_model_weights_with_independent_voice_state_and_reload_aft
     build = Mock(side_effect=[initial, recovered])
     monkeypatch.setitem(sys.modules, 'onnxruntime', SimpleNamespace(
         SessionOptions=SimpleNamespace, disable_telemetry_events=Mock(), InferenceSession=build))
-    voice_activity._model_session.cache_clear()
-    try:
-        first, second = voice_activity.VoiceActivity(), voice_activity.VoiceActivity()
-        assert build.call_count == 1
-        block = np.full(512, 1800, dtype='<i2').tobytes()
-        with pytest.raises(RuntimeError, match='SYNTHETIC-inference-fault'):
-            first.measure(block)
-        assert second.measure(block)[0]
-        assert build.call_count == 2
-        assert not first.state.any() and (second.state == 1).all()
-    finally:
-        voice_activity._model_session.cache_clear()
+    monkeypatch.setattr(voice_activity, '_session', None)
+    first, second = voice_activity.VoiceActivity(), voice_activity.VoiceActivity()
+    assert build.call_count == 1
+    block = np.full(512, 1800, dtype='<i2').tobytes()
+    with pytest.raises(RuntimeError, match='SYNTHETIC-inference-fault'):
+        first.measure(block)
+    assert second.measure(block)[0]
+    assert build.call_count == 2
+    assert not first.state.any() and (second.state == 1).all()
+
+
+def test_four_cameras_share_one_cold_load_and_ignore_retired_failures(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    gate = threading.Barrier(4)
+    release = threading.Event()
+    entered = threading.Event()
+    sessions = []
+
+    def load():
+        session = object()
+        sessions.append(session)
+        entered.set()
+        assert release.wait(2)
+        return session
+
+    def connect(_):
+        gate.wait(2)
+        return voice_activity.VoiceActivity()
+
+    monkeypatch.setattr(voice_activity, '_session', None)
+    monkeypatch.setattr(voice_activity, '_load_model', load)
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(connect, i) for i in range(4)]
+        assert entered.wait(2)
+        release.set()
+        cameras = [job.result(2) for job in jobs]
+    assert len(sessions) == 1
+    assert len({id(camera.state) for camera in cameras}) == 4
+    voice_activity._discard(sessions[0])
+    replacement = voice_activity._model_session()
+    voice_activity._discard(sessions[0])
+    assert replacement is voice_activity._model_session()
+    assert len(sessions) == 2
+
+
+@pytest.mark.parametrize('probability,hidden', [(float('nan'), 0), (1.1, 0), (.95, float('inf'))])
+def test_invalid_voice_output_never_enters_a_command(monkeypatch, probability, hidden):
+    model = SimpleNamespace(run=lambda _, data: (np.array([probability]), data['state'] + hidden))
+    monkeypatch.setattr(voice_activity, '_session', model)
+    activity = voice_activity.VoiceActivity()
+    with pytest.raises(ValueError, match='invalid_voice_activity'):
+        activity.measure(np.full(512, 1800, dtype='<i2').tobytes())
+    assert voice_activity._session is None and not activity.state.any()

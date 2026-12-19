@@ -6,6 +6,21 @@ import os
 import time
 from collections import deque
 
+from pydantic_core import from_json, to_json
+
+from .media_packet import MediaPacket
+
+
+def decode_packet(data):
+    """主副路共用的采集协议，错误回执保持原分类且不带画面内容。"""
+    try:
+        packet = from_json(data, cache_strings="keys", allow_inf_nan=False)
+    except ValueError:
+        raise json.JSONDecodeError("invalid_capture_json", "", 0) from None
+    if not isinstance(packet, dict):
+        raise ValueError("invalid_capture_packet")
+    return MediaPacket(packet) if packet.get('type') == 'frame' else packet
+
 
 class CaptureOutput:
     def __init__(self, fd, *, on_sent):
@@ -113,6 +128,7 @@ class CaptureOutput:
                 self.ready.clear()
                 await self.ready.wait()
                 continue
-            data = (json.dumps(packet, separators=(",", ":")) + "\n").encode()
+            # 直接生成 UTF-8 字节，避免整帧字符串拼接及重复转码。
+            data = to_json(packet, inf_nan_mode="constants") + b"\n"
             await self._write(memoryview(data))
             self.on_sent(packet["type"])

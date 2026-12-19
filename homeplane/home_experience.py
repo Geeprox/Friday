@@ -212,12 +212,16 @@ class HomeExperience:
                 owner = state_entity_id(state.id, registered)
                 if owner in authorized:
                     control_states.setdefault(owner, state)
-        try:
-            from .embodied.paths import PRIVATE
-            aliases = json.loads((PRIVATE/'device-aliases.json').read_text())
-        except (OSError,ValueError):
-            aliases = {}
-        from .embodied.paths import configuration
+        from .embodied.paths import PRIVATE, configuration
+        aliases = {}
+        # 旧实体别名仅适用于旧来源，不能按空键覆盖原生设备。
+        if snapshot.mode != 'miloco' and any(b.source == 'ha' for e in snapshot.entities for b in e.bindings):
+            try:
+                saved = json.loads((PRIVATE/'device-aliases.json').read_text())
+                if isinstance(saved, dict):
+                    aliases = {key: value for key, value in saved.items() if key and isinstance(value, dict)}
+            except (OSError, ValueError):
+                pass
         try:camera_ids={c['id']:str(c['device']['did']) for c in configuration()['cameras']}
         except (OSError,ValueError,KeyError):camera_ids={}
         camera_dids=set(camera_ids.values())
@@ -236,15 +240,18 @@ class HomeExperience:
             # 同一物理设备的原生属性、服务与动作归入同一张家庭卡片。
             primary = sorted(functions, key=lambda e: {'light':0,'climate':1,'humidifier':1,'water_heater':1,'cover':2,'fan':3,'camera':4,'media_player':5,'lock':6,'sensor':7,'binary_sensor':8,'switch':9}.get(e.kind,20))
             controls=[]
+            named_control = False
             triggers = native_buttons(device, native_did) if scope and native_did and native_buttons else []
             readings=[]
             for e in functions:
-                binding=next((b.external_id for b in e.bindings if b.source=='ha'),'')
-                alias=aliases.get(binding,{})
+                alias = next((aliases[b.external_id] for b in e.bindings
+                              if b.source == 'ha' and b.external_id in aliases), {}) if aliases else {}
                 caps=[c.model_dump(mode='json') for c in e.capabilities if c.access=='write' and c.support=='supported' and c.name in {'humidifier.power','humidifier.humidity','humidifier.mode','water_heater.power','water_heater.mode','light.set','light.color_temperature','switch.set','fan.set','fan.percentage','climate.mode','climate.power','climate.temperature','climate.fan_mode','cover.position','cover.tilt','cover.state','lock.set','media_player.power','media_player.volume','media_player.mute','media_player.playback'}] if e.id in authorized else []
                 native = native_targets.get(e.id)
                 if native is None and not home_presentation.household_function(e,alias,functions):caps=[]
                 if caps:
+                    if alias:
+                        named_control = True
                     attrs=native.attributes() if native else {}
                     o=control_readings.get(e.id)
                     state=control_states.get(e.id)
@@ -289,10 +296,27 @@ class HomeExperience:
                 kind = next((f.kind for f in primary if f.id in native_targets and f.kind != 'switch'), 'trigger')
             if not triggers and not controls and readings and kind in {'light','switch'}:
                 kind='binary_sensor' if all(e.kind=='binary_sensor' for e in functions if e.kind in {'sensor','binary_sensor'}) else 'sensor'
+            if snapshot.mode == 'simulator' and device.simulated and not controls and len(functions) == 1:
+                # 示例灯的写能力与电源读数分开，门磁只给出开合状态。两者都不派生控制权。
+                function = functions[0]
+                capabilities = {c.name for c in function.capabilities}
+                if 'climate.set' in capabilities:
+                    kind = 'climate'
+                elif 'contact' in capabilities or 'light.set' in capabilities:
+                    contact = 'contact' in capabilities
+                    kind = 'binary_sensor' if contact else 'light'
+                    state = observations.get((function.id, 'contact' if contact else 'power'))
+                    if state and state.simulated:
+                        states = {'open': '已打开', 'closed': '已关闭'} if contact else {'on': '已开启', 'off': '已关闭'}
+                        value = states.get(state.value) if isinstance(state.value, str) and state.transport_health == 'online' else None
+                        readings.append(dict(id=function.id, name='门状态' if contact else '电源',
+                            value=value, available=value is not None, unit=None, device_class='door' if contact else 'power',
+                            reported_at=state.source_reported_at or state.integration_written_at,
+                            measured_at=state.measured_at, basis='reported', transport=state.transport_health))
             if kind=='camera':
                 continue # real camera owner supplies a single preview-based item
             name=device.name
-            if controls and not triggers and len(controls)==1 and aliases.get(next((b.external_id for b in entities[controls[0]['id']].bindings if b.source=='ha'),'')):
+            if not triggers and len(controls) == 1 and named_control:
                 name=controls[0]['name']
             if re.fullmatch(r'[a-z0-9]+(?:_[a-z0-9]+)+',name or '') and controls:
                 name=controls[0]['name']

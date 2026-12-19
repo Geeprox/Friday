@@ -32,3 +32,27 @@
  .setup-number { width: 26px; height: 26px; }
  .setup-actions > * { max-width: 100%; white-space: normal; }
 }
+
+.setup-window #setup { max-width: 1024px; }
+.setup-window .setup-brand { display: inline-flex; align-items: center; gap: 12px; }
+.setup-window .setup-brand::before {
+ content: ''; width: 29px; height: 29px; background: url('/desktop/setup/assets/friday.png') center/contain no-repeat;
+}
+.setup-window .setup-intro h1 { font-size: clamp(1.625rem, 3vw, 2.125rem); font-weight: 650; text-wrap: balance; }
+.setup-window .setup-intro p { font-size: 1rem; line-height: 1.75; max-width: 34ch; }
+.connection-setup[data-state=expired] .setup-step:first-child .setup-state { color: var(--warn); font-weight: 600; }
+.connection-setup[data-state=expired] .setup-actions > .setup-link { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.setup-step h3 { display: inline; }
+.setup-step .setup-state { margin: 0 0 0 12px; }
+.setup-step p { line-height: 1.65; }
+@media(min-width: 820px) {
+ .setup-window .connection-setup > div:first-child { display: grid; grid-template-columns: 2fr 3fr; gap: 56px; align-items: start; }
+ .setup-window .setup-intro { position: sticky; top: 48px; }
+ .setup-window .setup-step:first-child { border: none; padding-block-start: 0; }
+ .setup-window .setup-notice { margin-inline-start: calc(40% + 78px); }
+}
+@media(prefers-reduced-motion:no-preference) {
+ .setup-window .setup-intro, .setup-window .setup-steps { animation: setup-appear .24s var(--motion-ease) backwards; }
+ .setup-window .setup-steps { animation-delay: 50ms; }
+ @keyframes setup-appear { from { transform: translateY(6px); opacity: 0; } }
+}

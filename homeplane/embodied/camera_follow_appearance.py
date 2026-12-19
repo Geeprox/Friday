@@ -1,12 +1,12 @@
 """云台转动前后的短时画面对应，仅用于本镜头的跟随决策。"""
 
-import base64
 from dataclasses import dataclass
 import math
 
 import cv2
 import numpy as np
 
+from .camera_follow_frame import follow_jpeg
 from .stable_tracks import valid_box, warp_box
 
 
@@ -34,14 +34,8 @@ def _view(sample):
 
 
 def _decode(sample):
-    jpeg = sample.get('_follow_jpeg')
-    encoded = sample.get('frame')
-    if jpeg is None and isinstance(encoded, str) and len(encoded) <= 2_666_668:
-        try:
-            jpeg = base64.b64decode(encoded, validate=True)
-        except ValueError:
-            return None
-    if isinstance(jpeg, bytes) and 0 < len(jpeg) <= 2_000_000:
+    jpeg = follow_jpeg(sample)
+    if jpeg is not None:
         try:
             return cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
         except cv2.error:

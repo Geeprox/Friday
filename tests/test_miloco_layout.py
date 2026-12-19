@@ -113,3 +113,29 @@ async def test_registered_camera_merges_exact_did_and_retains_scoped_floor_ident
         assert house.did in item["layout_ids"]
     finally:
         house.close()
+
+
+@pytest.mark.asyncio
+async def test_miloco_overview_never_consults_legacy_aliases(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from homeplane.home_experience import HomeExperience
+
+    monkeypatch.setattr(paths, 'PRIVATE', tmp_path)
+    monkeypatch.setattr(paths, 'configuration', lambda: {'cameras': []})
+    house = House(tmp_path, 'light', [(prop('on', 'bool'), False)])
+    source = SimpleNamespace(cameras=lambda: [], configured=lambda: False)
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        assert path.name != 'device-aliases.json'
+        return original(path, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(Path, 'read_text', read)
+        service = HomeExperience(house.core, SimpleNamespace(path=tmp_path/'settings.json'), source, None, None)
+        report = await service.overview()
+        assert report['devices']
+        assert any(item['id'].startswith('miloco:') for item in report['devices'])
+    finally:
+        house.close()

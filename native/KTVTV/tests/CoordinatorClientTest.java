@@ -72,6 +72,18 @@ public final class CoordinatorClientTest {
         check(status.text(6101,true,false).equals("房间已就绪"),"连续个别读取超时不让就绪文案闪动");
         check(status.text(12100,true,false).equals("正在重新连接房间…"),"持续失联仍须显示重连");
         check(status.text(12100,true,true).contains("本地播放继续"),"持续失联仍显示本地播放");
+        check(!status.disconnected(12099)&&status.disconnected(12100),"超时后撤掉旧二维码");
+        status.rejectCredentials();
+        check(status.disconnected(200)&&status.text(200,true,false).contains("密钥"),"拒绝凭据时立即撤销就绪");
+        status.observeRoom(300,false,false);
+        check(!status.disconnected(300)&&status.text(300,false,false).contains("二维码"),"服务恢复后重新获取二维码");
+        status.dependencies(false,true,false,true,true);
+        check(status.text(7000,true,false).contains("点歌服务"),"二维码可用时也要识别离线的制作服务");
+        status.dependencies(false,false,true,true,true);
+        check(status.text(7200,true,false).contains("曲库存储"),"存储未连通");
+        status.dependencies(false,true,true,false,true);
+        check(status.text(7400,true,false).contains("电视连接"),"等待电视首次心跳");
+        status.dependencies(true,true,true,true,true);
         status.observeRoom(13000,true,false);
         check(status.text(16001,true,false).equals("房间已就绪"),"一条异常回包不能自行变成持续异常");
         status.observeRoom(15999,true,false);

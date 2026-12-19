@@ -85,7 +85,8 @@ def _work_identifier(work):
 
 
 def _source_key(song):
-    source, identifier = song.get("audio_origin"), song.get("song_id")
+    # 早期本地已制备曲目没有来源字段，沿用播放队列的普通歌曲语义。
+    source, identifier = song.get("audio_origin", "song"), song.get("song_id")
     return (source, identifier) if source and identifier else None
 
 

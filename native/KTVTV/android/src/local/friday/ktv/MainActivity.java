@@ -48,7 +48,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final SongBackdrop songBackdrop=new SongBackdrop();
     private JSONObject backdropJob;
     private boolean backdropBusy,backgroundsEnabled=true;
-    private volatile boolean aiBackdropVisible;
+    private volatile boolean aiBackdropVisible,movieVisible;
+    private Bitmap stageArt;
+    private boolean preferArtwork=true;
     private final ExecutorService controlActions=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<Runnable>(16));
     private final LocalControlIntent localOriginal=new LocalControlIntent();
     private boolean controlBusy,protocolReady;
@@ -77,6 +79,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private AtomicBoolean transferCancel=new AtomicBoolean();
     private final ArrayList<JSONObject> jobs=new ArrayList<>();
     private final ArrayList<TextView> lyricViews=new ArrayList<>();
+    private int firstLyric,anchorOffset;
+    private TextView lyricAnchor;
+    private boolean jumpToLyric;
     private final Set<String> played=new LinkedHashSet<>();
     private SharedPreferences preferences;
     private final String tvInstance=UUID.randomUUID().toString();
@@ -139,13 +144,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final RemoteShortcuts remoteShortcuts=new RemoteShortcuts();
     private String roomId="";
     private String roomInvitation="";
+    private long invitationRevision;
     private AlertDialog endRoomDialog;
     private long lastCommand,appliedRevision=-1;
     private long roomOriginalRevision=-1;
     private int roomOriginal;
     private boolean controlsInitialized;
     private long nextConnectAttempt;private int connectionFailures;
-    private long nextJobPoll,nextQrPoll,nextDiagnosticPoll,lastControlStateAt;
+    private long nextJobPoll,nextQrPoll,nextDiagnosticPoll,partyCursor;
     private long roomReadSequence,lastAppliedRoomRead;
     private JSONArray roomOrder,roomUpcoming,roomPlayable;
     private long queueRevision=-1;
@@ -156,9 +162,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final VideoSync videoClock=new VideoSync();
     private long videoSeekCount,videoBufferEvents,videoSurfaceFrames,videoPositionMs,videoTargetMs,seekResultMs,videoPrepareCount,routeRestartCount;
     private float videoSpeed=1;private boolean videoSpeedSupported=true;
-    private int activeLine=-1,ticks,accent=0xfffa6670;
+    private int activeLine=-1,ticks,accent=0xffffba79;
     private long shownSecond=-1,shownDurationSecond=-1;
-    private static final int WHITE=0xfff8f7f2,MUTED=0xffd2d7d2;
+    private static final int WHITE=0xfff8f7f2,MUTED=0xffddd4cc;
 
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
@@ -167,6 +173,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         preferences=getSharedPreferences("ktv-private",MODE_PRIVATE);
         applyProvisionedConnection();
+        preferArtwork=preferences.getBoolean("prefer-artwork",true);
         playbackTimeline=new PlaybackTimeline(preferences.getString("playback-epoch",""),preferences.getString("playback-song",""),preferences.getString("playback-media",""));
         played.addAll(preferences.getStringSet("played",new HashSet<String>()));
         audio=(AudioManager)getSystemService(AUDIO_SERVICE);
@@ -216,21 +223,21 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private GradientDrawable surface(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
     private void build(){
         FrameLayout root=new FrameLayout(this);root.setBackgroundColor(Color.BLACK);setContentView(root);
-        page=new FrameLayout(this);page.setBackgroundColor(0xff0c1110);page.setFocusable(true);
+        page=new FrameLayout(this);page.setBackgroundColor(0xff160f11);page.setFocusable(true);
         page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         root.addView(page,new FrameLayout.LayoutParams(-1,-1));
         background=new ImageView(this);background.setScaleType(ImageView.ScaleType.CENTER_CROP);page.addView(background,new FrameLayout.LayoutParams(-1,-1));
         background.addOnLayoutChangeListener((view,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->{
             if(right-left!=oldRight-oldLeft||bottom-top!=oldBottom-oldTop)loadSongBackground();
         });
-        picture=new TextureView(this);picture.setSurfaceTextureListener(this);picture.setAlpha(0);page.addView(picture,new FrameLayout.LayoutParams(-1,-1));
+        picture=new TextureView(this);picture.setSurfaceTextureListener(this);picture.setAlpha(0);movieVisible=false;page.addView(picture,new FrameLayout.LayoutParams(-1,-1));
         lyricContrast=new View(this){
             private final Paint shade=new Paint();
             @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){
                 super.onSizeChanged(w,h,oldw,oldh);
                 if(w>0)shade.setShader(new LinearGradient(0,0,w,0,
-                    new int[]{0x54000000,0x49000000,0x1c000000,0x00000000},
-                    new float[]{0,.14f,.34f,.55f},Shader.TileMode.CLAMP));
+                    new int[]{0x980e0d12,0x840e0d12,0x480e0d12,0x000e0d12},
+                    new float[]{0,.18f,.39f,.68f},Shader.TileMode.CLAMP));
             }
             @Override protected void onDraw(Canvas canvas){canvas.drawRect(0,0,getWidth(),getHeight(),shade);}
         };
@@ -253,13 +260,50 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         page.addView(qrCue,box(100,-2,Gravity.TOP|Gravity.END,28,132));
         smallQr.setOnFocusChangeListener((v,focus)->updateQrFrame(focus));updateQrFrame(false);
         showSmallQr(false);page.addView(smallQr,box(100,100,Gravity.TOP|Gravity.END,28,25));
-        idle=new LinearLayout(this);idle.setOrientation(LinearLayout.VERTICAL);idle.setGravity(Gravity.CENTER);idle.setPadding(dp(20),dp(4),dp(20),dp(4));
-        headline=text("",36,WHITE);headline.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));headline.setGravity(Gravity.CENTER);idle.addView(headline);
-        bigQr=new ImageView(this);bigQr.setPadding(dp(12),dp(12),dp(12),dp(12));bigQr.setBackground(surface(0xffffffff,18));bigQr.setContentDescription("本场点歌二维码");bigQr.setVisibility(View.GONE);
-        int heightDp=(int)(getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density);int qrSize=Math.min(226,Math.max(150,heightDp-285));LinearLayout.LayoutParams qr=new LinearLayout.LayoutParams(dp(qrSize),dp(qrSize));qr.topMargin=dp(22);qr.bottomMargin=dp(16);idle.addView(bigQr,qr);
-        warmupButton=new Button(this);warmupButton.setText("播放暖场");warmupButton.setTextSize(17);warmupButton.setAllCaps(false);warmupButton.setMinWidth(dp(160));warmupButton.setPadding(dp(24),0,dp(24),0);warmupButton.setFocusable(true);warmupButton.setStateListAnimator(null);warmupButton.setContentDescription("随机播放已准备好的暖场歌曲");warmupButton.setTextColor(WHITE);warmupButton.setBackground(surface(0xcc1c2421,24));warmupButton.setOnFocusChangeListener((v,focus)->{warmupButton.setTextColor(focus?0xff101612:WHITE);GradientDrawable d=surface(focus?WHITE:0xcc1c2421,24);d.setStroke(dp(2),focus?WHITE:0x77ffffff);warmupButton.setBackground(d);});warmupButton.setOnClickListener(v->toggleWarmup());page.addView(warmupButton,box(-2,48,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL,32,70));
+        idle=new LinearLayout(this);
+        idle.setOrientation(LinearLayout.HORIZONTAL);
+        idle.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout lead=new LinearLayout(this);
+        lead.setOrientation(LinearLayout.VERTICAL);
+        lead.setGravity(Gravity.START);
+        idle.addView(lead,new LinearLayout.LayoutParams(0,-2,1));
+        headline=text("今晚，唱点什么？",38,WHITE);
+        headline.setMaxLines(2);
+        headline.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headline.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        textShadow(headline,true);
+        lead.addView(headline);
+        bigQr=new ImageView(this);
+        bigQr.setPadding(dp(14),dp(14),dp(14),dp(14));
+        bigQr.setBackground(surface(Color.WHITE,16));
+        bigQr.setContentDescription("本场点歌二维码");
+        bigQr.setVisibility(View.GONE);
+        int heightDp=(int)(getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density);
+        int qrSize=Math.max(148,Math.min(288,(int)(heightDp*.44f)));
+        LinearLayout.LayoutParams qr=new LinearLayout.LayoutParams(dp(qrSize),dp(qrSize));
+        qr.setMarginEnd(dp(36));
+        idle.addView(bigQr,0,qr);
+        warmupButton=new Button(this);
+        warmupButton.setText("播放暖场");
+        warmupButton.setTextSize(17);
+        warmupButton.setAllCaps(false);
+        warmupButton.setMinWidth(dp(160));
+        warmupButton.setPadding(dp(24),0,dp(24),0);
+        warmupButton.setFocusable(true);
+        warmupButton.setStateListAnimator(null);
+        warmupButton.setContentDescription("随机播放已准备好的暖场歌曲");
+        warmupButton.setTextColor(WHITE);
+        warmupButton.setBackground(surface(0xcc281d1d,12));
+        warmupButton.setOnFocusChangeListener((v,focus)->{
+            warmupButton.setTextColor(focus?0xff211510:WHITE);
+            GradientDrawable d=surface(focus?accent:0xcc281d1d,12);
+            d.setStroke(dp(2),focus?WHITE:0x77ffffff);
+            warmupButton.setBackground(d);
+            stageFocus(v,focus);
+        });
+        warmupButton.setOnClickListener(v->toggleWarmup());
         LinearLayout roomFeedback=new LinearLayout(this);
-        roomFeedback.setGravity(Gravity.CENTER);
+        roomFeedback.setGravity(Gravity.CENTER_VERTICAL);
         roomProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleSmall);
         roomProgress.setIndeterminate(true);
         roomProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(MUTED));
@@ -267,9 +311,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         LinearLayout.LayoutParams indicator=new LinearLayout.LayoutParams(dp(18),dp(18));
         indicator.setMarginEnd(dp(12));
         roomFeedback.addView(roomProgress,indicator);
-        notice=text("正在连接房间…",16,MUTED);notice.setGravity(Gravity.CENTER);notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        roomFeedback.addView(notice);idle.addView(roomFeedback);
-        page.addView(idle,box(-1,-2,Gravity.CENTER,140,60));
+        notice=text("正在连接房间…",18,MUTED);notice.setGravity(Gravity.START);notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        textShadow(notice,false);
+        roomFeedback.addView(notice);
+        LinearLayout.LayoutParams feedback=new LinearLayout.LayoutParams(-1,-2);
+        feedback.topMargin=dp(14);
+        lead.addView(roomFeedback,feedback);
+        LinearLayout.LayoutParams action=new LinearLayout.LayoutParams(-2,dp(50));
+        action.topMargin=dp(28);
+        lead.addView(warmupButton,action);
+        page.addView(idle,box(-1,-2,Gravity.CENTER,heightDp<520?48:80,60));
         lyricScroll=new ScrollView(this);lyricScroll.setFillViewport(false);lyricScroll.setVerticalScrollBarEnabled(false);lyricScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);lyricScroll.setClipToPadding(false);lyricScroll.setVisibility(View.GONE);
         lyricScroll.addOnLayoutChangeListener((v,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->{
             if(right-left!=oldRight-oldLeft||bottom-top!=oldBottom-oldTop)requestLyricAlignment();
@@ -277,12 +328,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         lyrics=new LinearLayout(this);lyrics.setOrientation(LinearLayout.VERTICAL);lyricScroll.addView(lyrics,new ScrollView.LayoutParams(-1,-2));FrameLayout.LayoutParams lyricArea=box(-1,-1,Gravity.TOP|Gravity.START,64,94);lyricArea.rightMargin=dp(190);lyricArea.bottomMargin=dp(104);page.addView(lyricScroll,lyricArea);
         mvLyrics=new LinearLayout(this);mvLyrics.setOrientation(LinearLayout.VERTICAL);mvLyrics.setPadding(dp(64),dp(32),dp(64),dp(20));mvLyrics.setVisibility(View.GONE);
         mvPrevious=text("",26,0xffe2e2e2);mvPrevious.setPadding(0,0,0,dp(8));textShadow(mvPrevious,false);mvLyrics.addView(mvPrevious);
-        mvCurrent=text("",34,WHITE);mvCurrent.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));textShadow(mvCurrent,true);mvLyrics.addView(mvCurrent);
+        mvCurrent=text("",38,WHITE);mvCurrent.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));textShadow(mvCurrent,true);mvLyrics.addView(mvCurrent);
         mvNext=text("",22,0xffdddddd);mvNext.setPadding(0,dp(9),0,0);textShadow(mvNext,false);mvLyrics.addView(mvNext);FrameLayout.LayoutParams cues=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);cues.bottomMargin=dp(98);page.addView(mvLyrics,cues);
         trackTitle=text("",19,WHITE);trackTitle.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));FrameLayout.LayoutParams title=box(-1,-2,Gravity.TOP|Gravity.START,32,62);title.rightMargin=dp(170);page.addView(trackTitle,title);
         LinearLayout footer=new LinearLayout(this);footer.setOrientation(LinearLayout.VERTICAL);footer.setPadding(dp(32),dp(12),dp(32),dp(20));
         byline=new LinearLayout(this);byline.setGravity(Gravity.CENTER_VERTICAL);requesterAvatar=new ImageView(this);byline.addView(requesterAvatar,new LinearLayout.LayoutParams(dp(30),dp(30)));requester=text("",14,MUTED);LinearLayout.LayoutParams name=new LinearLayout.LayoutParams(0,-2,1);name.setMarginStart(dp(10));byline.addView(requester,name);nextSong=text("",13,MUTED);nextSong.setGravity(Gravity.END);nextSong.setMaxLines(2);byline.addView(nextSong,new LinearLayout.LayoutParams(0,-2,1));footer.addView(byline);
-        progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(10000);progress.setProgressTintList(android.content.res.ColorStateList.valueOf(WHITE));progress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x80000000));LinearLayout.LayoutParams bar=new LinearLayout.LayoutParams(-1,dp(3));bar.topMargin=dp(12);footer.addView(progress,bar);
+        progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(10000);progress.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));progress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x80000000));LinearLayout.LayoutParams bar=new LinearLayout.LayoutParams(-1,dp(3));bar.topMargin=dp(12);footer.addView(progress,bar);
         clock=text("",11,MUTED);clock.setFontFeatureSettings("tnum");LinearLayout.LayoutParams time=new LinearLayout.LayoutParams(-1,-2);time.topMargin=dp(7);footer.addView(clock,time);page.addView(footer,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));byline.setVisibility(View.GONE);progress.setVisibility(View.INVISIBLE);setTheme("content");
         for(TextView label:new TextView[]{brand,updateBadge,connectionBadge,headline,notice,trackTitle,requester,nextSong,clock})textShadow(label,label==headline);
         partyEffects=new PartyEffectsView(this);page.addView(partyEffects,new FrameLayout.LayoutParams(-1,-1));
@@ -293,7 +344,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         debugShade.setVisibility(View.GONE);
         root.addView(debugShade,new FrameLayout.LayoutParams(-1,-1));
     }
+    private void stageFocus(View view,boolean focused){
+        view.animate().cancel();
+        float scale=focused&&motionEnabled?1.045f:1f;
+        if(motionEnabled)view.animate().scaleX(scale).scaleY(scale).setDuration(155).setInterpolator(stageEase()).start();
+        else{view.setScaleX(1);view.setScaleY(1);}
+    }
     private void updateQrFrame(boolean focused){
+        stageFocus(smallQr,focused);
         GradientDrawable frame=surface(Color.WHITE,12);
         if(focused)frame.setStroke(dp(3),accent);
         smallQr.setBackground(frame);
@@ -321,14 +379,27 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void setTheme(String value){
         if(!Arrays.asList("content","festival","live").contains(value))return;
-        if(background.getDrawable()!=null && theme.equals(value))return;theme=value;accent=theme.equals("festival")?0xffeee353:0xfffa6670;
+        if(background.getDrawable()!=null && theme.equals(value))return;theme=value;accent=theme.equals("festival")?0xffeee353:0xffffba79;
+        progress.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
         if(!aiBackdropVisible)showThemeBackdrop();
-        if(activeLine>=0 && activeLine<lyricViews.size())lyricViews.get(activeLine).setTextColor(theme.equals("festival")?accent:WHITE);
+        TextView active=lyricRow(activeLine);
+        if(active!=null)active.setTextColor(theme.equals("festival")?accent:WHITE);
         if(smallQr.hasFocus())updateQrFrame(true);
     }
     private void showThemeBackdrop(){
+        background.animate().cancel();
+        background.setAlpha(1f);
         aiBackdropVisible=false;
-        try(InputStream in=getAssets().open(theme+".png")){background.setImageBitmap(BitmapFactory.decodeStream(in));}catch(Exception ignored){}
+        // 待机使用舞台原画，切歌复用。低内存或素材损坏时仍有可绘制的底色。
+        try{
+            if(theme.equals("festival")){
+                try(InputStream in=getAssets().open("festival.png")){background.setImageBitmap(BitmapFactory.decodeStream(in));}
+            }else{
+                if(stageArt==null)try(InputStream in=getAssets().open("live.png")){stageArt=BitmapFactory.decodeStream(in);}
+                background.setImageBitmap(stageArt);
+            }
+        }catch(Exception|OutOfMemoryError ignored){background.setImageDrawable(null);}
+        if(background.getDrawable()==null)background.setImageDrawable(new StageLight());
         updateLyricContrast();
     }
     private void updateLyricContrast(){
@@ -353,6 +424,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(!allowed){
             songBackdrop.clear();
             if(aiBackdropVisible)showThemeBackdrop();
+            reconcileVisual();
         }
     }
     private void songBackground(JSONObject job){
@@ -403,8 +475,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         &&currentId.equals(song)&&desired!=null&&hash.equals(desired.optString("sha256"))&&wantsUhd==uhdBackdrop();
                     if(wanted&&bitmap!=null&&songBackdrop.accept(song,hash,request)){
                         bitmap.prepareToDraw();
+                        boolean entering=!aiBackdropVisible;
+                        background.animate().cancel();
+                        background.setAlpha(entering&&motionEnabled?.36f:1f);
                         background.setImageBitmap(bitmap);
+                        if(entering&&motionEnabled)
+                            background.animate().alpha(1f).setDuration(420).setInterpolator(stageEase()).start();
                         aiBackdropVisible=true;
+                        reconcileVisual();
                         updateLyricContrast();
                     }else{
                         songBackdrop.fail(request,SystemClock.elapsedRealtime());
@@ -425,7 +503,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         coordinatorSession.requestOpen();readinessAt=0;coordinatorVisible=false;if(connectionBadge!=null)connectionBadge.setText("");
         connectionEpoch++;controlEpoch++;roomEpoch++;pendingPlay=null;stopAudio(true);protocolReady=false;roomId="";currentFilesJob="";currentOriginal=currentInstrumental=null;client=null;current=null;currentId="";jobs.clear();qrBitmap=null;
         playbackReleases.connectionChanged(null);
-        resetRoomQueue();nextConnectAttempt=nextJobPoll=nextQrPoll=nextDiagnosticPoll=lastControlStateAt=0;connectionFailures=0;
+        resetRoomQueue();nextConnectAttempt=nextJobPoll=nextQrPoll=nextDiagnosticPoll=partyCursor=0;connectionFailures=0;
         roomMessage="正在连接房间…";roomRetry=false;showIdle();
         String origin=preferences.getString("origin",SetupDefaults.ORIGIN),key=preferences.getString("key",SetupDefaults.KEY);
         try{client=new KtvClient(origin,key,new File(getCacheDir(),"audio"));client.instance(tvInstance);notice.setText("正在连接房间…");poll();}
@@ -436,8 +514,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private boolean ownsConnection(KtvClient c,long epoch){return foreground&&autoRoom&&c==client&&epoch==connectionEpoch;}
     private void poll(){
         long now=SystemClock.elapsedRealtime();
-        if(client==null||pollBusy||!foreground||!autoRoom||now<nextConnectAttempt
-            ||protocolReady&&lastControlStateAt!=0&&now-lastControlStateAt<1250)return;
+        // 开房与房间控制互斥。断网时只由当前阶段重连。
+        if(client==null||protocolReady||pollBusy||!foreground||!autoRoom||now<nextConnectAttempt)return;
         pollBusy=true;
         final KtvClient c=client;
         final long epoch=connectionEpoch;
@@ -475,7 +553,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }finally{ui.post(()->pollBusy=false);}});}catch(RejectedExecutionException ignored){pollBusy=false;}
     }
     private boolean acceptRoomSnapshot(JSONObject room,boolean opened,long read){
-        // 两路轮询共享请求顺序，较早请求的迟到结果不能覆盖邀请地址。
+        // 早于已应用快照的结果不能覆盖新邀请地址。
         if(read<=lastAppliedRoomRead)return false;
         lastAppliedRoomRead=read;
         if(opened)updateRoomInvitation(room);
@@ -483,19 +561,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void publishRoom(KtvClient c,JSONObject room,boolean opened,long read){
         if(!acceptRoomSnapshot(room,opened,read))return;
-        connectionFailures=0;nextConnectAttempt=0;
+        connectionFailures=0;nextConnectAttempt=partyCursor=0;
         protocolReady=opened;
         coordinatorVisible=opened&&c.coordinator();
         if(!opened){
             connectionBadge.setText("");
             if(!coordinatorSession.pending()){
-                if(!roomId.isEmpty()&&Boolean.FALSE.equals(room.opt("active"))){
-                    roomEpoch++;controlEpoch++;pendingPlay=null;stopAudio(true);current=null;currentId="";warmup=false;
-                    jobs.clear();resetRoomQueue();
-                }
-                qrBitmap=null;roomId="";showSmallQr(false);bigQr.setVisibility(View.GONE);
-                roomConnection("本场已结束，可重新开启房间。",true);
-                if(current==null)showIdle();
+                if(Boolean.FALSE.equals(room.opt("active")))leaveRoom("本场已结束，可重新开启房间。");
+                else roomPollFailed(new IOException("invalid_room"));
             }else roomOpening();
             return;
         }
@@ -517,10 +590,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(!c.coordinator()||roomReportBusy||(readinessAt!=0&&now-readinessAt<3000))return;
         roomReportBusy=true;readinessAt=now;
         final boolean claims=queueClaims;
+        final long owner=controlEpoch;
         try{roomReports.execute(()->{
             try{
                 if(!ownsConnection(c,epoch))return;
                 c.controlJson("/v1/tv/readiness",readiness(c,claims));
+            }catch(KtvClient.HttpFailure refused){
+                if(refused.televisionChanged())ui.post(()->televisionOwnershipLost(c,owner));
             }catch(Exception ignored){}
             finally{ui.post(()->roomReportBusy=false);}
         });}catch(RejectedExecutionException ignored){roomReportBusy=false;}
@@ -528,12 +604,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void refreshRoomQr(KtvClient c,String room,long epoch){
         if(roomQrBusy||SystemClock.elapsedRealtime()<nextQrPoll)return;
         final String invitation=roomInvitation;
+        final long revision=invitationRevision;
         roomQrBusy=true;
         try{roomQrNetwork.execute(()->{
             final byte[] qr=ownsConnection(c,epoch)?roomQr(c):null;
             ui.post(()->{
                 roomQrBusy=false;
-                if(!acceptsRoomQr(c,room,epoch,invitation))return;
+                if(revision!=invitationRevision||!acceptsRoomQr(c,room,epoch,invitation))return;
                 Bitmap decoded=qr==null?null:BitmapFactory.decodeByteArray(qr,0,qr.length);
                 if(decoded!=null){
                     qrBitmap=decoded;smallQrImage.setImageBitmap(decoded);bigQr.setImageBitmap(decoded);
@@ -546,12 +623,18 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         });}catch(RejectedExecutionException ignored){roomQrBusy=false;}
     }
     private boolean acceptsRoomQr(KtvClient c,String room,long epoch,String invitation){
-        return protocolReady&&ownsConnection(c,epoch)&&room.equals(roomId)&&invitation.equals(roomInvitation);
+        return protocolReady&&(!coordinatorVisible||!coordinatorStatus.disconnected(SystemClock.elapsedRealtime()))
+            &&ownsConnection(c,epoch)&&room.equals(roomId)&&invitation.equals(roomInvitation);
     }
     private void updateRoomInvitation(JSONObject room){
         String invitation=room.optString("join_url");
         if(invitation.isEmpty()||invitation.equals(roomInvitation))return;
+        clearRoomQr();
         roomInvitation=invitation;
+    }
+    private void clearRoomQr(){
+        invitationRevision++;
+        roomInvitation="";
         qrBitmap=null;
         if(qrPreview!=null)qrPreview.dismiss();
         showSmallQr(false);
@@ -581,10 +664,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void roomPollFailed(Exception failure){
         connectionFailures=Math.min(4,connectionFailures+1);
         nextConnectAttempt=SystemClock.elapsedRealtime()+(1L<<connectionFailures)*500;
+        int status=failure instanceof KtvClient.HttpFailure?((KtvClient.HttpFailure)failure).status:0;
+        boolean rejected=status==401||status==403;
+        if(rejected)coordinatorStatus.rejectCredentials();
         refreshCoordinatorStatus();
         String code=failure.getMessage();
         if("nas_connection_required".equals(code))roomConnection("请按菜单键，将服务连接更新为 NAS。",true);
-        else if("unauthorized".equals(code))roomConnection("电视连接密钥未通过验证，请按菜单键检查设置。",true);
+        else if(rejected||"unauthorized".equals(code))roomConnection("电视连接密钥未通过验证，请按菜单键检查设置。",true);
         else if(coordinatorSession.refusal()!=0||coordinatorSession.slow())roomOpening();
         else if(connectionFailures>=2)roomConnection("暂时连不上房间服务，正在重试。",true);
         else roomConnection("正在重新连接房间…",false);
@@ -649,6 +735,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         // 以当前房间的快照为准。上报回执不更新画面，也不延长房间在线时间。
         JSONObject gates=readiness==null?null:readiness.optJSONObject("gates");
         boolean knownDevice=gates!=null&&Boolean.TRUE.equals(gates.opt("link_tv"));
+        coordinatorStatus.dependencies(readiness!=null&&Boolean.TRUE.equals(readiness.opt("ready")),
+            gates!=null&&Boolean.TRUE.equals(gates.opt("nas_data"))&&Boolean.TRUE.equals(gates.opt("nas_media")),
+            gates!=null&&Boolean.TRUE.equals(gates.opt("link_worker")),knownDevice,
+            gates!=null&&Boolean.TRUE.equals(gates.opt("qr")));
         coordinatorStatus.observeRoom(SystemClock.elapsedRealtime(),
             knownDevice&&Boolean.FALSE.equals(gates.opt("tv_playback")),
             knownDevice&&Boolean.FALSE.equals(gates.opt("tv_media")));
@@ -656,7 +746,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void refreshCoordinatorStatus(){
         if(!coordinatorVisible)return;
-        String status=coordinatorStatus.text(SystemClock.elapsedRealtime(),qrBitmap!=null,engine.running);
+        long now=SystemClock.elapsedRealtime();
+        String status=coordinatorStatus.text(now,qrBitmap!=null,engine.running);
+        if(coordinatorStatus.disconnected(now)&&(qrBitmap!=null||!roomInvitation.isEmpty())){
+            clearRoomQr();
+            roomMessage=status;
+            if(current==null&&!loading)showIdle();
+        }
         if(!status.contentEquals(connectionBadge.getText()))connectionBadge.setText(status);
     }
     private int orderIndex(JSONArray values,String id){for(int i=0;i<values.length();i++)if(id.equals(values.optString(i)))return i;return Integer.MAX_VALUE;}
@@ -704,23 +800,39 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private final Runnable controlTick=new Runnable(){public void run(){
         if(!foreground)return;
-        if(client!=null&&autoRoom&&protocolReady&&!controlBusy){
+        if(client!=null&&autoRoom&&protocolReady&&!controlBusy&&SystemClock.elapsedRealtime()>=nextConnectAttempt){
             controlBusy=true;final KtvClient c=client;final long epoch=controlEpoch;
-            final long read=++roomReadSequence;
+            final long read=++roomReadSequence,after=partyCursor;
             try{controlNetwork.execute(()->{try{
-                JSONObject room=c.controlJson("/v1/party",null);
+                JSONObject room=c.roomControl(after);
+                if(!(room.opt("active") instanceof Boolean)||room.optBoolean("active")&&room.optString("room_id").isEmpty())
+                    throw new IOException("invalid_room");
                 ui.post(()->handleControlState(c,epoch,room,read));
-            }catch(Exception ignored){ui.post(()->controlBusy=false);}});}catch(RejectedExecutionException ignored){controlBusy=false;}
+            }catch(Exception failure){ui.post(()->{
+                controlBusy=false;
+                if(!foreground||epoch!=controlEpoch||!protocolReady||c!=client)return;
+                if(failure instanceof KtvClient.HttpFailure&&((KtvClient.HttpFailure)failure).televisionChanged()){
+                    televisionOwnershipLost(c,epoch);
+                    return;
+                }
+                partyCursor=0;
+                roomPollFailed(failure);
+            });}});}catch(RejectedExecutionException ignored){controlBusy=false;}
         }
         ui.postDelayed(this,150);
     }};
     private void handleControlState(KtvClient c,long epoch,JSONObject room,long read){
-        if(!foreground||!autoRoom||epoch!=controlEpoch||c!=client||!protocolReady
-            ||!room.optBoolean("active")||!roomId.equals(room.optString("room_id"))
-            ||!acceptRoomSnapshot(room,true,read)){
+        if(!foreground||!autoRoom||epoch!=controlEpoch||c!=client||!protocolReady){
             controlBusy=false;return;
         }
-        lastControlStateAt=SystemClock.elapsedRealtime();
+        if(!room.optBoolean("active")||!roomId.equals(room.optString("room_id"))){
+            controlBusy=false;
+            publishRoom(c,room,room.optBoolean("active"),read);
+            return;
+        }
+        if(!acceptRoomSnapshot(room,true,read)){controlBusy=false;return;}
+        partyCursor=room.optLong("watch_cursor",0);
+        nextConnectAttempt=connectionFailures=0;
         String priorTheme=theme;
         setTheme(room.optString("theme","content"));
         applyRoom(room);
@@ -746,13 +858,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void televisionOwnershipLost(KtvClient owner,long epoch){
         if(!foreground||!autoRoom||owner!=client||epoch!=controlEpoch||!owner.coordinator())return;
+        leaveRoom("本场已由另一台电视接管。");
+    }
+    private void leaveRoom(String message){
         autoRoom=protocolReady=coordinatorVisible=false;
         connectionEpoch++;controlEpoch++;roomEpoch++;
         coordinatorSession.closed();queueIntent.holdPlayback();stopAudio(true);
         if(qrPreview!=null)qrPreview.dismiss();
         current=null;currentId="";pendingPlay=null;roomId="";roomInvitation="";qrBitmap=null;warmup=false;
         jobs.clear();resetRoomQueue();connectionBadge.setText("");
-        roomMessage="本场已由另一台电视接管。";
+        roomMessage=message;
         showIdle();
     }
     private void switchMusic(){
@@ -931,7 +1046,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         progress.setVisibility(View.INVISIBLE);
         clock.setText("");
         trackTitle.setText("");
-        picture.setAlpha(0);
+        picture.setAlpha(0);movieVisible=false;
         mvLyrics.setVisibility(View.GONE);
         visibleMvLyric=-2;
 
@@ -943,11 +1058,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         boolean unavailable=protocolReady&&!retained&&hasRequest&&next.isEmpty();
         boolean preparing=!next.isEmpty()&&!readyForPerformance(queued);
         boolean showJoinCode=joining&&(!hasRequest||unavailable);
-        headline.setVisibility(joining&&!hasRequest?View.GONE:View.VISIBLE);
-        headline.setText(unavailable?"等待可唱歌曲":queued!=null?SongTitle.display(queued.optString("title","下一首")):hasRequest?"下一首歌曲":"");
+        headline.setVisibility(View.VISIBLE);
+        headline.setText(unavailable?"等待可唱歌曲":queued!=null?SongTitle.display(queued.optString("title","下一首")):hasRequest?"下一首歌曲":autoRoom?"今晚，唱点什么？":"本场已结束");
         bigQr.setVisibility(showJoinCode?View.VISIBLE:View.GONE);
         showSmallQr(joining&&!showJoinCode);
-        String message=joining?"":roomMessage;
+        String message=joining&&!hasRequest?"用手机扫码点歌，或按确定播放暖场":joining?"":roomMessage;
         if(unavailable)message="可在手机上查看已点歌曲";
         else if(protocolReady&&preparing)message=queuePreparation(queued);
         else if(protocolReady&&!next.isEmpty()&&paused)message="歌曲已就绪";
@@ -1465,7 +1580,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             return;
         }
         if(error instanceof KtvClient.HttpFailure){
-            nextConnectAttempt=0;lastControlStateAt=0;
+            nextConnectAttempt=0;partyCursor=0;
         }
         claim.retry(SystemClock.elapsedRealtime());
         setRoomNotice("正在恢复房间连接…",true);
@@ -1537,7 +1652,19 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         return movie!=null&&original!=null&&movie.optString("status").equals("ready")
             &&movie.optString("source_audio_sha256").equals(original.optString("sha256"));
     }
+    // 逐曲图片实际解码完成后才替换 MV。断网、缺图时保留可用画面。
+    private boolean artworkFirst(){
+        return SongBackdrop.preferImage(preferArtwork,backgroundsEnabled,aiBackdropVisible);
+    }
+    private void reconcileVisual(){
+        if(artworkFirst()){
+            videoRequestedSha="";
+            videoFile=null;
+            releaseVideo();
+        }else if(current!=null)maybeLoadVideo(playbackManifest());
+    }
     private void maybeLoadVideo(JSONObject job){
+        if(artworkFirst())return;
         if(current==null||loading||awaitingPlaybackPresentation||!sameAudioEdition(job,current)||!engine.running)return;
         JSONObject original=job.optJSONObject("media").optJSONObject("original");
         JSONObject spec=job.optJSONObject("video");
@@ -1571,20 +1698,21 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void setLyrics(JSONArray value,String title){
         cancelLyricAlignment();
         lyricScroll.scrollTo(0,0);
-        lines=value;activeLine=-1;lyrics.removeAllViews();lyricViews.clear();
+        lines=value;activeLine=-1;firstLyric=0;lyrics.removeAllViews();lyricViews.clear();
         int margin=Math.max(dp(150),lyricScroll.getHeight()/2);lyrics.setPadding(0,margin,0,margin);
         lyricStarts=new long[value.length()];
         mvPrevious.setText("");mvCurrent.setText("");mvNext.setText("");
         countdownLine=-1;countdownValue=0;visibleMvLyric=-2;
         Typeface face=Typeface.create("sans-serif-medium",Typeface.NORMAL);
         if(value.length()==0){TextView line=text(title,38,WHITE);line.setTypeface(face);textShadow(line,true);lyrics.addView(line);return;}
+        for(int i=0;i<value.length();i++)lyricStarts[i]=value.optJSONObject(i).optLong("time_ms");
         int padding=dp(10);
-        for(int i=0;i<value.length();i++){
-            JSONObject cue=value.optJSONObject(i);
-            lyricStarts[i]=cue.optLong("time_ms");
-            // 所有歌词以演唱字号排版，切换高亮时保留换行和位置。
-            TextView line=text(cue.optString("text"),40,MUTED);
-            line.setPadding(0,padding,0,padding);line.setTypeface(face);textShadow(line,false);
+        // 保留完整时间轴。即使 MV 遮住滚动区域，也按整屏高度准备复用行。
+        int count=LyricWindow.capacity(value.length(),getResources().getDisplayMetrics().heightPixels,dp(50));
+        for(int i=0;i<count;i++){
+            TextView line=text("",40,MUTED);
+            line.setPadding(0,padding,0,padding);line.setTypeface(face);
+            bindLyric(line,i);
             line.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             lyrics.addView(line,new LinearLayout.LayoutParams(-1,-2));lyricViews.add(line);
         }
@@ -1693,7 +1821,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void prepareVideo(){
         releaseVideo();
-        if(videoFile==null||!picture.isAvailable()||!foreground||awaitingPlaybackPresentation)return;
+        if(artworkFirst()||videoFile==null||!picture.isAvailable()||!foreground||awaitingPlaybackPresentation)return;
         try{
             videoPrepareCount++;videoClock.reset();videoSeekCount=videoBufferEvents=videoSurfaceFrames=0;
             videoSpeed=1;videoSpeedSupported=false;videoSurface=new Surface(picture.getSurfaceTexture());
@@ -1737,9 +1865,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(cueChanged){
             countdownLine=target;
             countdownValue=lyricCue.countdown;
-            if(previousCue!=target&&previousCue>=0&&previousCue<lyricViews.size())
-                refreshLyricCue(lyricViews.get(previousCue),previousCue,previousCue,false);
-            if(target>=0&&target<lyricViews.size())refreshLyricCue(lyricViews.get(target),target,previousCue,false);
+            TextView old=lyricRow(previousCue),next=lyricRow(target);
+            if(previousCue!=target&&old!=null)refreshLyricCue(old,previousCue,previousCue,false);
+            if(next!=null)refreshLyricCue(next,target,previousCue,false);
         }
         if(video==null||picture.getAlpha()==0||lines.length()==0){
             if(visibleMvLyric!=-2){mvLyrics.setVisibility(View.GONE);visibleMvLyric=-2;}
@@ -1783,6 +1911,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     /** Keeps the just-sung line readable even when a source timestamp advances early. */
     static final class LyricWindow {
+        static int capacity(int total,int height,int rowHeight){
+            int visible=(int)Math.ceil(height/(double)Math.max(1,rowHeight));
+            return Math.min(total,Math.max(7,visible+6));
+        }
+        static int first(int index,int total,int capacity){
+            return Math.max(0,Math.min(total-capacity,index-capacity/2));
+        }
         static int previous(int current,int count){return current>0&&current<count?current-1:-1;}
         static int scrollTarget(int previousTop,int currentTop,int currentBottom,int nextBottom,int height){
             if(height<=0)return 0;
@@ -1794,11 +1929,49 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             return lower<=upper?Math.max(lower,Math.min(centered,upper)):upper;
         }
     }
+    private TextView lyricRow(int index){
+        int local=index-firstLyric;
+        return local>=0&&local<lyricViews.size()?lyricViews.get(local):null;
+    }
+    private void bindLyric(TextView line,int index){
+        line.animate().cancel();
+        line.setSelected(false);line.setTextColor(MUTED);textShadow(line,false);
+        line.setPivotX(0);line.setScaleX(.86f);line.setScaleY(.86f);line.setAlpha(.62f);
+        refreshLyricCue(line,index,-1,true);
+    }
+    private void moveLyricWindow(int index){
+        int size=lyricViews.size(),start=LyricWindow.first(index,lines.length(),size);
+        if(start==firstLyric)return;
+        // 逐句只轮换一行。换行高度不一，布局后以原屏幕位置为动画起点。
+        cancelLyricAlignment();
+        lyricAnchor=lyricRow(index);
+        if(lyricAnchor==null||!lyricAnchor.isLaidOut()||Math.abs(start-firstLyric)>1||Math.abs(index-activeLine)>1){
+            lyricAnchor=null;
+            jumpToLyric=true;
+            firstLyric=start;
+            for(int i=0;i<size;i++)bindLyric(lyricViews.get(i),start+i);
+            return;
+        }
+        anchorOffset=lyricAnchor.getTop()-lyricScroll.getScrollY();
+        boolean forward=start>firstLyric;
+        int from=forward?0:size-1,to=forward?size-1:0;
+        TextView recycled=lyricViews.remove(from);
+        lyrics.removeViewAt(from);
+        firstLyric=start;
+        bindLyric(recycled,start+to);
+        lyricViews.add(to,recycled);
+        lyrics.addView(recycled,to);
+    }
     private void highlightScrollingLyrics(int index){
         int former=activeLine;
+        moveLyricWindow(index);
         activeLine=index;
-        int formerPrevious=LyricWindow.previous(former,lyricViews.size());
-        int previous=LyricWindow.previous(index,lyricViews.size());
+        if(index<0){
+            cancelLyricAlignment();
+            lyricScroll.scrollTo(0,0);
+        }
+        int formerPrevious=LyricWindow.previous(former,lines.length());
+        int previous=LyricWindow.previous(index,lines.length());
         updateLyricTone(former,index,previous);
         updateLyricTone(formerPrevious,index,previous);
         if(previous!=former&&previous!=formerPrevious)updateLyricTone(previous,index,previous);
@@ -1806,13 +1979,19 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         requestLyricAlignment();
     }
     private void updateLyricTone(int row,int currentLine,int previousLine){
-        if(row<0||row>=lyricViews.size())return;
-        TextView line=lyricViews.get(row);
+        TextView line=lyricRow(row);
+        if(line==null)return;
         boolean active=row==currentLine;
-        line.setTextColor(active?(theme.equals("festival")?accent:WHITE):row==previousLine?0xffe2e2e2:MUTED);
-        if(line.isSelected()!=active){
+        line.setTextColor(active?(theme.equals("festival")?accent:WHITE):row==previousLine?0xffffe5c8:0xfff6f1eb);
+        if(line.isSelected()!=active||row==previousLine||line.getAlpha()>.62f){
             line.setSelected(active);
-            line.setBackgroundColor(active?0x80303335:Color.TRANSPARENT);
+            line.setPivotX(0);
+            line.animate().cancel();
+            float tone=active?1f:row==previousLine?.74f:.62f;
+            float scale=active?1f:.86f;
+            if(motionEnabled&&line.isLaidOut())
+                line.animate().alpha(tone).scaleX(scale).scaleY(scale).setDuration(180).setInterpolator(stageEase()).start();
+            else{line.setAlpha(tone);line.setScaleX(scale);line.setScaleY(scale);}
         }
         textShadow(line,active);
     }
@@ -1824,6 +2003,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         lyricScroll.postInvalidateOnAnimation();
     }
     private void cancelLyricAlignment(){
+        lyricAnchor=null;jumpToLyric=false;
         if(alignmentPosted){
             lyricScroll.getViewTreeObserver().removeOnPreDrawListener(alignLyrics);
             alignmentPosted=false;
@@ -1840,10 +2020,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     };
     private void alignDisplayedLyrics(){
         int index=activeLine;
-        if(!foreground||lyricScroll.getVisibility()!=View.VISIBLE||index<0||index>=lyricViews.size())return;
-        TextView line=lyricViews.get(index);
-        TextView before=lyricViews.get(Math.max(0,index-1)),after=lyricViews.get(Math.min(lyricViews.size()-1,index+1));
+        TextView line=lyricRow(index);
+        if(!foreground||lyricScroll.getVisibility()!=View.VISIBLE||line==null)return;
+        TextView before=lyricRow(Math.max(0,index-1)),after=lyricRow(Math.min(lines.length()-1,index+1));
+        if(lyricAnchor!=null){
+            lyricScroll.scrollTo(0,lyricAnchor.getTop()-anchorOffset);
+            lyricAnchor=null;
+        }
         int y=LyricWindow.scrollTarget(before.getTop(),line.getTop(),line.getBottom(),after.getBottom(),lyricScroll.getHeight());
+        if(jumpToLyric){jumpToLyric=false;lyricScroll.scrollTo(0,y);return;}
         if(lyricMotion!=null&&lyricMotion.isRunning()&&lyricMotionTarget==y)return;
         if(lyricMotion!=null){lyricMotion.cancel();lyricMotion=null;}
         int displayed=lyricScroll.getScrollY();
@@ -1861,7 +2046,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(picture.getAlpha()!=0||!videoRendered||!videoReady||videoSeeking||!foreground||!engine.backingPresented())return;
         long ms=engine.playheadFrames/48,target=ms+videoOffsetMs;
         if(target<0||target>=videoDurationMs-40)return;
-        picture.setAlpha(1);
+        picture.setAlpha(1);movieVisible=true;
         // 新画面先显示同一播放时刻的歌词，再收起滚动歌词。
         updateMvLyrics(ms);
         showScrollingLyrics(false);
@@ -1869,7 +2054,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void hideVideoSurface(){
         if(picture.getAlpha()==0)return;
-        picture.setAlpha(0);
+        picture.setAlpha(0);movieVisible=false;
         mvLyrics.setVisibility(View.GONE);
         visibleMvLyric=-2;
         boolean hasSong=current!=null;
@@ -1923,12 +2108,21 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void maintenance(){
         List<String> items=new ArrayList<>();
         if(qrBitmap!=null)items.add("手机点歌");
-        items.addAll(Arrays.asList("声音","连接设置","软件更新","黑屏调试"));
+        items.addAll(Arrays.asList("声音","演唱画面","连接设置","软件更新","黑屏调试"));
         if(client!=null&&!roomId.isEmpty())items.add("结束本场");
         new AlertDialog.Builder(this).setTitle("房间设置").setItems(items.toArray(new String[0]),(dialog,which)->{
             switch(items.get(which)){
                 case "手机点歌":enlargeQr();break;
                 case "声音":sound();break;
+                case "演唱画面":
+                    new AlertDialog.Builder(this).setTitle("演唱画面")
+                        .setSingleChoiceItems(new String[]{"逐曲 AI 背景优先","MV 优先"},preferArtwork?0:1,(choice,selected)->{
+                            preferArtwork=selected==0;
+                            preferences.edit().putBoolean("prefer-artwork",preferArtwork).apply();
+                            reconcileVisual();
+                            choice.dismiss();
+                        }).setNegativeButton("返回",null).show();
+                    break;
                 case "连接设置":connection();break;
                 case "软件更新":softwareUpdate();break;
                 case "黑屏调试":setDebugScreen(true);break;
@@ -1973,7 +2167,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             if(owner!=null)data.put("tv_cache_bytes",owner.mediaCache.bytes()).put("tv_cache_limit",owner.mediaCache.limit());
             data.put("apk_version",installedVersion)
                 .put("warmup_active",warmup).put("warmup_pool",warmupJobs.size()).put("lyric_lines",lines.length())
-                .put("song_background_visible",aiBackdropVisible&&!videoReady)
+                .put("song_background_visible",aiBackdropVisible&&!movieVisible)
                 .put("next_prefetched",!prefetchedId.isEmpty())
                 .put("video_seek_count",videoSeekCount).put("video_drift_abs_ms",Math.abs(videoClock.drift))
                 .put("video_buffer_events",videoBufferEvents).put("video_surface_frames",videoSurfaceFrames)
@@ -2025,10 +2219,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(endRoomDialog!=dialog||isDestroyed())return;
         if(client!=owner||connectionEpoch!=epoch||!room.equals(roomId)){dialog.dismiss();return;}
         if(!closed){dialogueClosing(dialog,false);return;}
-        autoRoom=false;protocolReady=coordinatorVisible=false;connectionEpoch++;roomEpoch++;controlEpoch++;
-        coordinatorSession.closed();pendingPlay=null;qrBitmap=null;roomId="";roomInvitation="";
-        jobs.clear();resetRoomQueue();stopAudio(true);current=null;currentId="";currentManifest=null;
-        showIdle();connectionBadge.setText("");headline.setText("本场已结束");setRoomNotice("选择开启房间即可继续。",false);
+        leaveRoom("选择开启房间即可继续。");
         dialog.dismiss();
     }
     private final AudioDeviceCallback devices=new AudioDeviceCallback(){
@@ -2057,6 +2248,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         boolean enabled=ValueAnimator.areAnimatorsEnabled();
         if(enabled==motionEnabled)return;
         motionEnabled=enabled;
+        if(!enabled&&warmupButton!=null){stageFocus(warmupButton,false);stageFocus(smallQr,false);}
         roomProgress.setVisibility(noticeWaiting&&enabled?View.VISIBLE:View.GONE);
         if(!enabled){
             cancelLyricAlignment();
@@ -2146,12 +2338,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putBoolean("debug_screen",debugScreen);}
     @Override protected void onStart(){
         super.onStart();foreground=true;
+        // 返回前台立即刷新连接与设备能力，保留本场开房请求及明确拒绝结果。
+        nextConnectAttempt=partyCursor=readinessAt=0;
         refreshMotionPreference();
         if(current!=null&&!engine.running)clock.setText("已暂停");
         ui.post(tick);ui.post(controlTick);
     }
     @Override protected void onStop(){
-        foreground=false;controlEpoch++;pendingPlay=null;
+        foreground=false;controlEpoch++;connectionEpoch++;pendingPlay=null;
         cancelLyricAlignment();lyricScroll.animate().cancel();lyricScroll.setAlpha(1f);
         prefetchCancel.set(true);ui.removeCallbacks(tick);ui.removeCallbacks(controlTick);
         localOriginal.clear();queueIntent.pause();stopAudio(true);

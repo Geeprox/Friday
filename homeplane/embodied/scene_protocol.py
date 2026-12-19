@@ -4,7 +4,7 @@ import math
 import re
 
 MAX_JPEG = 2 * 1024 * 1024
-MAX_REQUEST = (MAX_JPEG + 2) // 3 * 4 + 8192
+MAX_REQUEST = MAX_JPEG + 8192
 MAX_REPLY = 128 * 1024
 CLASSES = {'person': '人体', 'chair': '椅子', 'sofa': '沙发',
            'soft_furniture': '软体家具', 'table': '桌子'}

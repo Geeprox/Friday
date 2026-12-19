@@ -152,3 +152,20 @@ test('recording recovery stays quiet while exhausted persistence becomes actiona
  assert.equal(homeAttention([],[],[],{state:'unavailable',unconfirmed:1})[0].title,'有提醒的保存结果待核对');
  assert.equal(homeAttention([],[],[],{state:'unavailable',partial:1})[0].title,'有提醒画面未完整保存');
 });
+
+test('四路状态区分识别、视角限制、恢复和关闭，不带入过期延迟',()=>{
+ const worker={configured:true,owned:true,state:'live',camera_sessions:[
+  {camera:'a',state:'live',recognition:'running',latency_ms:85},
+  {camera:'b',state:'live',recognition:'running',latency_ms:101,view_state:'limited'},
+  {camera:'c',state:'connecting',recognition:'recovering',latency_ms:800},
+  {camera:'d',state:'shutter_closed',latency_ms:90},
+ ]};
+ const row=()=>homeServiceSummary({worker}).rows[0];
+ assert.equal(row().text,'2 / 3 台感知中');
+ assert.deepEqual(row().lanes.map(({text,ms})=>[text,ms]),[
+  ['识别中',85],['视角受限',101],['感知恢复中',null],['已关闭',null],
+ ]);
+ worker.camera_sessions[2].camera='a';
+ assert.equal(row().state,'unknown');
+ assert.equal(row().lanes,undefined);
+});

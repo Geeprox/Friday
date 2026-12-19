@@ -1,8 +1,8 @@
 :root{
  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
  -webkit-font-smoothing:antialiased;color-scheme:light dark;--control-radius:12px;
- --paper:#fff;--ink:#222522;--muted:#686d68;--line:#e7e9e6;--accent:#c94149;
- --action-ink:#fff;--input:#f4f5f3;--focus:#313c34;--hover:#eaede8;--track:#80877f;
+ --paper:#fff;--ink:#291f1c;--muted:#71655f;--line:#e9e3df;--accent:#ae451f;
+ --action-ink:#fff;--input:#f6f3f0;--focus:#743c22;--hover:#f2e7df;--track:#80877f;
  --cover-outline:#0000001a;--player-shadow:#0002;
  --scene:url('./content.png?v=4');
  --motion-press:150ms;--motion-state:150ms;--motion-panel:190ms;--motion-ease:cubic-bezier(.2,0,0,1);
@@ -10,8 +10,8 @@
 }
 @media(prefers-color-scheme:dark){
  :root{
-  --paper:#191c19;--ink:#f3f4f0;--muted:#bec5bc;--line:#3c423c;--accent:#ff7d84;
-  --action-ink:#251918;--input:#282d28;--focus:#edf2e9;--hover:#353b35;--track:#8d988b;
+  --paper:#181314;--ink:#fff7ed;--muted:#d3c2b8;--line:#453838;--accent:#ffb77e;
+  --action-ink:#251918;--input:#2e2425;--focus:#edf2e9;--hover:#3e3030;--track:#8d988b;
   --cover-outline:#ffffff1a;--player-shadow:#0006;
  }
 }
@@ -246,4 +246,19 @@ body.has-player .toast{bottom:var(--player-space)}
  .queue-entry:not(:disabled),.search-entry:not(:disabled){
   transition:scale var(--motion-press) var(--motion-ease),background-color var(--motion-state) var(--motion-ease);
  }
+}
+
+body[data-theme=content] .hero {
+ background: radial-gradient(ellipse at 92% 0%,#ffd4ac 0%,transparent 60%),linear-gradient(115deg,#fffaf5,#fff5ec);
+}
+body[data-theme=content] .hero .queue-entry { background:var(--paper);border-color:transparent; }
+body[data-theme=content] .hero .brand svg { stroke:var(--accent); }
+body[data-theme=content] #search { box-shadow:inset 0 0 0 1px var(--line); }
+body[data-theme=content] #search:focus-within { box-shadow:inset 0 0 0 2px var(--accent); }
+@media(prefers-color-scheme:dark) {
+ body[data-theme=content] .hero { background: radial-gradient(ellipse at 92% 0%,#834024,transparent 65%),linear-gradient(115deg,#20171b,#351d1c); }
+}
+@media(prefers-reduced-motion:no-preference) {
+ .queue-entry,.identity-button,.artist-picker button { transition:transform var(--motion-press) var(--motion-ease),background-color var(--motion-state); }
+ .queue-entry:active,.identity-button:active,.artist-picker button:active { transform:scale(.97); }
 }

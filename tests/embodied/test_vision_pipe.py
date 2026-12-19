@@ -6,7 +6,6 @@ import base64
 import secrets
 import time
 from collections import deque
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -145,6 +144,8 @@ async def test_oversized_input_is_refused_before_writing_a_child_pipe():
 
 def owned_port():
     process = pipe()
+    process.stdin.close = Mock()
+    process.stdout.read = AsyncMock(return_value=b'')
     process.returncode = None
     process.terminate = process.kill = Mock(side_effect=lambda: setattr(process, 'returncode', 0))
     process.wait = AsyncMock(return_value=0)
@@ -157,7 +158,7 @@ def camera_ports(monkeypatch, fault):
     capture.stdout.readline.side_effect = queue.get
     clock = [20.]
     monkeypatch.setattr(vision_pipe, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(vision_pipe, 'request_vision', partial(request_vision, timeout=.03))
+    monkeypatch.setattr(vision_pipe, 'WARM_TIMEOUT', .03)
     spawn = AsyncMock(side_effect=[capture, failed, replacement])
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
 
@@ -237,6 +238,10 @@ async def test_primary_vision_failure_restarts_only_recognition_and_rebinds_fres
     for name in ('reap','invalidate_calibration','calibration_source','primary_frame_current','scene_frame_current',
                  'primary_recovery_frame','view','preview_status','preview_frame','interaction_game_window','run_source'):
         actual('homeplane/embodied/worker.py', name, owner)
+    from homeplane.embodied.media_packet import media_bytes
+    owner['media_bytes'] = media_bytes
+    for helper in ('registration_masks', 'frame_identities'):
+        actual('homeplane/embodied/camera_recognition.py', helper, owner)
     task = asyncio.create_task(owner['run_source'](1))
     state = owner['state']
     request = SimpleNamespace(client=SimpleNamespace(host='127.0.0.1'))
@@ -378,3 +383,149 @@ async def test_secondary_vision_failure_keeps_preview_and_privacy_gate_on_same_c
         if not task.done():
             task.cancel()
         await asyncio.gather(task,return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_warm_stall_retires_only_vision_and_restores_cold_start_deadline(monkeypatch):
+    processes = [owned_port(), owned_port()]
+    spawn = AsyncMock(side_effect=processes)
+    request = AsyncMock(side_effect=[dict(boxes=[], poses=[]), TimeoutError(), dict(boxes=[], poses=[])])
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    monkeypatch.setattr(vision_pipe, 'request_vision', request)
+    owner = vision_pipe.VisionProcess('synthetic')
+    failed = Mock()
+    try:
+        assert await owner.detect({}, on_failure=failed)
+        assert await owner.detect({}, on_failure=failed) is None
+        failed.assert_called_once_with('TimeoutError')
+        assert processes[0].returncode == 0 and owner.process is None
+        assert await owner.detect({}, on_failure=failed) is None
+        owner.retry_at = 0
+        assert await owner.detect({}, on_failure=failed)
+        assert [call.kwargs.get('timeout', 12) for call in request.await_args_list] == [12, 3, 12]
+        assert owner.process is processes[1]
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_late_vision_spawn_keeps_ownership_until_reaped(monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    first, next_process = owned_port(), owned_port()
+    current = first
+
+    async def launch(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return current
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', launch)
+    owner = vision_pipe.VisionProcess('synthetic')
+    failed = Mock()
+    task = asyncio.create_task(owner.detect({'jpeg': 'A'}, on_failure=failed))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert await owner.detect({'jpeg': 'B'}, on_failure=failed) is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert owner.slot and not owner.reaper.done()
+        release.set()
+        await asyncio.wait_for(asyncio.shield(owner.reaper), 1)
+        assert first.returncode == 0 and not owner.slot and owner.process is None
+        first.stdin.write.assert_not_called()
+        first.stdin.close.assert_called_once()
+        current = next_process
+        assert await owner.detect({'jpeg': 'FRESH'}, on_failure=failed)
+        assert owner.process is next_process
+        failed.assert_not_called()
+    finally:
+        release.set()
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_native_reply_does_not_survive_cancellation(monkeypatch):
+    first, second = owned_port(), owned_port()
+    waiting = asyncio.Event()
+
+    async def stall():
+        waiting.set()
+        await asyncio.Event().wait()
+
+    first.stdout.readline.side_effect = stall
+    drained = asyncio.Event()
+    chunks = iter([b'partial', b''])
+
+    async def read(_):
+        chunk = next(chunks)
+        if not chunk:
+            drained.set()
+        return chunk
+
+    first.stdout.read.side_effect = read
+    first.wait.side_effect = drained.wait
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(side_effect=[first, second]))
+    owner = vision_pipe.VisionProcess('synthetic')
+    failed = Mock()
+    task = asyncio.create_task(owner.detect({'jpeg': 'FIRST'}, on_failure=failed))
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await owner.detect({'jpeg': 'SECOND'}, on_failure=failed)
+        assert first.returncode == 0 and owner.process is second
+        assert first.stdout.read.await_count == 2
+        first.stdin.close.assert_called_once()
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_primary_rois_use_fast_encoding_without_accepting_nonfinite_data(monkeypatch):
+    transport = pipe()
+    encoder = Mock(wraps=vision_pipe.to_json)
+    monkeypatch.setattr(vision_pipe, 'to_json', encoder)
+    for boxes in ([], [dict(x=.2, y=.3, w=.4, h=.5)]):
+        row = dict(jpeg='SYNTHETIC', face_jpeg=None, person_rois=boxes, attention_enabled=True)
+        await request_vision(transport, row)
+        assert json.loads(transport.stdin.write.call_args.args[0]) == row
+    assert encoder.call_count == 2
+    with pytest.raises(ValueError, match='invalid_vision_request'):
+        await request_vision(transport, dict(jpeg='A', person_rois=[dict(x=float('nan'))]))
+    assert transport.stdin.write.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_four_vision_children_recover_one_full_output_pipe_without_restarting_peers():
+    import sys
+
+    healthy = "import sys\nfor line in sys.stdin.buffer: print('{\"boxes\":[],\"poses\":[]}',flush=True)"
+    blocked = "import sys\nsys.stdin.buffer.readline()\nsys.stdout.buffer.write(b'x'*500000)\nsys.stdout.flush()"
+    owners = [vision_pipe.VisionProcess(sys.executable) for _ in range(4)]
+    for i, owner in enumerate(owners):
+        owner.command = (sys.executable, '-B', '-c', blocked if i == 0 else healthy)
+        owner.limit = 16384
+    faults = [Mock() for _ in owners]
+
+    async def batch():
+        return await asyncio.wait_for(asyncio.gather(*(
+            owner.detect({'jpeg': 'SYNTHETIC'}, on_failure=callback)
+            for owner, callback in zip(owners, faults, strict=True))), 6)
+
+    try:
+        result = await batch()
+        assert result[0] is None and all(result[1:])
+        faults[0].assert_called_once_with('ValueError')
+        assert not owners[0].slot and owners[0].process is None
+        peers = [owner.process for owner in owners[1:]]
+        owners[0].command = (sys.executable, '-B', '-c', healthy)
+        owners[0].retry_at = 0
+        assert all(await batch())
+        assert peers == [owner.process for owner in owners[1:]]
+        assert all(not callback.called for callback in faults[1:])
+    finally:
+        closed = await asyncio.gather(*(owner.close() for owner in owners))
+        assert all(closed)
+        assert all(owner.process is None and not owner.slot for owner in owners)

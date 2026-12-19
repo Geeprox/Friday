@@ -112,6 +112,10 @@ async def test_status_api_keeps_secondary_health_and_retires_it_with_its_owner(t
             assert response.status_code==200
             assert response.json()['camera_sessions'][1]['latency_ms']==1090
             worker.assert_awaited_once_with('/api/status')
+            slim = (await client.get('/api/embodied/status?coverage=true')).json()
+            worker.assert_awaited_with('/api/coverage')
+            assert set(slim) == {'owned', 'state', 'capture_enabled', 'camera_sessions'}
+            assert slim['camera_sessions'] == response.json()['camera_sessions']
             worker.side_effect=ValueError('embodied_operation_unavailable')
             unavailable=(await client.get('/api/embodied/status')).json()
             assert unavailable['state']=='unavailable' and unavailable['camera_sessions']==[]

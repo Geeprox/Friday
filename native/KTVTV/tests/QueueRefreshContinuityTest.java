@@ -83,6 +83,13 @@ public final class QueueRefreshContinuityTest {
         yes(!(Boolean)receive.invoke(activity,client,"same-room",1L,old.invitation)
             &&(Boolean)receive.invoke(activity,client,"same-room",1L,fresh.invitation),
             "only the newest invitation on the same live room can receive an image");
+        long revision=field("invitationRevision").getLong(activity);
+        Method invalidate=MainActivity.class.getDeclaredMethod("clearRoomQr");
+        invalidate.setAccessible(true);
+        invalidate.invoke(activity);
+        yes(!(Boolean)receive.invoke(activity,client,"same-room",1L,fresh.invitation),"stale QR after disconnect");
+        yes((Boolean)accept.invoke(activity,fresh,true,3L)
+            &&field("invitationRevision").getLong(activity)>revision,"same invitation after reconnection starts a new image request");
         field("protocolReady").setBoolean(activity,false);
         yes(!(Boolean)receive.invoke(activity,client,"same-room",1L,fresh.invitation),
             "a late image cannot publish during connection recovery");

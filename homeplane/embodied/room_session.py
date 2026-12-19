@@ -1,7 +1,6 @@
 """Asynchronous Room facade. Native state belongs to one killable child."""
 
 import asyncio
-import base64
 import json
 import secrets
 import sys
@@ -9,6 +8,7 @@ import threading
 import time
 import weakref
 
+from .media_packet import write_picture
 from .local_child import LocalChild, owned
 from .room_protocol import (
     HAND_FIELDS,
@@ -72,16 +72,12 @@ class RoomSession:
         self.reset_pending = True
         self.draft = None
 
-    async def _exchange(self, action, value, frame):
+    async def _exchange(self, action, value, frame, picture=b""):
         self.sequence += 1
         process = self.owner.process
-        process.stdin.write(
-            packet(
-                dict(v=1, nonce=self.nonce, sequence=self.sequence, action=action, frame=frame, value=value),
-                MAX_REQUEST,
-            )
-        )
-        await process.stdin.drain()
+        header = packet(dict(v=2, nonce=self.nonce, sequence=self.sequence, action=action,
+                             frame=frame, value=value), MAX_REQUEST)
+        await write_picture(process.stdin, header, picture, MAX_REQUEST)
         raw = await process.stdout.readline()
         if not raw or len(raw) > MAX_REPLY or not raw.endswith(b"\n"):
             raise ValueError("room_protocol_invalid")
@@ -90,7 +86,7 @@ class RoomSession:
             not isinstance(reply, dict)
             or set(reply) != {"v", "nonce", "sequence", "action", "frame", "result"}
             or type(reply["v"]) is not int
-            or reply["v"] != 1
+            or reply["v"] != 2
             or type(reply["sequence"]) is not int
             or reply["sequence"] != self.sequence
             or reply["nonce"] != self.nonce
@@ -106,13 +102,13 @@ class RoomSession:
             self.nonce, self.sequence = secrets.token_hex(16), 0
             async with asyncio.timeout(self.startup_timeout):
                 await self.owner.start()
-                if await self._exchange("open", dict(jpeg=base64.b64encode(picture).decode()), frame) != {}:
+                if await self._exchange("open", dict(jpeg_bytes=len(picture)), frame, picture) != {}:
                     raise ValueError("room_protocol_invalid")
             self.ready = True
         if not current():
             return None
         async with asyncio.timeout(self.timeout):
-            return await self._exchange(action, value, frame)
+            return await self._exchange(action, value, frame, picture if action == "register" else b"")
 
     def _retire(self, reason, operation=None):
         self.ready = False
@@ -203,7 +199,7 @@ class RoomSession:
         result = await self._call(
             "register",
             dict(
-                jpeg=base64.b64encode(picture).decode(),
+                jpeg_bytes=len(picture),
                 masks=masks,
                 now=now,
                 motion_until=self.command_until,

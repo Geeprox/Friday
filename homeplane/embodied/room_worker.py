@@ -1,12 +1,12 @@
 """Stateful native Room owner. Its private pipe never records live frames."""
 
-import base64
 import json
 import os
 import re
 import sys
 from pathlib import Path
 
+from .media_packet import read_picture
 from .room_protocol import MAX_JPEG, MAX_REPLY, MAX_REQUEST, packet
 
 
@@ -50,7 +50,7 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
                 not isinstance(request, dict)
                 or set(request) != {"v", "nonce", "sequence", "action", "frame", "value"}
                 or type(request["v"]) is not int
-                or request["v"] != 1
+                or request["v"] != 2
                 or type(request["sequence"]) is not int
                 or request["sequence"] != sequence + 1
                 or not isinstance(request["nonce"], str)
@@ -65,19 +65,14 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
             nonce, sequence = request["nonce"], request["sequence"]
             action, value = request["action"], request["value"]
             if action in {"open", "register"}:
-                jpeg = value.get("jpeg")
-                if not isinstance(jpeg, str) or len(jpeg) > (MAX_JPEG + 2) // 3 * 4:
-                    return
-                picture = base64.b64decode(jpeg, validate=True)
-                if not 0 < len(picture) <= MAX_JPEG:
-                    return
-            if action == "open" and room is None and sequence == 1 and set(value) == {"jpeg"}:
+                picture = read_picture(reader, value.get("jpeg_bytes"), min(MAX_JPEG, MAX_REQUEST-len(raw)))
+            if action == "open" and room is None and sequence == 1 and set(value) == {"jpeg_bytes"}:
                 room = factory(folder, picture)
                 result = {}
             elif (
                 action == "register"
                 and room is not None
-                and set(value) == {"jpeg", "masks", "now", "motion_until", "reset"}
+                and set(value) == {"jpeg_bytes", "masks", "now", "motion_until", "reset"}
             ):
                 if (
                     not isinstance(value["masks"], list)
@@ -130,7 +125,7 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
             writer.write(
                 packet(
                     dict(
-                        v=1,
+                        v=2,
                         nonce=nonce,
                         sequence=sequence,
                         action=action,
@@ -143,7 +138,7 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
             writer.flush()
             # The image is an ephemeral input, not an idle worker cache.
             if action in {"open", "register"}:
-                del picture, jpeg
+                del picture
             del raw, request, value, result
         except Exception:
             return  # Fixed parent diagnostic; never emit private native errors.

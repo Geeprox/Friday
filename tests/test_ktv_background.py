@@ -255,6 +255,8 @@ async def test_same_song_across_sources_shares_legacy_background_and_regenerates
         "model": config.image_model, "song_ref": track, "prompt_version": PROMPT_VERSION,
         "sha256": hashlib.sha256(image).hexdigest(),
     })
+    assert images.cached_for({"song_id": "678", "title": "合成歌"})["id"] == legacy
+    assert not images.cached_for({"song_id": "678", "title": "合成歌", "audio_origin": "mv"})
     assert images.request(live)["id"] == images.request(cloud)["id"] == legacy
     assert not prompts
     for song in (track, live, cloud):

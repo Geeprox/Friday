@@ -1,10 +1,10 @@
 """Owned camera sessions: bounded previews, identity and whole-home recognition."""
 
 import asyncio
-import base64
 import json
 import secrets
 import time
+
 
 from .capture_environment import capture_environment
 from .camera_view_recovery import ViewRecall
@@ -15,6 +15,7 @@ from .camera_follow_picker import CameraFollowPicker
 from .camera_intent import (
     CAMERA_MODES, PET_MODES, TARGET_MODES, CameraIntentStore, camera_intent_readback, finish_camera_survey,
 )
+from .media_packet import media_bytes
 from .camera_audio import AudioIngress
 from .camera_provenance import camera_source_context
 from .frame_sampling import CAPTURE_IDLE_TIMEOUT, CAPTURE_RECEIVE_TIMEOUT, offer_frame
@@ -263,7 +264,9 @@ class PreviewPool:
         mode = item.get('mode')
         item.update(mode=mode if mode in CAMERA_MODES else 'auto' if self.recognize else 'hold',
                     control_epoch=item.get('control_epoch', 0)+1, control=None, manual_tasks=set(),
-                    source_active=False, state='connecting', recognition_recovering=False)
+                    source_active=False, recognition_recovering=False)
+        if item.get('state') != 'shutter_closed':
+            item['state'] = 'connecting'
         latest = None
         stage='initializing'
         wall_epoch = self.wall.begin(selected['id']) if self.wall else None
@@ -323,6 +326,7 @@ class PreviewPool:
             if not is_open:
                 item['state'] = 'shutter_closed'
                 return
+            item['state'] = 'connecting'
             if self.recognize or (self.control_camera and selected.get('takeover') is True):
                 stage='camera_lease'
                 from .ptz_control import CameraLease, Transport
@@ -375,13 +379,12 @@ class PreviewPool:
             queue = asyncio.Queue(maxsize=1)
             last_video_lease=0.0
             async def receive():
+                from homeplane.embodied.capture_output import decode_packet
                 nonlocal last_video_lease
                 reason, error_class = 'source_closed', None
                 try:
                     while line := await process.stdout.readline():
-                        packet = json.loads(line)
-                        if not isinstance(packet, dict):
-                            raise ValueError('invalid_capture_packet')
+                        packet = decode_packet(line)
                         if packet.get('type') == 'motor_result':
                             future = waiters.get(packet.get('request_id'))
                             if future is not None and not future.done():future.set_result(packet)
@@ -685,11 +688,11 @@ class PreviewPool:
                         stage='capture'
                     if pipeline is not None:
                         from homeplane.people.live import analyze
-                        await analyze(pipeline, base64.b64decode(packet.get("face_jpeg") or packet["jpeg"]))
+                        await analyze(pipeline, media_bytes(packet, "face_jpeg" if packet.get("face_jpeg") else "jpeg"))
                     if not self.source_current(selected['id'], process):break
                     if not item["frames"]:
                         item["expires"] = max(item["expires"], time.monotonic() + 60)
-                    frame = base64.b64decode(packet.get("preview") or packet["jpeg"])
+                    frame = media_bytes(packet, "preview" if packet.get("preview") else "jpeg")
                     # 只记录这张已处理画面的耗时，丢弃的识别结果不能覆盖上次读数。
                     age = time.time() - packet["received_at"]
                     item.update(

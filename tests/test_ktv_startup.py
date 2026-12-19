@@ -17,7 +17,7 @@ def test_launch_agent_reuses_only_existing_api_port_and_fixed_entry(tmp_path):
     assert not any('token' in s.lower() for s in value['ProgramArguments'])
 
 
-def test_launch_agent_accepts_only_registered_worktree_for_existing_installation(tmp_path):
+def test_launch_agent_accepts_only_registered_worktree_for_existing_installation(tmp_path, monkeypatch):
     from homeplane.ktv_startup import installed_workspace
 
     installed = tmp_path / "installed"
@@ -33,6 +33,15 @@ def test_launch_agent_accepts_only_registered_worktree_for_existing_installation
     assert arguments[:3] == [str(installed / ".venv/bin/python"), str(source / "scripts/ktv_server.py"), "serve"]
     assert arguments[arguments.index("--config") + 1] == str(installed / "data/ktv/config.json")
     assert arguments[arguments.index("--public-config") + 1] == str(installed / "data/ktv/nas.json")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    external = tmp_path / ".codex/worktrees/task" / installed.name
+    external.mkdir(parents=True)
+    (external / ".git").write_text(f"gitdir: {registry}\n")
+    with pytest.raises(ValueError):
+        installed_workspace(external, installed)
+    (registry / "gitdir").write_text(f"{external / '.git'}\n")
+    assert installed_workspace(external, installed) == installed
+    (registry / "gitdir").write_text(f"{source / '.git'}\n")
     unrelated = tmp_path / "other-installation"
     unrelated.mkdir()
     with pytest.raises(ValueError, match="unregistered_installation_worktree"):
@@ -369,3 +378,31 @@ def test_storage_blocked_socket_path_also_drains_and_drain_errors_stay_successfu
     assert guarded_run(lambda args:called.append(True),command,emit=events.append,fingerprint_fn=fingerprint,drain_fn=unknown_listener) == 0
     assert events[-2:] == [{'status':'startup_blocked','code':'startup_listener_unavailable'},
                            {'status':'startup_blocked','code':'startup_budget_unavailable'}]
+
+
+def test_lan_recovery_waits_only_for_the_registered_address():
+    import errno
+    import socket
+    from unittest.mock import Mock, call
+    from homeplane.ktv_startup import _restore_unbound_lan
+
+    listener = Mock(family=socket.AF_INET)
+    listener.getsockname.return_value = ("0.0.0.0", 0)
+    listener.getsockopt.side_effect = lambda level, kind: socket.SOCK_STREAM if kind == socket.SO_TYPE else 0
+    listener.bind.side_effect = [OSError(errno.EADDRNOTAVAIL, "网络准备中"), None]
+    target = ("192.168.10.5", 8769)
+    waits = []
+    _restore_unbound_lan(listener, *target, sleep=waits.append)
+    assert waits == [1] and listener.bind.call_args_list == [call(target), call(target)]
+    listener.listen.assert_called_once_with(128)
+    listener.bind.side_effect = OSError(errno.EADDRINUSE, "端口占用")
+    with pytest.raises(OSError):
+        _restore_unbound_lan(listener, *target, sleep=waits.append)
+    assert waits == [1]
+    for address in ("0.0.0.0", "127.0.0.1", "8.8.8.8"):
+        with pytest.raises(ValueError):
+            _restore_unbound_lan(listener, address, 8769)
+    listener.getsockname.return_value = ("192.168.10.6", 8769)
+    with pytest.raises(ValueError):
+        _restore_unbound_lan(listener, *target)
+    assert listener.bind.call_count == 3

@@ -1,5 +1,7 @@
 """用受控的同源画面模拟巡航动作，覆盖重启、超界和无运动。"""
 
+import json
+
 import pytest
 
 from homeplane.embodied.camera_director import CameraDirector
@@ -54,3 +56,66 @@ def test_unexpected_direction_or_end_stop_cannot_be_repeated(tmp_path, target):
     patrol.observe(frame(19, target), 19)
     assert patrol.route(frame(20), 20, 'right') is None
     assert not CameraPatrol(tmp_path, 'a' * 64).permits(frame(20), 20, 'right')
+
+
+def test_dense_feedback_and_manual_end_stop(tmp_path):
+    patrol = CameraPatrol(tmp_path, 'a' * 64)
+    patrol.dispatched(frame(1), 1, 'right', automatic=False)
+    for t in (2.1, 2.2, 2.3, 2.4, 2.5):
+        patrol.observe(frame(t, .62), t)
+    assert patrol.permits(frame(3), 3, 'right')
+    patrol.dispatched(frame(3), 3, 'right', automatic=False)
+    with pytest.raises(RuntimeError, match='camera_view_limit'):
+        patrol.dispatched(frame(4), 4, 'right', automatic=False)
+    for t in (4.2, 4.7):
+        patrol.observe(frame(t), t)
+    assert not CameraPatrol(tmp_path, 'a' * 64).permits(frame(5), 5, 'right')
+    for sample in (frame(15), frame(15, visible=False)):
+        with pytest.raises(RuntimeError, match='camera_view_limit'):
+            patrol.dispatched(sample, 15, 'right', automatic=False)
+    patrol.dispatched(frame(16), 16, 'left', automatic=False)
+    patrol.observe(frame(18, .38), 18)
+    patrol.observe(frame(18.5, .38), 18.5)
+    patrol.dispatched(frame(19, .38), 19, 'right', automatic=False)
+
+
+def test_manual_reverse_does_not_wait_for_end_stop(tmp_path):
+    patrol = CameraPatrol(tmp_path, 'a' * 64)
+    patrol.dispatched(frame(1), 1, 'right', automatic=False)
+    patrol.dispatched(frame(2), 2, 'left', automatic=False)
+    assert patrol.movement.direction == 'left'
+
+
+def test_no_motion_survives_reconnect_and_process_restart(tmp_path):
+    patrol = CameraPatrol(tmp_path, 'a' * 64)
+    teach(patrol)
+    for start, x in ((10, .5), (20, .7)):
+        patrol.dispatched(frame(start, x), start, 'right', automatic=False)
+        for t in (start + 2, start + 2.5):
+            patrol.observe(frame(t, x), t)
+    restored = CameraPatrol(tmp_path, 'a' * 64)
+    for owner in (patrol, restored):
+        for x in (.501, .7):
+            sample = dict(frame(32, x), session_id='reconnected')
+            assert not owner.permits(sample, 32, 'right')
+            with pytest.raises(RuntimeError, match='camera_view_limit'):
+                owner.dispatched(sample, 32, 'right', automatic=False)
+        with pytest.raises(RuntimeError, match='camera_view_limit'):
+            owner.dispatched(frame(33, visible=False), 33, 'right', automatic=False)
+        owner.dispatched(frame(34), 34, 'left', automatic=False)
+    # 更换设备或定位参考时不复用旧位置。
+    CameraPatrol(tmp_path, 'd' * 64).dispatched(frame(35), 35, 'right', automatic=False)
+    CameraPatrol(tmp_path, 'a' * 64).dispatched(frame(36, revision='c' * 24), 36, 'right', automatic=False)
+
+
+def test_legacy_route_is_readable_but_invalid_stops_invalidate_automatic_paths(tmp_path):
+    patrol = CameraPatrol(tmp_path, 'a' * 64)
+    teach(patrol)
+    doc = json.loads(patrol.path.read_text())
+    legacy = dict(doc, version=1)
+    del legacy['stops']
+    patrol.path.write_text(json.dumps(legacy))
+    assert CameraPatrol(tmp_path, 'a' * 64).permits(frame(10), 10, 'right')
+    for invalid in (None, {}, '', [['invalid', 'right', [.5, .5]]], [[doc['edges'][0]['reference'], 'up', [1, 2]]]):
+        patrol.path.write_text(json.dumps(dict(doc, stops=invalid)))
+        assert not CameraPatrol(tmp_path, 'a' * 64).permits(frame(10), 10, 'right')

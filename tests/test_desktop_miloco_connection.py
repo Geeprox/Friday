@@ -27,6 +27,8 @@ def desktop(tmp_path, monkeypatch):
     upstream = Upstream(tmp_path)
 
     async def reply(request):
+        if request.url.path == "/api/miot/status":
+            return httpx.Response(200, json={"code": 0, "data": getattr(upstream, "binding", {})})
         if request.url.path == "/api/miot/friday/changes":
             return httpx.Response(404)
         return await upstream.serve(request)
@@ -290,3 +292,48 @@ def test_desktop_reads_the_official_miloco_profile_without_shell(tmp_path, monke
     monkeypatch.delenv("MILOCO_HOME")
     pointer.write_text("MILOCO_HOME=/ignored; arbitrary-command\n")
     assert settings.miloco_config_path == tmp_path / ".openclaw/miloco/config.json"
+
+@pytest.mark.asyncio
+async def test_cloud_rebind_without_local_credential_rotation(desktop):
+    backend, wrapper, upstream = desktop
+    revision = backend.connection_configuration()["authorizationRevision"]
+    upstream.binding = {"is_bound": False, "auth_state": "degraded", "uid": "private"}
+    try:
+        await wrapper._restore_revision(revision)
+        public = (await wrapper.authorization_status()).body
+        assert b"login_required" in public and b"private" not in public
+        assert (await wrapper.connect())["failure"] == "miloco_authorization_required"
+        assert not upstream.requests
+        upstream.binding = {"is_bound": False, "auth_state": "ok"}
+        await wrapper._restore_revision(revision)
+        assert not upstream.requests
+        upstream.binding["is_bound"] = True
+        await wrapper._restore_revision(revision)
+        assert (await wrapper.status())["homeReadable"]
+        assert backend.connection_configuration()["authorizationRevision"] == revision
+        owner = wrapper.inner
+        upstream.binding["auth_state"] = "degraded"
+        await wrapper._restore_revision(revision)
+        assert b"renewal_rejected" in (await wrapper.authorization_status()).body
+        upstream.binding["is_bound"] = False
+        await wrapper._restore_revision(revision)
+        assert not (await wrapper.status())["homeReadable"]
+        seen = len(upstream.requests)
+        upstream.binding = {"is_bound": True, "auth_state": "ok"}
+        await wrapper._restore_revision(revision)
+        assert (await wrapper.status())["homeReadable"]
+        assert len(upstream.requests) > seen
+        assert wrapper.inner is owner and not upstream.controls
+    finally:
+        await wrapper.close()
+
+
+@pytest.mark.asyncio
+async def test_transient_negative_binding_is_not_a_login_refusal(desktop):
+    backend, wrapper, upstream = desktop
+    upstream.binding = {"is_bound": False, "auth_state": "ok"}
+    try:
+        await wrapper._restore_revision(backend.connection_configuration()["authorizationRevision"])
+        assert (await wrapper.status())["homeReadable"] and not upstream.controls
+    finally:
+        await wrapper.close()

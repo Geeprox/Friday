@@ -13,8 +13,17 @@ public final class MediaCache {
  private final Map<String,Integer> plays=new LinkedHashMap<>();
  public MediaCache(File root)throws IOException{this(root,DEFAULT_LIMIT);}
  public MediaCache(File root,long limit)throws IOException{
-  this.root=root;this.limit=limit;if(limit<=0||(!root.isDirectory()&&!root.mkdirs()))throw new IOException("cache_unavailable");
+  this.root=root;this.limit=limit;if(limit<=0)throw new IOException("cache_unavailable");
+  ensureDirectory();
   for(File f:files())if(f.getName().endsWith(".part"))synchronized(activePartials){if(!activePartials.contains(f.getAbsolutePath()))f.delete();}
+ }
+ private void ensureDirectory()throws IOException{
+  if(!root.isDirectory()&&!root.mkdirs()&&!root.isDirectory())throw new IOException("cache_unavailable");
+ }
+ synchronized void prepareReadinessProbe()throws IOException{
+  ensureDirectory();
+  // Android 可能清理应用缓存。空间不足时复用下载的清理规则，保留正在使用的媒体。
+  if(root.getUsableSpace()<MIN_FREE)reserve(null,0);
  }
  private File[] files(){File[] all=root.listFiles((dir,name)->name.matches("[a-f0-9]{64}(?:\\.(?:wav|m4a|pcm|mp4|png|jpg|part)|-[a-f0-9]{32}\\.part)"));return all==null?new File[0]:all;}
  public File beginPartial(String sha)throws IOException{
@@ -37,6 +46,7 @@ public final class MediaCache {
  public long limit(){return limit;}
  public synchronized void reserve(File target,long size)throws IOException{
   if(size<0||size>limit)throw new IOException("cache_full");
+  ensureDirectory();
   long held=0;
   for(long transfer:reserved.values())held+=transfer;
   File[] all=files();

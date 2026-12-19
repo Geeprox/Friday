@@ -80,39 +80,56 @@ class CameraPatrol:
     def __init__(self, directory, source):
         self.path = Path(directory) / 'verified-patrol.json'
         self.source = source
-        self.edges = self._load()
+        self.edges, self.stops = self._load()
         self.movement = None
 
     def _load(self):
         if not isinstance(self.source, str) or not re.fullmatch('[a-f0-9]{64}', self.source):
-            return []
+            return [], []
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd) as handle:
                 info = os.fstat(handle.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o077 or not 0 < info.st_size <= 8192):
-                    return []
+                        or info.st_mode & 0o077 or not 0 < info.st_size <= 16384):
+                    return [], []
                 document = json.load(handle)
-            if document['source'] != self.source or document['version'] != 1 or len(document['edges']) > MAX_EDGES:
-                return []
+            version = document['version']
+            if (document['source'] != self.source or type(version) is not int or version not in (1, 2)
+                    or not isinstance(document['edges'], list) or len(document['edges']) > MAX_EDGES):
+                return [], []
+            rows = document['stops'] if version == 2 else []
+            if not isinstance(rows, list) or len(rows) > MAX_EDGES:
+                return [], []
+            stops = []
+            for reference, direction, coordinates in rows:
+                if (direction not in AXES or not valid_coordinates(coordinates)
+                        or not re.fullmatch('[a-f0-9]{24}:[a-f0-9]{24}', reference)):
+                    return [], []
+                stops.append((reference, direction, tuple(coordinates)))
             return [Edge(row['reference'], row['direction'], tuple(row['start']), tuple(row['end']))
-                    for row in document['edges']]
+                    for row in document['edges']], stops
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
-            return []
+            return [], []
 
     def _persist(self):
         if self.source is None:
             return False
         try:
-            atomic(self.path, dict(version=1, source=self.source, edges=[
+            atomic(self.path, dict(version=2, source=self.source, stops=self.stops, edges=[
                 dict(reference=e.reference, direction=e.direction, start=e.start, end=e.end) for e in self.edges]))
         except OSError:
             return False
         return True
 
+    def _stopped(self, position, direction):
+        # 位置随定位参考解释，采集会话重建不会改变同一参考的坐标系。
+        return any(d == direction and (position is None or (
+            ref == position.reference and math.dist(xy, position.coordinates) <= MATCH_RADIUS))
+            for ref, d, xy in self.stops)
+
     def _edge(self, position, direction):
-        if position is None or self.movement is not None:
+        if position is None or self.movement is not None or self._stopped(position, direction):
             return None
         matches = [edge for edge in self.edges if edge.reference == position.reference
                    and edge.direction == direction and math.dist(edge.start, position.coordinates) <= MATCH_RADIUS]
@@ -128,12 +145,18 @@ class CameraPatrol:
 
     def dispatched(self, sample, now, direction, *, automatic):
         position = visible_position(sample, now)
-        if not automatic:
+        # 同一位置已经出现稳定的无位移反馈，不能仅靠等待就再次向外推。
+        if self._stopped(position, direction):
+            raise RuntimeError('camera_view_limit')
+        # 手动同向连按也要等视觉反馈。反向退出可以立即中止上一动作。
+        if not automatic and self.movement is not None:
+            if self.movement.direction == direction and 0 <= now - self.movement.sent <= 8:
+                raise RuntimeError('camera_view_limit')
             self.movement = None
         edge = self._edge(position, direction)
-        if automatic:
-            if edge is None:
-                raise RuntimeError('camera_view_limit')
+        if automatic and edge is None:
+            raise RuntimeError('camera_view_limit')
+        if edge is not None:
             # 派发前取下这一条。采集重启时没有成功反馈，旧转向也不会重试。
             self.edges.remove(edge)
             if not self._persist():
@@ -153,12 +176,24 @@ class CameraPatrol:
         if position.reference != move.origin.reference:
             return
         prior = move.candidate
-        move.candidate = position
-        if prior is None or position.observed - prior.observed < .35:
+        # 以稳定段首帧计时，避免高帧率下总用相邻两帧比较、永远无法确认。
+        if prior is not None and position.observed <= prior.observed:
             return
-        if math.dist(prior.coordinates, position.coordinates) > MATCH_RADIUS:
+        if prior is None or math.dist(prior.coordinates, position.coordinates) > MATCH_RADIUS:
+            move.candidate = position
+            return
+        if position.observed - prior.observed < .35:
             return
         self.movement = None
+        if math.dist(move.origin.coordinates, position.coordinates) <= MATCH_RADIUS:
+            self.stops.append((move.origin.reference, move.direction, move.origin.coordinates))
+            self.stops = self.stops[-MAX_EDGES:]
+            # 清除与新限位重叠的旧起点，避免定位抖动再次触发同向自动移动。
+            self.edges = [edge for edge in self.edges if edge.reference != move.origin.reference
+                          or edge.direction != move.direction
+                          or math.dist(edge.start, move.origin.coordinates) > 2 * MATCH_RADIUS]
+            self._persist()
+            return
         if not moves_toward(move.origin.coordinates, position.coordinates, move.direction):
             return
         if move.expected is not None and math.dist(position.coordinates, move.expected.end) > MATCH_RADIUS:

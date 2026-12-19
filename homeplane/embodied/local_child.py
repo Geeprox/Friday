@@ -108,6 +108,10 @@ class LocalChild:
 
     async def close(self):
         self.closed = True
+        return await self.wait_retired()
+
+    async def wait_retired(self):
+        """故障恢复与最终关闭共用退出确认，等待超时后仍追踪原进程。"""
         self.retire()
         if self.reaper is not None:
             try:

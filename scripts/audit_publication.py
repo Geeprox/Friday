@@ -33,8 +33,20 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/miloco-panel-speech.png': '31d1baf8b04f44d0559411a740ed7a1c6e6b495d9e6c852e7c98448880f6c3da',
     'docs/screenshots/miloco-planner-connection.png': 'd9f1b9fb568b7bba05d33bed641aa5fa6d4778f08f6d85774c912dc6a8a36bc6',
     # 从隔离浏览器的模拟家庭与房间截取，按本次确认的字节放行。
+    'docs/screenshots/friday-camera-status.png':
+        '690d949cd3c7a73ca0690f89fdb20d9becdacffb55fb33c5904c205595d00809',
+    'docs/screenshots/friday-camera-status-mobile.png':
+        '8b77abc7e0abf92512cb28a497f4e956da127dc6c4d8c624f331bfb3ea1bce5c',
+    'docs/screenshots/friday-home-rooms.png':
+        'a1676f33b05eea80d89063f2370310b62710fdfe3a3522e220bba5f5c9b3ad35',
+    'docs/screenshots/friday-home-mobile.png':
+        'cfc1ce81afc701af7d1631c37fbf25b442ebce9dde7c324bac2d52c2ce1ebf74',
+    'docs/screenshots/miloco-reauthorize.png':
+        'a682e643bac58856836006f1c3e4ad132f8aa38b0e9e0889632f016a2a879b18',
+    'docs/screenshots/ktv-stage-preview.png':
+        '98b29187fa47da6ca313fdfd71c6a3a04510248397f3da7a96d7c318a4026052',
     'docs/screenshots/console-dark-device.png':
-        '4065116d4829e4ff30986f6f4c99ecffc707bec51c3d4fc90f9c39a02da01195',
+        '5dc30caa7bb97c6692696ae5cfda0c902bfc822650728f5dd58dcde76d438c43',
     'docs/screenshots/ktv-mobile-dark-sound.png':
         'dae71add526d7ef92b7136d816031c791311c27cf95eba1180e38fbbf7606734',
     # 固定合成镜头状态截图，输入来自 camera-perception.html，不连接设备。
@@ -75,7 +87,7 @@ SYNTHETIC_MEDIA = {
         'af54db78fcf411bae932151e41bb6ffd0798a0ff2e834abd16eaa620c561bbb6',
     # 手机首页、队列和声音面板，示例房间和内容均由测试夹具提供。
     'docs/screenshots/ktv-mobile-home.png':
-        'ee92022ad285a21d5d39447053b2337febcb2b0cae9df7680cac60de37835561',
+        '0ac685e758a6ebd085bef3f70b4c63717b1665bd823c72d9a8ca77d808678010',
     'docs/screenshots/ktv-mobile-queue.png':
         'b8427a69ffde57b69b4994fe0afee6ef3aa1db7dac980b14b0c065be7eb7b085',
     'docs/screenshots/ktv-mobile-sound.png':
@@ -241,8 +253,6 @@ SYNTHETIC_MEDIA = {
         'a1f318cbd2d02ce033bc05256938d48edf26cd440abd4df01bb6b2a57999f038',
     'native/KTVTV/android/assets/avatars.png':
         'c3f3238419f9699684ca673d193df14574703b1254d1375654f92c6628b1a03e',
-    'native/KTVTV/android/assets/content.png':
-        '698c3ff2823457e6d8b560def271f6329e8403761155647022454d98bb5d85a5',
     'native/KTVTV/android/assets/festival.png':
         'b8bf5b6294f9b0052d78ad5405abbf0ec8c29303488312bffe5353aa697b5ac4',
     'native/KTVTV/android/assets/live.png':

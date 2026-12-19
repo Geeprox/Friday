@@ -4,11 +4,12 @@ import time
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
 
 class SceneDetector:
     def __init__(self, model):
+        import onnxruntime as ort
+
         ort.disable_telemetry_events()
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
@@ -23,7 +24,7 @@ class SceneDetector:
         began = time.monotonic()
         image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
         if image is None:
-            return {"objects": [], "scene_ms": 0}
+            raise ValueError('scene_frame_unavailable')
         height, width = image.shape[:2]
         scale = min(640 / width, 640 / height)
         resized = cv2.resize(image, (round(width * scale), round(height * scale)))
@@ -33,6 +34,9 @@ class SceneDetector:
         canvas[dh : dh + resized.shape[0], dw : dw + resized.shape[1]] = resized
         blob = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
         prediction = self.session.run(None, {self.input: blob})[0][0].T
+        # 损坏的模型输出不能被阈值过滤成正常空场景。
+        if prediction.ndim != 2 or not prediction.shape[0] or prediction.shape[1] < 65:
+            raise ValueError('scene_frame_unavailable')
         objects = []
         classes = [
             (0, "person", "人体"),
@@ -45,7 +49,12 @@ class SceneDetector:
             classes += [(15, 'cat', '猫'), (16, 'dog', '狗')]
         for class_id, name, label in classes:
             threshold = .75 if class_id in (15, 16) else 0.45 if class_id == 0 else 0.20
-            rows = prediction[prediction[:, 4 + class_id] > threshold]
+            scores_for_class = prediction[:, 4 + class_id]
+            if not np.isfinite(scores_for_class).all():
+                raise ValueError('scene_frame_unavailable')
+            rows = prediction[scores_for_class > threshold]
+            if not np.isfinite(rows[:, :4]).all():
+                raise ValueError('scene_frame_unavailable')
             boxes = []
             scores = []
             for row in rows:

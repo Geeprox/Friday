@@ -1456,3 +1456,90 @@ def test_restart_before_first_tv_open_keeps_the_one_time_legacy_adoption_availab
             assert db.execute("SELECT initialized FROM coordinator_household WHERE id=1").fetchone()[0] == 1
     finally:
         reopened.coordinator.close()
+
+
+def test_tv_control_wait_follows_commits_but_never_holds_a_read_transaction(store, monkeypatch):
+    coordinator = store.coordinator
+    instance, party = started(store)
+    room, _, _ = admitted(store, party)
+    first = coordinator.watch_party(instance, 0)
+    entered = threading.Event()
+    wait = coordinator.condition.wait_for
+
+    def waiting(*args, **kwargs):
+        entered.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator.condition, 'wait_for', waiting)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(coordinator.watch_party, instance, first['watch_cursor'])
+        assert entered.wait(1)
+        receipt = store.controls(room, {'music_gain': 33})
+        changed = future.result(timeout=2)
+    assert changed['controls']['control_revision'] == receipt['revision']
+    assert changed['controls']['music_gain'] == 33
+    assert changed['watch_cursor'] != first['watch_cursor']
+    assert changed['room_id'] == first['room_id']
+
+
+def test_tv_revision_before_snapshot_never_swallows_a_commit(store, monkeypatch):
+    coordinator = store.coordinator
+    instance, _ = started(store)
+    read = coordinator.party
+
+    def race(**options):
+        result = read(**options)
+        coordinator.changed()
+        return result
+
+    monkeypatch.setattr(coordinator, 'party', race)
+    snapshot = coordinator.watch_party(instance, 0)
+    assert snapshot['watch_cursor'] < coordinator.cursor
+    monkeypatch.setattr(coordinator.condition, 'wait_for', lambda *_a, **_k: pytest.fail('遗漏变更'))
+    coordinator.watch_party(instance, snapshot['watch_cursor'])
+
+
+def test_tv_watch_http_version_scope_recovery_and_closed_room(store):
+    server = Server(('127.0.0.1', 0), make_handler(store, AGENT, ASSETS))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        instance, party = started(store)
+        tv = {'X-KTV-TV-Key': store.coordinator.tv_key, 'X-KTV-TV-Instance': instance}
+        with httpx.Client(base_url='http://127.0.0.1:' + str(server.server_port), timeout=3, trust_env=False) as client:
+            assert client.get('/v1/status', headers=tv).json()['party_watch'] is True
+            assert 'watch_cursor' not in client.get('/v1/party', headers=tv).json()
+            assert client.get('/v1/party?after=0').status_code == 404
+            for bad in ('-1', 'a', '0&after=1', str(2**63)):
+                assert client.get('/v1/party?after='+bad, headers=tv).status_code == 400
+            url = '/v1/party?after='
+            first = client.get(url+'0', headers=tv).json()
+            assert first['room_id'] == party['room_id']
+            second = client.get(url+str(first['watch_cursor']), headers=tv).json()
+            assert second['active'] and second['watch_cursor'] == first['watch_cursor']
+            replacement, renewed = started(store)
+            assert renewed['room_id'] == first['room_id']
+            rejected = client.get(url+str(first['watch_cursor']), headers=tv)
+            assert rejected.status_code == 409 and rejected.json() == {'code':'tv_instance_changed'}
+            store.coordinator.close_party(replacement, {'room_id': first['room_id']})
+            tv['X-KTV-TV-Instance'] = replacement
+            assert client.get(url+'0', headers=tv).json()['active'] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
+def test_tv_falls_back_to_immediate_reads_when_wait_slots_are_full(store, monkeypatch):
+    instance, party = started(store)
+    coordinator = store.coordinator
+    monkeypatch.setattr(coordinator, 'tv_waiter', threading.BoundedSemaphore(0))
+    monkeypatch.setattr(coordinator.condition, 'wait_for', lambda *a, **kw: pytest.fail('unexpected wait'))
+    assert coordinator.watch_party(instance, coordinator.cursor)['room_id'] == party['room_id']
+    assert coordinator.waiters.acquire(blocking=False)
+    coordinator.waiters.release()
+    monkeypatch.setattr(coordinator, 'waiters', threading.BoundedSemaphore(0))
+    assert coordinator.watch_party(instance, coordinator.cursor)['room_id'] == party['room_id']
+    with pytest.raises(Refusal) as failure:
+        coordinator.events({}, coordinator.cursor, 1)
+    assert failure.value.status == 429

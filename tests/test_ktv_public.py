@@ -280,6 +280,9 @@ def test_station_scopes_and_static_privacy(station):
     components = ("guide.js", "party-audio.js", "add-queue.js", "status-feed.js", "app.js")
     assert bundle.content == b"\n".join((ASSETS / name).read_bytes() for name in components)
     assert "immutable" in bundle.headers["cache-control"]
+    cached_page_bundle = client.get("/app.js?v=48")
+    assert cached_page_bundle.content == bundle.content
+    assert cached_page_bundle.headers["cache-control"] == "no-store"
     assert client.get("/add-queue.js").headers["content-type"].startswith("text/javascript")
     for name in ("sync.mjs", "sync-dsp.mjs", "sync-capture.mjs"):
         assert client.get("/" + name).status_code == 404

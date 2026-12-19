@@ -94,12 +94,12 @@ def generated_setup_defaults(profile):
             + ' private SetupDefaults(){} }\n')
 
 
-def existing_nas_signing(output, profile):
-    if profile is None or profile["role"] != "nas":
+def existing_nas_signing(output, profile, *, required=False):
+    if not required and (profile is None or profile["role"] != "nas"):
         return
     for name in ("development-signing.p12", "development-signing.password"):
         path = output / name
-        if (path.resolve() != path or not path.is_file() or path.stat().st_mode & 0o077
+        if (path.resolve() != path or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
                 or path.stat().st_size == 0):
             raise ValueError("existing_apk_signing_identity_required_for_nas")
 
@@ -118,6 +118,7 @@ def main():
     parser.add_argument("--no-native-audio", dest="native_probe", action="store_false", help="Build the Java compatibility backend only")
     parser.add_argument("--ndk", type=Path, default=ROOT / ".artifacts/embodied-toolchain/ndk")
     parser.add_argument("--oboe", type=Path, default=ROOT / ".artifacts/embodied-toolchain/oboe-1.11.0")
+    parser.add_argument("--signing-dir", type=Path, help="只读复用已有本机签名身份")
     args = parser.parse_args()
     profile = connection_profile(args.connection_config, args.nas_connection_config, args.host, root=ROOT)
     source = ROOT / "native/KTVTV/android"
@@ -130,8 +131,9 @@ def main():
         raise ValueError("invalid_version")
     output = ROOT / ".artifacts/ktv-tv"
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    existing_nas_signing(output, profile)
-    signing_reused = (output / "development-signing.p12").is_file()
+    signing = args.signing_dir or output
+    existing_nas_signing(signing, profile, required=args.signing_dir is not None)
+    signing_reused = (signing / "development-signing.p12").is_file()
     with build_workspace(toolchain_identity(args.java, ndk=args.ndk if args.native_probe else None), "ktv-tv-apk", configuration="ktv-system-audio") as (build, workspace):
         environment = build_environment({**os.environ, "JAVA_HOME": str(args.java.absolute())}, build)
         environment["PATH"] = str(args.java.absolute() / "bin") + os.pathsep + os.environ.get("PATH", "")
@@ -233,9 +235,9 @@ def main():
                         raise ValueError("unsafe_asset")
                     apk.write(asset, "assets/" + str(asset.relative_to(source / "assets")))
         run(align, "-f", "4", build / "unsigned.apk", build / "aligned.apk")
-        store, password = output / "development-signing.p12", output / "development-signing.password"
+        store, password = signing / "development-signing.p12", signing / "development-signing.password"
         if not store.exists():
-            if password.exists():
+            if args.signing_dir is not None or password.exists():
                 raise ValueError("existing_signing_material_requires_review")
             password.write_text(secrets.token_urlsafe(32))
             password.chmod(0o600)

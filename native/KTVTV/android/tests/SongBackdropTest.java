@@ -6,6 +6,9 @@ import java.util.Map;
 public final class SongBackdropTest {
     private static void require(boolean value){if(!value)throw new AssertionError();}
     public static void main(String[] args)throws Exception{
+        if(!SongBackdrop.preferImage(true,true,true)||SongBackdrop.preferImage(true,false,true)
+                ||SongBackdrop.preferImage(false,true,true)||SongBackdrop.preferImage(true,true,false))
+            throw new AssertionError("逐曲背景优先级错误");
         String a=new String(new char[64]).replace('\0','a'),b=new String(new char[64]).replace('\0','b');
         SongBackdrop owner=new SongBackdrop();require(owner.select("one"));long first=owner.begin("one",a,true,0);require(first>0);
         require(owner.begin("one",a,true,0)==0&&owner.begin("one",a,false,0)==0);

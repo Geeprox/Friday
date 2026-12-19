@@ -123,6 +123,17 @@ class MilocoDevices:
         except (httpx.HTTPError, TypeError, KeyError, ValueError, TimeoutError):
             raise MilocoError(unknown) from None
 
+    async def binding_state(self):
+        """只读官方绑定状态。单独的 is_bound=false 也可能来自网络超时。"""
+        async with self._client() as client:
+            state = await self._request(client, "GET", "status", timeout=4)
+        if isinstance(state, dict):
+            if state.get("auth_state") == "degraded":
+                return "renewal_rejected" if state.get("is_bound") is True else "login_required"
+            if state.get("auth_state") == "ok" and state.get("is_bound") is True:
+                return "bound"
+        return "unknown"
+
     def _clear_catalog(self):
         self._origin = self._scope = None
         self._devices = {}

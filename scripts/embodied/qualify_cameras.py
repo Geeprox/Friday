@@ -33,7 +33,8 @@ async def main():
         parser.error("explicit --open-privacy is required for this hardware acceptance run")
     receipt = PRIVATE / "camera-probe-lease.json"
     cameras = configuration()["cameras"]
-    login = json.loads((PRIVATE / "miot-session.json").read_text())
+    from homeplane.embodied.miot_session import MiSession
+    login = await MiSession(PRIVATE).current()
     api = MIoTHttpClient(cloud_server="cn", access_token=login["access_token"])
     results = dict(cameras={}, restored=False, audio_enabled=False, recorded=False)
 

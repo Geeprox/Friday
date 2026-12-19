@@ -1,11 +1,11 @@
 """Private pipe worker. Only this process imports the optional ONNX scene model."""
 
-import base64
 import json
 import os
 import re
 import sys
 
+from .media_packet import read_picture
 from .scene_protocol import MAX_JPEG, MAX_REQUEST, scene_result, source_context
 
 
@@ -28,7 +28,7 @@ def serve(reader, writer, model, *, detector_factory=open_detector):
             request = json.loads(raw)
             if (not isinstance(request, dict)
                     or set(request) != {'v', 'nonce', 'sequence', 'action', 'context', 'value'}
-                    or type(request['v']) is not int or request['v'] != 1
+                    or type(request['v']) is not int or request['v'] != 2
                     or type(request['sequence']) is not int or request['sequence'] != sequence + 1
                     or not isinstance(request['nonce'], str)
                     or not re.fullmatch('[a-f0-9]{32}', request['nonce'])
@@ -45,22 +45,20 @@ def serve(reader, writer, model, *, detector_factory=open_detector):
                     result, reason = {}, None
             elif action == 'frame' and detector is not None:
                 source_context(context)
-                if (not isinstance(value, dict) or set(value) != {'jpeg'}
-                        or not isinstance(value['jpeg'], str)
-                        or len(value['jpeg']) > (MAX_JPEG + 2) // 3 * 4):
+                if not isinstance(value, dict) or set(value) != {'jpeg_bytes'}:
                     return
-                jpeg = base64.b64decode(value['jpeg'], validate=True)
-                if not 0 < len(jpeg) <= MAX_JPEG:
-                    return
+                jpeg = read_picture(reader, value['jpeg_bytes'], min(MAX_JPEG, MAX_REQUEST-len(raw)))
                 try:
                     result = scene_result(detector.detect(jpeg))
                 except Exception:
                     result, reason = None, 'scene_frame_unavailable'
                 else:
                     reason = None
+                finally:
+                    del jpeg
             else:
                 return
-            reply = dict(v=1, nonce=nonce, sequence=sequence, action=action, context=context,
+            reply = dict(v=2, nonce=nonce, sequence=sequence, action=action, context=context,
                          ok=reason is None, result=result, reason=reason)
             writer.write((json.dumps(reply, separators=(',', ':'), allow_nan=False) + '\n').encode())
             writer.flush()

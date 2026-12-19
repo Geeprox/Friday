@@ -1,9 +1,9 @@
 """Fresh video fan-out, independent of recognition completion and UI lifetime."""
-import base64
 import math
 import time
 from collections import deque
 
+from .media_packet import media_bytes
 from .video_relay import VideoRelay
 
 
@@ -82,7 +82,7 @@ class CameraWall:
         if type(at) not in (int, float) or not math.isfinite(at) or not 0 <= self.clock()-at <= 1.5:return
         value = packet.get('preview')
         if not isinstance(value, str) or len(value) > 350000:return
-        try:jpeg = base64.b64decode(value, validate=True)
+        try:jpeg = media_bytes(packet, 'preview')
         except (ValueError, TypeError):return
         if not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):return
         old = self.frames.get(camera)
@@ -97,7 +97,7 @@ class CameraWall:
         if (type(captured) not in (int,float) or not math.isfinite(captured)
                 or captured!=at or not 0<=self.clock()-captured<=1.5 or not isinstance(full,str)
                 or len(full)>2796208):return
-        try:full=base64.b64decode(full,validate=True)
+        try:full=media_bytes(packet, 'jpeg')
         except (ValueError,TypeError):return
         if len(full)<=2097152 and full.startswith(b'\xff\xd8') and full.endswith(b'\xff\xd9'):
             self.stills[camera]=(full,captured)

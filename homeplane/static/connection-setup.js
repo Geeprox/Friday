@@ -6,7 +6,7 @@ const request=async(path,body)=>{const controller=new AbortController(),timer=se
 export function setupPresentation(config, status) {
  const connected = config.active_source === 'miloco' && config.home_readable === true;
  const credential = status.credential_available === true || status.authorization_state === 'saved_record_available';
- return {connected, credential, loginRequired: status.authorization_state === 'login_required'};
+ return {connected, credential, loginRequired: ['login_required','renewal_rejected'].includes(status.authorization_state)};
 }
 export function mountCameraSetup(root){
  const existing=root.querySelector('.camera-setup');if(existing){existing.querySelector('summary')?.focus();return{dispose(){existing.remove();}};}
@@ -93,25 +93,27 @@ export function mountConnectionSetup(root, {standalone=false, onConnected=()=>lo
    const result = await request(config.desktop ? '/desktop/connect' : '/api/settings/miloco/activate',{});
    if (!alive) return;
    await read();
-   if (setupPresentation(config,status).connected) {
+   if (setupPresentation(config,status).connected && !setupPresentation(config,status).loginRequired) {
     say('已读取米家房间与设备。');
     onConnected();
    } else {
-    say(messages[result.failure] || '尚未读到米家设备。请核对 Miloco 中的家庭和账号绑定。');
+    say(status.authorization_state==='renewal_rejected'?'米家授权尚未恢复。':messages[result.failure] || '尚未读到米家设备。请核对 Miloco 中的家庭和账号绑定。');
    }
   }, '正在读取米家房间与设备…');
  }
  function draw() {
   if (!alive) return;
   const p = setupPresentation(config,status);
-  body.replaceChildren(add(h('header',null,{class:'setup-intro'}), h(standalone?'h1':'h2',p.connected?'家庭已连接':'连接米家家庭'),
-   h('p',p.connected?'查看当前家庭设置或管理米家账号。':'使用本机 Miloco 读取已绑定家庭的房间和设备。')));
+  const expired = p.loginRequired && p.credential;
+  panel.dataset.state = expired ? 'expired' : p.connected ? 'connected' : 'setup';
+  body.replaceChildren(add(h('header',null,{class:'setup-intro'}), h(standalone?'h1':'h2',expired?'小米账号需要重新授权':p.connected?'家庭已连接':'连接米家家庭'),
+   h('p',expired?(p.connected?'当前仍能读取设备，但账号续期失败。请在 Miloco 重新授权。':'米家拒绝了续期请求。请在 Miloco 中重新绑定原账号，再回来核对设备。'):p.connected?'查看当前家庭设置或管理米家账号。':'使用本机 Miloco 读取已绑定家庭的房间和设备。')));
   const steps = h('ol',null,{class:'setup-steps'});
-  if (p.connected && !standalone) body.append(add(h('details',null,{class:'setup-completed'}),h('summary','家庭连接详情'),steps));
+  if (p.connected && !expired && !standalone) body.append(add(h('details',null,{class:'setup-completed'}),h('summary','家庭连接详情'),steps));
   else body.append(steps);
 
-  const account = step('1','连接 Miloco',p.connected?'账号可用':p.loginRequired?'需要登录':p.credential?'本机服务凭据已就绪':'等待核对',
-   p.connected?'米家账号已通过设备读取验证。':'在 Miloco 控制台绑定小米账号，并选择自己的家庭。');
+  const account = step('1','连接 Miloco',p.loginRequired?'需要登录':p.connected?'账号可用':p.credential?'本机服务凭据已就绪':'等待核对',
+   expired?'请保留原账号和家庭选择。':p.connected?'米家账号已通过设备读取验证。':'在 Miloco 控制台绑定小米账号，并选择自己的家庭。');
   steps.append(account.card);
   const actions = h('div',null,{class:'setup-actions'}), slot = h('div');
   account.copy.append(actions,slot);
@@ -124,7 +126,7 @@ export function mountConnectionSetup(root, {standalone=false, onConnected=()=>lo
   const family = step('2','读取房间与设备',p.connected?'已连接':'尚未读取',
    p.connected?'设备显示其可用状态与操作。':'绑定账号后，读取 Miloco 返回的设备目录。');
   steps.append(family.card);
-  if (config.miloco_url) family.copy.append(button(p.connected?'重新读取':'连接并读取设备',connect,!p.connected));
+  if (config.miloco_url) family.copy.append(button(expired?'已完成授权，重新读取':p.connected?'重新读取':'连接并读取设备',connect,!p.connected&&!expired));
   if (p.connected && !config.control_enabled) family.copy.append(link('查看设备控制权限','https://github.com/Geeprox/Friday/blob/main/docs/deployment.md#6-设备控制权限'));
   if (p.connected && standalone) family.copy.append(button('进入我的家',onConnected,true));
 

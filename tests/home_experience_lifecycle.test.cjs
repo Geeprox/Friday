@@ -12,6 +12,7 @@ function fixture(){
  const view={children:[],setAttribute:(k,v)=>attrs.set(k,v),removeAttribute:k=>attrs.delete(k),replaceChildren(...nodes){this.children=nodes;}};
  const h=(tag,text,attrs={})=>({tag,text,attrs,children:[],append(node){this.children.push(node);}});
  const context=vm.createContext({alive:true,page:'Home',loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
+  entityLabel:d=>d.name==='Hall light'?'玄关灯':d.name,roomName:r=>r==='hall'?'玄关':r,
   requestedPositions:new Map(),view,h,add:(node,...children)=>{node.children.push(...children);return node;},
   homeStatus:null,connectionSetup:null,layoutDialog:null,speechOutput:null,timer:null,setInterval(fn){tick=fn;return 1;},clearInterval(){tick=null;},stopPreview(){},recordingsView:null,cameraPrivacy:null,cameraConnection:null,recognitionDebug:null,automationView:null,model:null,thumbnails:null,interactions:null,
   ico:name=>h('i',name),btn:(text,run)=>({...h('button',text),run}),go(){},
@@ -26,7 +27,7 @@ function fixture(){
   }});
  vm.runInContext(loader,context);
  const owner=vm.runInContext('(function(){'+ownerSource+'})()',context);
- const overview=(value,time)=>({devices:[{controls:[{id:'lamp',value,attributes:{}}]}],generated_at:time,connected:true,simulated:true,control_count:1});
+ const overview=(value,time)=>({rooms:['hall'],devices:[{id:'lamp',name:'Hall light',room:'hall',controls:[{id:'lamp',value,attributes:{}}]}],generated_at:time,connected:true,simulated:true,control_count:1});
  return{context,reads,events,toasts,draws,updates,view,attrs,overview,load:initial=>context.load(initial),
   startPolling(){vm.runInContext(bootSource,context);},tick(){tick();},
   async ready(){const job=this.load(true);reads.at(-1).resolve(overview('on',1));await job;},
@@ -94,5 +95,20 @@ test('居民首页只请求总览，基础控制台和自动化保留完整快�
   vm.runInNewContext(route+boot,{page,basicExperiencePage:null,document:{body:{dataset:{consoleSurface:surface}}},
    render:()=>renders++,refresh:()=>reads++});
   assert.equal(renders,1);assert.equal(reads,expected,page+' '+surface);
+ }
+});
+
+
+test('仅示例概览使用本地化名称，真实家庭保留用户的原始命名和控制标识',async()=>{
+ const f=fixture();
+ for(const simulated of [true,false]){
+  const pending=f.load(),reply=f.overview('on',1);
+  reply.simulated=simulated;
+  f.reads.at(-1).resolve(reply);await pending;
+  const device=f.context.data.devices[0];
+  assert.equal(device.room,simulated?'玄关':'hall');
+  assert.equal(device.name,simulated?'玄关灯':'Hall light');
+  assert.equal(f.context.data.rooms[0],device.room);
+  assert.equal(device.controls[0].id,'lamp');
  }
 });

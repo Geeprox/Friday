@@ -530,7 +530,7 @@ function readinessHint(value){
  if(g.link_tv===false)return "电视暂未连接，歌单会保留。";
  if(g.tv_playback===false)return "电视已连接，暂时不能播放。";
  if(value.playback?.online&&value.playback.current&&["playing","paused"].includes(value.playback.state))return "";
- if(g.tv_media===false)return "电视正在准备播放。";
+ if(g.tv_media===false)return "电视存储暂不可用，已点歌曲会保留。";
  if(["link_worker","worker_source","worker_model","worker_download","worker_lyrics","worker_media"].some(k=>g[k]===false))return "歌曲准备服务正在连接，歌单会保留。";
  return ["nas_api","nas_data","nas_media"].some(k=>g[k]===false)?"正在准备本场，已点歌单会保留。":"";
 }
@@ -569,6 +569,7 @@ function statusFailure(error,channel="snapshot"){
   if(performance.now()-Math.max(lastStatusSuccess,roomResumeAt)<roomStaleMs)return;
   if(!statusFailures){
    statusFailures=1;online=false;playback={...playback,online:false};updatePlayer();
+   setText($("hint"),"");
    if(!renderQueueStatus())updateAddButtons();
   }
   connectionNotice("房间连接中断，正在重连。");
@@ -1146,7 +1147,7 @@ function updatePlayer(){updateGuide();updatePartyAudio();
  $("player").hidden=!identity;document.body.classList.toggle("has-player",!!identity);
  const current=selected.find(s=>s.id===playback.current),queued=selected.filter(isUpcoming),next=nextPlayable();
  const onlyUnavailable=queued.length>0&&queued.every(song=>song.lyric_state===-1);
- const title=current?.title||(next?"接下来："+next.title:onlyUnavailable?"等待可唱歌曲":queued.length?"正在准备下一首":playback.state==="playing"&&playback.online?"暖场":"准备好，唱下一首");
+ const title=current?.title||(next?"接下来："+next.title:onlyUnavailable?"等待可唱歌曲":queued.length?"正在准备下一首":playback.state==="playing"&&playback.online?"暖场":"等待点歌");
  const phases={playing:current?"正在唱":"暖场播放中",preparing:"正在加载音源",paused:"已暂停",idle:next?"待播放":""};
  const caption=playback.online?phases[playback.state]||"":statusFailures?"正在连接房间":"等待电视连接";
  if($("now-title").textContent!==title)$("now-title").textContent=title;

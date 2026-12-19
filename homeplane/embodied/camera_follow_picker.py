@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .camera_follow_frame import follow_jpeg
 from .camera_intent import TARGET_MODES
 
 
@@ -85,14 +86,8 @@ class CameraFollowPicker:
 
     @staticmethod
     def _jpeg(sample):
-        jpeg = sample.get('_follow_jpeg')
-        encoded = sample.get('frame')
-        if jpeg is None and isinstance(encoded, str) and len(encoded) <= 2_666_668:
-            try:
-                jpeg = base64.b64decode(encoded, validate=True)
-            except ValueError:
-                return None
-        if isinstance(jpeg, bytes) and len(jpeg) <= 2_000_000 and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9'):
+        jpeg = follow_jpeg(sample)
+        if jpeg is not None and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9'):
             return base64.b64encode(jpeg).decode('ascii')
         return None
 

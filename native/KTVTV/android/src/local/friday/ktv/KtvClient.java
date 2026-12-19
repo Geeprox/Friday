@@ -17,7 +17,7 @@ public final class KtvClient {
     private final String key;
     private final KtvServerClock serverClock;
     private volatile boolean coordinator,negotiated;
-    private volatile boolean compactNegotiated;
+    private volatile boolean compactNegotiated,partyWatch;
     private String instance="";
     private final File cache;
     public final MediaCache mediaCache;
@@ -52,10 +52,19 @@ public final class KtvClient {
         return other!=null&&!instance.isEmpty()&&instance.equals(other.instance)&&origin.equals(other.origin);
     }
     public void observeStatus(JSONObject value){
-        coordinator=value.optBoolean("coordinator");negotiated=true;
+        coordinator=value.optBoolean("coordinator");
+        partyWatch=coordinator&&Boolean.TRUE.equals(value.opt("party_watch"));
         JSONArray formats=value.optJSONArray("audio_formats");
         compactNegotiated=false;
         if(formats!=null)for(int i=0;i<formats.length();i++)if("aac_lc_m4a".equals(formats.optString(i)))compactNegotiated=true;
+        negotiated=true;
+    }
+    JSONObject roomControl(long after)throws Exception{
+        if(!partyWatch)return controlJson("/v1/party",null);
+        JSONObject room=controlJson("/v1/party?after="+Math.max(0,after),null);
+        // NAS 在演唱中回退到旧版时，继续使用旧的即时读取协议。
+        if(room.opt("watch_cursor")==null)partyWatch=false;
+        return room;
     }
     public boolean compactNegotiated(){return compactNegotiated;}
     private void authenticate(HttpURLConnection c){
@@ -71,7 +80,7 @@ public final class KtvClient {
     public boolean storageReady(){
         File probe=null,published=null;
         try{
-            if(!cache.isDirectory()||cache.getUsableSpace()<16L*1024*1024)return false;
+            mediaCache.prepareReadinessProbe();
             probe=File.createTempFile(".ready-",".tmp",cache);byte[] value=new byte[16];new java.security.SecureRandom().nextBytes(value);
             try(FileOutputStream out=new FileOutputStream(probe)){out.write(value);out.getFD().sync();}
             published=new File(cache,probe.getName()+".published");if(!probe.renameTo(published))return false;
@@ -175,7 +184,8 @@ public final class KtvClient {
     private JSONObject json(String path, JSONObject body,boolean immediate) throws Exception {
         HttpURLConnection c=connection(path,body==null?"GET":"POST");
         if(immediate){c.setConnectTimeout(2000);c.setReadTimeout(2500);}
-        boolean timeSource=path.equals("/v1/status")||path.equals("/v1/party")||path.equals("/v1/jobs");
+        boolean watch=path.startsWith("/v1/party?after=");
+        boolean timeSource=watch||path.equals("/v1/status")||path.equals("/v1/party")||path.equals("/v1/jobs");
         long requestedAt=timeSource?serverClock.elapsedMillis():0;
         try {
             if (body!=null) {
@@ -188,13 +198,18 @@ public final class KtvClient {
             }
             int status=c.getResponseCode();
             if (status<200 || status>=300){
-                if(status==409&&(path.equals(PLAYBACK_START)||path.equals(PLAYBACK_REPORT)))throw playbackConflict(c);
+                if(status==409&&(watch||path.equals("/v1/tv/readiness")||path.equals(PLAYBACK_START)||path.equals(PLAYBACK_REPORT)))throw playbackConflict(c);
                 throw new HttpFailure(status);
             }
             long receivedAt=timeSource?serverClock.elapsedMillis():0;
             try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()) {
                 byte[] b=new byte[8192];int count;
-                while((count=in.read(b))!=-1) {if(out.size()+count>1048576)throw new IOException("response_too_large");out.write(b,0,count);}
+                long began=System.nanoTime();
+                while((count=in.read(b))!=-1){
+                    if(immediate&&System.nanoTime()-began>2500000000L)throw new java.net.SocketTimeoutException();
+                    if(out.size()+count>1048576)throw new IOException("response_too_large");
+                    out.write(b,0,count);
+                }
                 JSONObject value=new JSONObject(out.toString("UTF-8"));
                 if(timeSource)serverClock.observe(c.getDate(),requestedAt,receivedAt);
                 return value;

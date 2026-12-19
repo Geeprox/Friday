@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import inspect
 import math
 import time
@@ -11,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from ..care_cry_timeline import MAX_WINDOW_GAP, CryWindow
+from .media_packet import media_bytes
 from .camera_audio import MAX_AGE, MAX_GAP, PCM_BYTES, SAMPLE_RATE, AdmittedAudio
 from .review_health import review_progress
 from .safety_recording import ReviewReceipt
@@ -185,7 +185,7 @@ class SoundReviewer:
             return
         state.seen = admission.received_mono
         state.packets.append(SoundPacket(admission.received_mono, p['received_at'], p['audio_sequence'],
-                                         p['sample_start'], base64.b64decode(p['pcm'], validate=True)))
+                                         p['sample_start'], media_bytes(p, 'pcm')))
         if (not self._window_ready(state, now) or now < self.retry_after
                 or self.task or self.cleanup_task and not self.cleanup_task.done()):
             return

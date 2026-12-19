@@ -81,7 +81,7 @@ def main() -> None:
         for test in tests:
             run([str(jdk / "java"), "-cp", str(production) + ":" + str(jar),
                             "local.friday.ktv." + test.stem, str(output)], check=True)
-        http_tests = [test_root / (name + ".java") for name in ("KtvServerClockHttpTest", "KtvPlaybackStartHttpTest")]
+        http_tests = [test_root / (name + ".java") for name in ("KtvServerClockHttpTest", "KtvPlaybackStartHttpTest", "RoomControlHttpTest")]
         http_classpath = os.pathsep.join(map(str, (production, output, jar)))
         run([str(jdk / "javac"), "--release", "8", "-cp", http_classpath,
              "-d", str(production), *map(str, http_tests)], check=True)

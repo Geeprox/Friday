@@ -4,10 +4,10 @@ Uses the same body, hand, attention and face pipeline as the game camera. No
 frames are recorded, and no home floor-plan coordinates are invented here.
 """
 
-import base64
 import secrets
 import time
 
+from .media_packet import media_bytes
 from .paths import MODELS, VISION, camera_storage
 from .room_session import RoomSession
 from .room_protocol import unavailable_layout
@@ -16,6 +16,22 @@ from .pet_tracks import PetTracks
 from .vision_pipe import VisionProcess
 from homeplane.people.live import analyze, close_identity
 from homeplane.people.identity_session import IdentitySession
+
+
+def registration_masks(detection):
+    """配准只使用静态背景，主副路统一排除人和宠物。"""
+    masks = [{'box': b} for b in detection.get('boxes', [])]
+    masks.extend({'box': row['box']} for row in PetTracks.read_rows(detection) or [])
+    return masks
+
+
+async def frame_identities(identities, packet, picture, people, detection, moving):
+    """没有独立人脸图时复用已解码的原图。"""
+    face = packet.get('face_jpeg')
+    return await analyze(identities, media_bytes(packet, 'face_jpeg') if face else picture,
+                         people, detection.get('faces', []), moving=moving,
+                         sample=bool(face) or max(packet.get('native_size') or [0]) <= 1920,
+                         captured_at=time.monotonic() - (time.time() - packet['received_at']))
 
 
 class CameraRecognition:
@@ -76,13 +92,12 @@ class CameraRecognition:
             return None
         now = time.monotonic()
         vision_done = now
-        picture = base64.b64decode(packet['jpeg'])
+        picture = media_bytes(packet, 'jpeg')
         if self.room is None:
             self.room = RoomSession(camera_storage(self.camera))
         if now < self.motion_until:
             self.room.expect_motion(now, self.motion_until-now)
-        masks = [{'box': b} for b in detection.get('boxes', [])]
-        masks.extend({'box': row['box']} for row in PetTracks.read_rows(detection) or [])
+        masks = registration_masks(detection)
         registered = await self.room.register(picture, masks, now, current=current,
             active=lambda: motion_generation == self.motion_generation
                 and (source_current is None or source_current()))
@@ -113,10 +128,7 @@ class CameraRecognition:
             self.pet_tracks.clear()
             animals = []
         layout_done = time.monotonic()
-        rows = await analyze(self.identities, base64.b64decode(packet.get('face_jpeg') or packet['jpeg']),
-                             people, detection.get('faces', []), moving=moving,
-                             sample=bool(packet.get('face_jpeg')) or max(packet.get('native_size') or [0])<=1920,
-                             captured_at=time.monotonic()-(time.time()-packet['received_at']))
+        rows = await frame_identities(self.identities, packet, picture, people, detection, moving)
         if not current():
             self.identities.discard()
             self.last = None

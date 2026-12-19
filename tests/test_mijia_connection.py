@@ -79,3 +79,42 @@ async def test_foreign_redirect_nonce_or_account_cannot_replace_session(tmp_path
     with pytest.raises(ValueError,match='mijia_account_changed'):
         await owner.finish(saved['oauth_redirect_uri']+'?'+urlencode({'state':pending['state'],'code':'one-code'}))
     assert json.loads((tmp_path/'miot-session.json').read_text())==saved
+
+
+def test_shared_miloco_rotation_never_refreshes_or_copies_grants(tmp_path,monkeypatch):
+    import sqlite3
+    import asyncio
+    monkeypatch.setenv('MILOCO_HOME',str(tmp_path))
+    path=tmp_path/'miloco.db'
+    owner=MiSession(tmp_path,clock=lambda:100,oauth_factory=lambda **kw:pytest.fail('unexpected refresh'))
+    login=tmp_path/'miot-session.json'
+    atomic(login,dict(oauth_uuid='client',cloud_server='cn',user_info={'uid':'7'},
+                      access_token='previous',refresh_token='previous',expires_ts=200))
+    with sqlite3.connect(path) as db:
+        path.chmod(0o600)
+        db.execute('create table kv (key text primary key,value text)')
+        def update(token='first',uid=7,uuid='client',expiry=200,state='ok'):
+            db.executemany('replace into kv values(?,?)',[
+                ('DEVICE_UUID_KEY',uuid),('MIOT_AUTH_STATE_KEY',json.dumps(dict(state=state))),
+                ('MIOT_TOKEN_INFO_KEY',json.dumps(dict(user_info=dict(uid=uid),expires_ts=expiry,
+                                                      access_token=token,refresh_token='never-copy')))])
+            db.commit()
+        update(uid=8)
+        with pytest.raises(ValueError):owner.bind_miloco()
+        assert 'previous' in login.read_text()
+        update()
+        owner.bind_miloco()
+        pointer=login.read_bytes()
+        assert b'token' not in pointer and b'previous' not in pointer
+        assert asyncio.run(owner.current())['access_token']=='first'
+        with pytest.raises(ValueError):asyncio.run(owner.begin())
+        update('next',expiry=120,state='degraded')
+        assert asyncio.run(owner.current())==dict(access_token='next',cloud_server='cn',expires_ts=120)
+        for change in [dict(uid=8),dict(uuid='new'),dict(expiry=100),dict(state='authorization_required')]:
+            update(**change)
+            with pytest.raises(ValueError):asyncio.run(owner.current())
+        update('recovered')
+        assert asyncio.run(owner.current())['access_token']=='recovered'
+    path.unlink()
+    with pytest.raises(ValueError):asyncio.run(owner.current())
+    assert not path.exists() and login.read_bytes()==pointer

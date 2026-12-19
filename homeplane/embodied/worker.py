@@ -58,7 +58,8 @@ from homeplane.embodied.camera_interaction import active_revision as camera_inpu
 from homeplane.embodied.camera_view_recovery import ViewRecall
 from homeplane.embodied.voice_routing import VoiceRouting
 from homeplane.embodied.vision_pipe import VisionProcess
-from homeplane.people.live import IdentityStore, analyze, close_identity
+from homeplane.people.live import IdentityStore, close_identity
+from homeplane.embodied.camera_recognition import frame_identities, registration_masks
 from homeplane.people.identity_session import IdentitySession
 
 os.umask(0o077)
@@ -394,7 +395,7 @@ previews = PreviewPool(identity_store=identity_store, continuous=True, recognize
     review_pending=safety.review_pending, fall_pending=safety.fall_pending, event_focus=safety.event_focus,
     sound_cue=camera_motion_cue, sound_view=safety.offer_sound_search_frame,
     focus=lambda cid:getattr(secondary_homes.get(cid),'camera_focus',None),
-    occupied_elsewhere=lambda cid: (cid!=SELECTED['id'] and bool(view().get('people')))
+    occupied_elsewhere=lambda cid: (cid!=SELECTED['id'] and bool(state.get('people')) and view(scope='health')['status']=='live')
         or any(other!=cid and previews.status(other)['state']=='live' and item.get('people',0)
                for other,item in previews.sessions.items()))
 registry = RecognizerRegistry()
@@ -664,8 +665,16 @@ async def notify():
         changed.notify_all()
 
 
-def view():
+def view(*, scope='full'):
+    """在同一时刻判定画面新鲜度。健康探针、预览和看护采样无需生成全屋交互状态。"""
     now = time.monotonic()
+    received = state.get('received_at')
+    age = time.time() - received if last_frame and type(received) in (float, int) else None
+    stale = state['status'] == 'live' and (age is None or not 0 <= age <= 1.5
+                                           or not 0 <= now - last_frame <= 1.5)
+    status = 'unavailable' if stale else state['status']
+    if scope == 'health':
+        return {'status': status}
     result = dict(state)
     result.pop('_patrol_view', None)
     result.pop('room_coverage', None)
@@ -674,52 +683,28 @@ def view():
     result.pop('_wake_source', None)
     result.pop('frame_counter_id', None)
     adjusting_view = result.pop('_coverage_adjusting', False)
-    result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
-        frame_mono=last_frame,now=now)
-    result["game"] = games.viewer_state()
-    result["recording"] = recorder.public()
-    result['safety_recording'] = safety.recording_status()
-    result["home"] = home.public()
-    result["voice_sessions"] = [dict(camera=cid,**{key:service.public().get(key) for key in ("enabled","voice","reason","last_transcript","last_event","voice_command","audio_input","audio_analysis")}) for cid,service in [(SELECTED["id"],home),*secondary_homes.items()]]
-    result['interactions'] = fleet.public(now)
-    result['voice_input'] = not (PRIVATE/'voice-input-paused').exists()
+    result["frame_age_ms"] = round(age * 1000) if age is not None and abs(age) < float("inf") else None
+    if stale:
+        result.update(status=status, reason='stream_stale', frame=None, people=[], hands=[], room=None)
     if camera_planner and result.get('camera_control'):
         result['camera_control'] = camera_intent_readback(result['camera_control'], mode=camera_planner.mode,
             revision=camera_planner.intent_revision, status=camera_planner.intent_status)
-    result["frame_age_ms"] = (
-        round((time.time() - state.get("received_at", time.time())) * 1000) if last_frame else None
-    )
-    if result['status'] == 'live' and result["frame_age_ms"] is not None and result["frame_age_ms"] > 1500:
-        result.update(
-            status="unavailable",
-            reason="stream_stale",
-            frame=None,
-            people=[],
-            hands=[],
-            room=None,
-            game=dict(result['game'], status="paused", reason="实时画面已过期", players=[]),
-        )
     if result['status'] != 'live' and result.get('camera_control'):
         result['camera_control'] = dict(result['camera_control'], view_usable=False, target_locked=False, event_focus=None)
-    if result['status'] != 'live':
-        result['game'] = dict(result['game'], players=[])
-        if result['game'].get('mode') != 'off' and result['game'].get('status') != 'complete':
-            result['game'].update(status='paused', reason='实时画面已过期')
-        if result['game']['source_recovery']['required']:
-            result['game']['source_recovery'] = dict(result['game']['source_recovery'],ready=False,phase='camera')
     pet_current = (result['status'] == 'live' and camera_planner and camera_planner.mode in PET_MODES
                    and result.get('animals_intent') == camera_planner.intent_revision
                    and result.get('animals_current') is True)
     if not pet_current:
         result.update(animals=[],animals_current=False)
         if result.get('pet_tracking'):result['pet_tracking'] = dict(result['pet_tracking'],current=False)
-    primary_state = result['status']
-    if primary_state == 'live' and not (last_frame and 0 <= now - last_frame <= 1.5):
-        primary_state = 'stale'
+    primary_state = 'stale' if stale else status
     recognizing = primary_state == 'live'
     recognition = ('running' if recognizing else 'recovering'
                    if primary_state == 'connecting' and state.get('recognition') == 'recovering' else 'waiting')
     result['recognition'] = recognition
+    if scope == 'primary':
+        return dict(status=status, recognition=recognition, camera_control=result.get('camera_control'),
+                    pet_tracking=result.get('pet_tracking'))
     from homeplane.embodied.camera_provenance import camera_source_context
     layout = result.get('room') or {}
     registration = (layout.get('registration') or {}).get('status')
@@ -753,6 +738,32 @@ def view():
         activity = getattr(safety, 'activity', None)
         if activity is not None and session.get('view_state') == 'usable':
             session['care_regions'] = activity.regions(session['camera'])
+    if scope == 'coverage':
+        fields = ('camera', 'state', 'recognition', 'source_context', 'frames', 'frame_counter_id',
+                  'recognition_at', 'view_state', 'error_stage', 'latency_ms', 'care_regions',
+                  'preview_fresh', 'preview_at', 'capture_gaps', 'capture_interrupted_at', 'capture_preview_at')
+        return dict(status=status, camera_sessions=[{key: row[key] for key in fields if key in row}
+                                                    for row in result['camera_sessions']])
+    result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
+        frame_mono=last_frame,now=now)
+    result["game"] = games.viewer_state()
+    result["recording"] = recorder.public()
+    result['safety_recording'] = safety.recording_status()
+    result["home"] = home.public()
+    result["voice_sessions"] = [
+        dict(camera=cid, **{key: snapshot.get(key) for key in (
+            "enabled", "voice", "reason", "last_transcript", "last_event", "voice_command",
+            "audio_input", "audio_analysis")})
+        for cid, snapshot in [(SELECTED["id"], result["home"]),
+                              *((cid, service.public()) for cid, service in secondary_homes.items())]]
+    result['interactions'] = fleet.public(now)
+    result['voice_input'] = not (PRIVATE/'voice-input-paused').exists()
+    if result['status'] != 'live':
+        result['game'] = dict(result['game'], players=[])
+        if stale or (result['game'].get('mode') != 'off' and result['game'].get('status') != 'complete'):
+            result['game'].update(status='paused', reason='实时画面已过期')
+        if result['game']['source_recovery']['required']:
+            result['game']['source_recovery'] = dict(result['game']['source_recovery'],ready=False,phase='camera')
     return result
 
 
@@ -773,6 +784,7 @@ async def reap(process):
 
 
 async def run_source(my_generation):
+    from homeplane.embodied.media_packet import media_bytes
     global capture, latest, last_frame, tracks, pet_tracks, last_jpeg, room, primary_wall_epoch
     global last_preview, last_preview_at
     primary_wall_epoch = wall.begin(SELECTED['id'])
@@ -796,10 +808,12 @@ async def run_source(my_generation):
     pet_tracks = PetTracks()
     processed_times.clear()
     captured_times.clear()
+    # 已关闭的镜头核对开关时，保持上次读回，避免每次轮询都短暂显示为连接中。
+    closed = state.get('status') == 'shutter_closed'
     state.update(
-        status="connecting",
+        status="shutter_closed" if closed else "connecting",
         recognition="waiting",
-        reason=None,
+        reason="privacy_shutter_closed" if closed else None,
         frame=None,
         people=[],
         hands=[],
@@ -827,10 +841,13 @@ async def run_source(my_generation):
         state.update(status='connecting', recognition='recovering', session_id=identities.session, frame=None,
                      reason='recognition_recovering', error_stage='vision_request', error_class=error_class)
     try:
+        stage = 'shutter_readback'
         if not await camera_is_open(SELECTED):
             state.update(status='shutter_closed', reason='privacy_shutter_closed')
             await notify()
             return
+        state.update(status='connecting', reason=None)
+        stage = 'source_start'
         camera_task = asyncio.create_task(camera_search()) if SELECTED.get('takeover') else None
         # Preview may have been physically shuttered before this lease. Wait
         # for its read-back-confirmed takeover before asking the SDK for video.
@@ -881,6 +898,7 @@ async def run_source(my_generation):
         scene_data = {"objects": [], "observed_at": 0}
 
         async def observe_scene():
+            from homeplane.embodied.media_packet import media_bytes
             nonlocal scene_data
             detector = SceneProcess(MODELS / "yolov8n.onnx")
             processed_at = None
@@ -895,7 +913,7 @@ async def run_source(my_generation):
                     if key is not None and key != processed_at:
                         processed_at = key
                         try:
-                            result = await detector.analyze(base64.b64decode(item['jpeg'], validate=True),
+                            result = await detector.analyze(media_bytes(item, 'jpeg'),
                                 context=dict(generation=my_generation, wall_epoch=wall_epoch,
                                     motion_generation=frame_generation, capture_session=item['capture_session'],
                                     camera_source_context=item['camera_source_context']), current=current,
@@ -921,14 +939,13 @@ async def run_source(my_generation):
 
         last_video_lease=0.0
         async def receive():
+            from homeplane.embodied.capture_output import decode_packet
             nonlocal latest_item,last_video_lease
             reason, error_class = None, None
             try:
                 while raw := await capture.stdout.readline():
                     if my_generation != generation:return
-                    item = json.loads(raw)
-                    if not isinstance(item, dict):
-                        raise ValueError('invalid_capture_packet')
+                    item = decode_packet(raw)
                     if item.get("type") == "diagnostic":
                         state["capture_diagnostic"] = dict(
                             stage=item.get("stage"),
@@ -1071,7 +1088,7 @@ async def run_source(my_generation):
                         fleet.clear(SELECTED['id']);home.selected=False;home.epoch+=1;identities.discard()
                     continue
                 now = time.monotonic()
-                picture = base64.b64decode(item["jpeg"])
+                picture = media_bytes(item, 'jpeg')
                 if room is None:
                     room = RoomSession(CAMERA_STORAGE, scope=source_scope)
                 hands = detection.get("hands", [])
@@ -1080,8 +1097,7 @@ async def run_source(my_generation):
                     frame_current = lambda: primary_frame_current(my_generation, frame_motion_generation, item['received_at'])
                     if not primary_frame_current(my_generation, frame_motion_generation, item['received_at']):
                         continue
-                    masks = [{"box": b} for b in detection.get("boxes", [])]
-                    masks.extend({'box': row['box']} for row in PetTracks.read_rows(detection) or [])
+                    masks = registration_masks(detection)
                     registered = await frame_room.register(picture, masks, now, current=frame_current,
                         active=lambda: scene_frame_current(my_generation, wall_epoch, item,
                             frame_motion_generation, latest_item, warming=True))
@@ -1120,11 +1136,9 @@ async def run_source(my_generation):
                     animals = []
                 timings['layout_ms'] = round((time.monotonic()-phase_at)*1000,1)
                 phase_at = time.monotonic()
-                identity_rows = await analyze(
-                    identities, base64.b64decode(item.get("face_jpeg") or item["jpeg"]), people,
-                    detection.get("faces", []), moving=now < frame_room.command_until or layout["registration"]["status"] in ("moving", "settling"),
-                    sample=bool(item.get('face_jpeg')) or max(item.get('native_size') or [0])<=1920,
-                    captured_at=time.monotonic()-(time.time()-item['received_at']))
+                identity_rows = await frame_identities(
+                    identities, item, picture, people, detection,
+                    now < frame_room.command_until or layout["registration"]["status"] in ("moving", "settling"))
                 timings['identity_ms'] = round((time.monotonic()-phase_at)*1000,1)
                 phase_at = time.monotonic()
                 scene_visible = frame_room.scene_visible
@@ -1251,7 +1265,7 @@ async def run_source(my_generation):
                 state['pipeline_timing'] = dict(timings)
                 processed_times.append(time.monotonic())
                 if item.get("preview"):
-                    last_preview = base64.b64decode(item["preview"])
+                    last_preview = media_bytes(item, 'preview')
                     last_preview_at = item["preview_at"]
                 last_jpeg = picture
                 last_frame = time.monotonic()-(time.time()-item['received_at'])
@@ -1314,6 +1328,8 @@ async def run_source(my_generation):
         raise
     except Exception as error:
         if my_generation == generation:
+            if stage == 'shutter_readback' and wall_epoch == primary_wall_epoch:
+                state.update(status='unavailable')
             await primary_capture_closed(my_generation, wall_epoch, 'source_or_detector_unavailable',
                                          type(error).__name__, stage=stage)
     finally:
@@ -1447,8 +1463,9 @@ def identity_authorized(request):
 @app.get("/api/internal/identity")
 async def identity_status(request: Request):
     identity_authorized(request)
-    primary=dict(camera=SELECTED["id"], session=identities.session, state=view()['status'],
-                reason=identities.reason, diagnostics=identities.diagnostics(), tracks=identities.public() if view()['status']=='live' else [])
+    status = view(scope='health')['status']
+    primary=dict(camera=SELECTED["id"], session=identities.session, state=status,
+                reason=identities.reason, diagnostics=identities.diagnostics(), tracks=identities.public() if status=='live' else [])
     sessions=[dict(primary)]
     for camera_id,item in previews.sessions.items():
         recognizer=item.get('recognizer')
@@ -1464,7 +1481,7 @@ async def identity_register(request: Request):
     body = await request.json()
     if set(body) != {"camera", "session", "track", "person"}:
         raise HTTPException(409, "identity_session_changed")
-    pipeline=identities if body['camera']==SELECTED['id'] and view()['status']=='live' else None
+    pipeline=identities if body['camera']==SELECTED['id'] and view(scope='health')['status']=='live' else None
     if pipeline is None:
         entry=previews.sessions.get(body['camera'],{})
         recognizer=entry.get('recognizer')
@@ -1585,7 +1602,7 @@ async def start_preview(camera_id: str, request: Request):
     if request.client.host not in {"127.0.0.1", "::1"}:
         raise HTTPException(403)
     if camera_id == SELECTED["id"]:
-        return {"state": view()["status"], "camera": camera_id, "primary": True}
+        return {"state": view(scope="health")["status"], "camera": camera_id, "primary": True}
     return await previews.start(camera_id)
 
 
@@ -1601,17 +1618,16 @@ async def preview_status(camera_id: str, request: Request):
     if request.client.host not in {"127.0.0.1", "::1"}:
         raise HTTPException(403)
     if camera_id == SELECTED["id"]:
-        report = view()
-        session = report['camera_sessions'][0]
+        report = view(scope='primary')
         return {
             "state": report["status"],
             "camera": camera_id,
             "frames": state["processed_frames"],
             "primary": True,
-            "recognition": session['recognition'],
+            "recognition": report['recognition'],
             "hand_gestures": [name for name, stamp in state.get("_preview_gestures", {}).items()
-                              if 0 <= time.time() - stamp < 2] if session["recognition"] == "running" else [],
-            "frame_available": session['recognition'] == 'recovering' and bool(primary_recovery_frame()),
+                              if 0 <= time.time() - stamp < 2] if report["recognition"] == "running" else [],
+            "frame_available": report['recognition'] == 'recovering' and bool(primary_recovery_frame()),
             "camera_control": report.get('camera_control'),
             "pet_tracking": report.get('pet_tracking'),
             "follow_target_available": report['status'] == 'live' and (report.get('camera_control') or {}).get('owner') == 'friday',
@@ -1625,7 +1641,7 @@ async def preview_frame(camera_id: str, request: Request):
         raise HTTPException(403)
     if camera_id == SELECTED['id']:
         recovery_frame = primary_recovery_frame()
-        frame = recovery_frame[0] if recovery_frame else last_preview if view()['status'] == 'live' else None
+        frame = recovery_frame[0] if recovery_frame else last_preview if view(scope='health')['status'] == 'live' else None
     else:
         frame = previews.frame(camera_id)
     if not frame:
@@ -1964,7 +1980,12 @@ async def recording_file(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"ready": True, "video_live": view()["status"] == "live"}
+    return {"ready": True, "video_live": view(scope="health")["status"] == "live"}
+
+
+@app.get("/api/coverage")
+async def coverage():
+    return view(scope='coverage')
 
 
 @app.get("/api/status")
@@ -1980,24 +2001,38 @@ async def frame():
     return view()
 
 
+async def live_packet(previous, preview_sent=None):
+    """两种传输共用帧边界和时效判定。每个游戏连接单独记住最新预览。"""
+    if previous == state["processed_frames"]:
+        async with changed:
+            if previous == state["processed_frames"]:
+                try:
+                    await asyncio.wait_for(changed.wait(), 1)
+                except asyncio.TimeoutError:
+                    pass
+    meta = view()
+    meta.pop("frame", None)
+    meta["sent_at"] = time.time()
+    jpeg = b""
+    if preview_sent is not None:
+        meta["preview_at"] = last_preview_at
+        if (meta["status"] == "live" and last_preview and last_preview_at != preview_sent
+                and 0 <= meta["sent_at"] - last_preview_at < 1.5):
+            jpeg, preview_sent = last_preview, last_preview_at
+    elif meta["status"] == "live":
+        jpeg = last_jpeg
+    encoded = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode()
+    packet = b"".join((struct.pack(">II", len(encoded), len(jpeg)), encoded, jpeg))
+    return meta["processed_frames"], preview_sent, packet
+
+
 @app.get("/api/live")
 async def live(request: Request):
     async def stream():
         previous = -1
         while not await request.is_disconnected():
-            if previous == state["processed_frames"]:
-                async with changed:
-                    try:
-                        await asyncio.wait_for(changed.wait(), 1)
-                    except asyncio.TimeoutError:
-                        pass
-            meta = view()
-            meta.pop("frame", None)
-            meta["sent_at"] = time.time()
-            previous = meta["processed_frames"]
-            jpeg = last_jpeg if meta["status"] == "live" else b""
-            encoded = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode()
-            yield struct.pack(">II", len(encoded), len(jpeg)) + encoded + jpeg
+            previous, _, packet = await live_packet(previous)
+            yield packet
 
     return StreamingResponse(
         stream(), media_type="application/octet-stream", headers={"X-Friday-Protocol": "1"}
@@ -2145,7 +2180,7 @@ async def control(action: str, request: Request):
             room.reset_seats()
     else:
         raise HTTPException(404)
-    return {"status": view()["status"]}
+    return {"status": view(scope="health")["status"]}
 
 
 @app.websocket("/ws")
@@ -2160,34 +2195,10 @@ async def websocket(ws: WebSocket):
     await ws.accept()
     try:
         previous = -1
-        preview_sent = 0.0
+        preview_sent = 0.0 if ws.query_params.get("view") == "game" else None
         while True:
-            if previous == state["processed_frames"]:
-                async with changed:
-                    try:
-                        await asyncio.wait_for(changed.wait(), 1)
-                    except asyncio.TimeoutError:
-                        pass
-            meta = view()
-            meta.pop("frame", None)
-            meta["sent_at"] = time.time()
-            previous = meta["processed_frames"]
-            jpeg = last_jpeg if meta["status"] == "live" else b""
-            if ws.query_params.get("view") == "game":
-                jpeg = (
-                    last_preview
-                    if meta["status"] == "live"
-                    and last_preview_at != preview_sent
-                    and time.time() - last_preview_at < 1.5
-                    else b""
-                )
-                if jpeg:
-                    preview_sent = last_preview_at
-                meta["preview_at"] = last_preview_at
-            encoded = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode()
-            await asyncio.wait_for(
-                ws.send_bytes(struct.pack(">II", len(encoded), len(jpeg)) + encoded + jpeg), 2
-            )
+            previous, preview_sent, packet = await live_packet(previous, preview_sent)
+            await asyncio.wait_for(ws.send_bytes(packet), 2)
     except Exception:
         pass
 

@@ -27,7 +27,7 @@ import uuid
 import wave
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 try:
@@ -97,6 +97,7 @@ class Coordinator:
         self.condition = threading.Condition()
         self.cursor = int(time.time() * 1000)
         self.waiters = threading.BoundedSemaphore(8)
+        self.tv_waiter = threading.BoundedSemaphore(1)
         self.worker = None
         self.allow_loopback = allow_loopback
         self.worker_origin = None
@@ -597,7 +598,17 @@ class Coordinator:
                            (room_id, instance, request_id, song, expires))
             return {"accepted": True, "lease_ms": expires - now}
 
-    def party(self):
+    def watch_party(self, instance, after):
+        """电视控制变化后立即读回。无变化时也定期核对时效、媒体和服务健康。"""
+        if not isinstance(instance, str) or not UUID.fullmatch(instance):
+            raise self.error(400, "invalid_tv_instance")
+        if type(after) is not int or not 0 <= after < 2**63:
+            raise self.error(400, "invalid_party_cursor")
+        # 先记游标再开始读事务，读到一半的新写入至多触发一次补读。
+        with self._wait_cursor(after, .65, television=True) as cursor:
+            return dict(self.party(expected_instance=instance), watch_cursor=cursor)
+
+    def party(self, *, expected_instance=None):
         def snapshot():
             # 电视高频取控制状态时，在同一读事务取房间、歌单和命令。
             with self.store.connection() as db:
@@ -605,6 +616,8 @@ class Coordinator:
                 active = self.active(db)
                 if not active:
                     return None
+                if expected_instance is not None and active["instance"] != expected_instance:
+                    raise self.error(409, "tv_instance_changed")
                 room = dict(db.execute("SELECT * FROM rooms WHERE id=?", (active["room"],)).fetchone())
                 ordered = db.execute("SELECT s.id,s.state,ls.ready=1 AS synced_lyrics FROM songs s "
                                      "LEFT JOIN coordinator_lyric_status ls ON ls.song=s.id "
@@ -788,23 +801,35 @@ class Coordinator:
 
     def status(self):
         party = self.party()
-        return {"service": "friday-ktv-coordinator", "protocol": 2, "coordinator": True,
+        return {"service": "friday-ktv-coordinator", "protocol": 2, "coordinator": True, "party_watch": True,
                 "audio_formats": ["pcm_s16le_wav", "aac_lc_m4a"],
                 "party": party, "readiness": party["readiness"], "cursor": self.cursor}
 
     def events(self, room, after, wait=5):
         if type(after) is not int or after < 0 or type(wait) not in {int, float} or not 0 <= wait <= 5:
             raise self.error(400, "invalid_events")
-        if not self.waiters.acquire(blocking=False):
+        with self._wait_cursor(after, wait) as cursor:
+            return {"cursor": cursor, "status": self.store.status(room)}
+
+    @contextmanager
+    def _wait_cursor(self, after, wait, *, television=False):
+        slots = self.tv_waiter if television else self.waiters
+        if not slots.acquire(blocking=False):
+            if television:
+                # 旧的电视请求尚未退出时直接取房间，不占用手机的等待名额。
+                with self.condition:
+                    cursor = self.cursor
+                yield cursor
+                return
             raise self.error(429, "events_capacity")
         try:
             with self.condition:
                 if after == self.cursor and wait:
                     self.condition.wait_for(lambda: self.cursor != after or self.closed, timeout=wait)
                 cursor = self.cursor
-            return {"cursor": cursor, "status": self.store.status(room)}
+            yield cursor
         finally:
-            self.waiters.release()
+            slots.release()
 
     def _media_spec(self, value, kind, duration_ms):
         allowed = {"url", "sha256", "bytes", "duration_seconds", "sample_rate", "channels", "encoding"} | AAC_FIELDS

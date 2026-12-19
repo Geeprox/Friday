@@ -2,13 +2,13 @@
 name: Friday
 description: 延续纸张与哑光石墨的家庭操作界面与纸艺游戏世界
 colors:
-  accent: "#424449"
+  accent: "#252a2e"
   accent-hover: "#292b2f"
   accent-soft: "#e6e6e3"
-  bg: "#f5f5f3"
-  sidebar: "#e9e9e6"
+  bg: "#fcfbf8"
+  sidebar: "#f1f0ec"
   surface: "#ffffff"
-  ink: "#292a2c"
+  ink: "#202326"
   muted: "#606165"
   line: "#dededb"
   warn: "#875b16"
@@ -17,7 +17,7 @@ colors:
   bad-bg: "#fff0f1"
   good: "#23684d"
   good-bg: "#e9f5ee"
-  focus: "#424449"
+  focus: "#252a2e"
   game-ink: "#2d2e30"
   game-muted: "#686962"
   game-paper: "#f7f6f1"

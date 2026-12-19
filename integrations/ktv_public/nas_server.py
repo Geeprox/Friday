@@ -2097,8 +2097,10 @@ class Store:
 
 
 def make_handler(store, agent_key, assets, *, guest_only=False):
-    scripts = {"app.js": "50", "add-queue.js": "25", "party-audio.js": "27",
-               "guide.js": "24", "status-feed.js": "25", "style.css": "33"}
+    scripts = {"app.js": "51", "add-queue.js": "25", "party-audio.js": "27",
+               "guide.js": "24", "status-feed.js": "25", "style.css": "34"}
+    # 缓存中的旧首页也只请求 app.js，仍需完整脚本。
+    app_bundles = {f"v={version}" for version in range(40, int(scripts["app.js"]) + 1)}
     images = {"avatars.png", "content.png", "festival.png", "live.png"}
 
     @lru_cache(maxsize=24)
@@ -2174,7 +2176,7 @@ def make_handler(store, agent_key, assets, *, guest_only=False):
             versioned = name in scripts and query == "v=" + scripts[name]
             if versioned:
                 headers["Cache-Control"] = "public, max-age=31536000, immutable"
-            bundle = name == "app.js" and (versioned or query in {"v=40", "v=41", "v=42", "v=43", "v=44", "v=45", "v=46", "v=47"})
+            bundle = name == "app.js" and query in app_bundles
             return self.reply(200, static_bytes(name, zipped, bundle=bundle),
                               content_type + "; charset=utf-8", extra_headers=headers)
 
@@ -2328,6 +2330,11 @@ def make_handler(store, agent_key, assets, *, guest_only=False):
                 if path == "/v1/status" and self.command == "GET":
                     return self.reply(200, coordinator.status())
                 if path == "/v1/party" and self.command == "GET":
+                    if parsed.query:
+                        cursor = re.fullmatch(r"after=([0-9]{1,19})", parsed.query)
+                        if not cursor:
+                            raise Refusal(400, "invalid_party_cursor")
+                        return self.reply(200, coordinator.watch_party(instance, int(cursor[1])))
                     return self.reply(200, coordinator.party())
                 if path == "/v1/party" and self.command == "POST":
                     store.budget("tv-start", 30)

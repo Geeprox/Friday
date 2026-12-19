@@ -241,8 +241,8 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
         raise HTTPException(409, "miloco_source_inactive")
 
     @router.get("/api/embodied/status")
-    async def status():
-        return await service.status()
+    async def status(coverage: bool = False):
+        return await service.coverage_status() if coverage else await service.status()
 
     @router.post('/api/embodied/practice/start')
     async def practice_start(request: PracticeStart):

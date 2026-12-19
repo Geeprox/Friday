@@ -9,6 +9,7 @@ import secrets
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from .miloco_grant import access
 from .paths import PRIVATE, configuration
 from .camera_state import atomic, read_lease
 
@@ -27,6 +28,8 @@ class MiSession:
         self.path=directory/'miot-session.json'
 
     def oauth(self,saved,uuid=None):
+        if saved.get('provider') is not None:
+            raise ValueError('mijia_authorization_required')
         # The SDK's existing registered return page is retained. No arbitrary redirect URL.
         redirect=saved.get('oauth_redirect_uri');url=urlsplit(redirect or '')
         if (url.scheme,url.netloc,url.path,url.query,url.fragment)!=('https','mico.api.mijia.tech','/login_redirect','',''):
@@ -50,12 +53,29 @@ class MiSession:
         except BaseException:os.close(fd);raise
         return fd
 
+    def bind_miloco(self):
+        # 先核对客户端和账号，再原子地用绑定描述替换独立会话。
+        fd=self.claim()
+        try:
+            saved=read_lease(self.path)
+            binding=dict(provider='miloco',oauth_uuid=saved['oauth_uuid'],
+                         cloud_server=saved['cloud_server'],user_info=dict(uid=saved['user_info']['uid']))
+            access(binding,self.clock())
+            atomic(self.path,binding)
+            for name in ('miot-authorization-pending.json','miot-renewal-failure.json'):
+                (self.directory/name).unlink(missing_ok=True)
+        finally:os.close(fd)
+
     async def current(self):
         saved=read_lease(self.path)
+        if saved.get('provider')=='miloco':return await asyncio.to_thread(access,saved,self.clock())
+
         if saved.get('expires_ts',0)>self.clock()+60:return saved
         fd=self.claim()
         try:
             saved=read_lease(self.path)
+            if saved.get('provider')=='miloco':return await asyncio.to_thread(access,saved,self.clock())
+
             if saved.get('expires_ts',0)>self.clock()+60:return saved
             failure=self.directory/'miot-renewal-failure.json'
             if failure.exists():

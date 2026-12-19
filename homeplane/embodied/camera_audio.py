@@ -11,6 +11,7 @@ import json
 import math
 import re
 
+from .media_packet import MediaPacket
 from .camera_provenance import bind_capture_packet, camera_source_context
 
 PCM_BYTES = 6400
@@ -218,7 +219,8 @@ class AudioIngress:
         if not isinstance(encoded, str) or len(encoded) > 9000:
             return self.reject('format_invalid')
         try:
-            raw = base64.b64decode(encoded, validate=True)
+            admitted = MediaPacket(packet)
+            raw = admitted.media('pcm')
         except (ValueError, TypeError):
             return self.reject('format_invalid')
         if len(raw) != PCM_BYTES:
@@ -233,7 +235,7 @@ class AudioIngress:
         self.needs_reset = False
         self.accepted += 1
         self.reason = None
-        return AdmittedAudio(dict(packet), changed, self.status(), mono-(wall-packet['received_at']))
+        return AdmittedAudio(admitted, changed, self.status(), mono-(wall-packet['received_at']))
 
 
 def prepare_voice_packet(service, admission):

@@ -39,7 +39,11 @@ async def test_original_secondary_body_pipeline_continues_while_identity_startup
         stdout=SimpleNamespace(readline=AsyncMock(return_value=(json.dumps(frame())+'\n').encode())))
     def terminate():process.returncode=0
     process.terminate=process.kill=terminate;process.wait=AsyncMock(return_value=0)
-    recognizer.vision.process=process
+    process.stdin.close = Mock()
+    process.stdout.read = AsyncMock(return_value=b'')
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
+        await recognizer.vision.start()
     try:
         observed=[]
         for _ in range(6):

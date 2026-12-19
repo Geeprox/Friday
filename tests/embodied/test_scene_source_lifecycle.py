@@ -123,7 +123,8 @@ else:
         reply = {k:request[k] for k in ('v','nonce','sequence','action','context')}
         reply.update(ok=True,result={},reason=None)
         if request['action'] == 'frame':
-            reply['result'] = Detector('unused').detect(b'')
+            picture = sys.stdin.buffer.read(request['value']['jpeg_bytes'])
+            reply['result'] = Detector('unused').detect(picture)
             if mode == 'wrong_source': reply['context']['motion_generation'] += 1
             if mode == 'wrong_nonce': reply['nonce'] = '0'*32
             if mode == 'wrong_sequence': reply['sequence'] += 1
@@ -321,7 +322,7 @@ def test_result_validation_rejects_unbounded_or_invalid_scene_values(value):
 
 
 def test_child_initialization_failure_returns_a_fixed_reason_without_model_paths():
-    request = dict(v=1, nonce='a' * 32, sequence=1, action='init', context=None, value={})
+    request = dict(v=2, nonce='a' * 32, sequence=1, action='init', context=None, value={})
     reader, writer = io.BytesIO((json.dumps(request) + '\n').encode()), io.BytesIO()
 
     def fail(_):

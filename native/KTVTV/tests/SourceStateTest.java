@@ -31,6 +31,20 @@ public final class SourceStateTest {
    check(blocked,"concurrent transfers cannot oversubscribe space reserved for another song");
   }
   try(MediaCache.Reservation after=media.reserveTransfer(fc,20)){check(fa.exists(),"released reservation leaves played song intact");}
+  File recoveryPath=new File(root,"storage-probe");
+  File reclaimable=new File(recoveryPath,b+".mp4"),playing=new File(recoveryPath,a+".wav");
+  final long nearLimit=16L*1024*1024;
+  File storage=new File(recoveryPath.getPath()){
+   @Override public long getUsableSpace(){return reclaimable.exists()?nearLimit-1:nearLimit+1;}
+  };
+  MediaCache recovery=new MediaCache(storage);
+  check(storage.delete(),"Android 已清除原缓存目录");
+  recovery.prepareReadinessProbe();
+  check(storage.isDirectory(),"存储探测重新建立已清除的缓存目录");
+  Files.write(reclaimable.toPath(),new byte[40]);Files.write(playing.toPath(),new byte[40]);
+  recovery.protect(Collections.singleton(a));
+  recovery.prepareReadinessProbe();
+  check(!reclaimable.exists()&&playing.isFile(),"低空间探测释放可重新下载的媒体并保留当前音轨");
   System.out.println("Input quarantine, hot switch and protected TV LRU passed; no device started");
  }
 }

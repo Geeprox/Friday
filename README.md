@@ -4,7 +4,9 @@ Linux x86_64 CPU 适配的独立环境、ARL 入口、验证范围和平台边�
 
 一个本地优先的家庭控制面：在同一界面查看米家房间、设备、自动化、摄像头和私有录像。Agent 可协助部署依赖、解释状态并生成操作预览；实际控制仍由本地权限与设备能力校验决定。
 
-Friday 不包含任何真实家庭的设备清单、户型、方向、成员、录像或登录状态。未导入户型时显示空状态；示例环境全部标记为 simulated。
+Friday 不包含任何真实家庭的设备清单、户型、方向、成员、录像或登录状态。首页可直接查看房间与设备总数、打开设备列表或调整户型。尚未导入户型时，首页按房间列出设备和读数。选择设备即可打开详情。示例家庭标有 simulated。
+
+[桌面首页](docs/screenshots/friday-home-rooms.png) · [手机首页](docs/screenshots/friday-home-mobile.png) · [四路状态](docs/deployment.md#首页怎样看四路状态) · [恢复米家授权](docs/deployment.md#米家授权过期怎么办) · [Friday KTV](docs/ktv-development.md#电视开场与演唱) · [四路识别验证](docs/development.md#四路识别与可用时间)
 
 ## 五分钟运行示例
 

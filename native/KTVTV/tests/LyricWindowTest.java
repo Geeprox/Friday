@@ -53,6 +53,20 @@ public final class LyricWindowTest {
     }
     public static void main(String[] args){
         largeTimelineKeepsTheCueContract();
+        for(int total:new int[]{0,1,2,7,17,18,500,10000}){
+            int count=MainActivity.LyricWindow.capacity(total,1080,100);
+            yes(count==Math.min(total,17),"bounded number of lyric rows");
+            int first=0;
+            for(int step=0;step<=2*total;step++){
+                int i=step<total?step:2*total-1-step;
+                int start=MainActivity.LyricWindow.first(i,total,count);
+                yes(Math.abs(start-first)<=1,"one row per ordinary transition");
+                yes(start>=0&&start+count<=total,"window inside timeline");
+                yes(start<=Math.max(0,i-1)&&start+count>Math.min(total-1,i+1),"neighbors remain bound");
+                first=start;
+            }
+            yes(first==0,"replay returns to beginning");
+        }
         LyricCue cue=new LyricCue();long[] starts={1000,2500,5000};
         cue.update(0,starts);yes(MainActivity.LyricWindow.previous(cue.current,3)==-1&&cue.next==0,"intro has no fabricated previous line");
         cue.update(1000,starts);yes(MainActivity.LyricWindow.previous(cue.current,3)==-1&&cue.next==1,"first lyric keeps next");

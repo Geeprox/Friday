@@ -13,6 +13,7 @@ import numpy as np
 import httpx
 
 from homeplane.embodied import bridge
+from homeplane.embodied.media_packet import media_bytes
 from homeplane.embodied.camera_audio import MAX_AGE as CAMERA_INPUT_MAX_AGE
 from homeplane.embodied.camera_audio import AdmittedAudio, WakeCameraCue, offer_voice_window, prepare_voice_packet
 from homeplane.embodied.household import basic_command
@@ -386,7 +387,7 @@ class HomeService:
         if not self.listening(now):
             self.reset_audio()
             return
-        raw = base64.b64decode(item["pcm"])
+        raw = media_bytes(item, "pcm")
         samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         duration = len(samples) / 16000.0
         rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0

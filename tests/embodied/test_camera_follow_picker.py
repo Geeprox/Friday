@@ -276,3 +276,22 @@ def test_explicit_follow_reconfirms_a_known_person_before_dispatching_on_a_new_t
     assert director.choose(camera.frame(.3, people=[replacement]), camera.now) is None
     assert director.choose(camera.frame(.3, people=[replacement]), camera.now) == 'right'
     assert director.target == 6 and director.decision_current(camera.state, camera.now, 'right')
+
+
+def test_picker_and_appearance_read_the_same_bounded_frame():
+    from homeplane.embodied.camera_follow_frame import follow_jpeg
+
+    primary = b'\xff\xd8synthetic\xff\xd9'
+    secondary = b'\xff\xd8other\xff\xd9'
+    text = base64.b64encode(primary).decode()
+    assert follow_jpeg(dict(frame=text)) == primary
+    assert CameraFollowPicker._jpeg(dict(frame=text)) == text
+    sample = dict(frame=text, _follow_jpeg=secondary)
+    assert follow_jpeg(sample) is secondary
+    assert base64.b64decode(CameraFollowPicker._jpeg(sample)) == secondary
+    # 副路数据损坏时不能借用同一字典中另一张画面。
+    for bad in (b'', 'not bytes', b'x' * 2_000_001):
+        assert follow_jpeg(dict(frame=text, _follow_jpeg=bad)) is None
+    assert follow_jpeg(dict(frame='!')) is None
+    assert follow_jpeg(dict(frame='A' * 2_666_668)) is None
+    assert CameraFollowPicker._jpeg(dict(_follow_jpeg=b'incomplete')) is None

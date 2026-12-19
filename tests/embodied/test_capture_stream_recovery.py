@@ -392,8 +392,12 @@ def primary_frame_scope(tmp_path, fault_stage=None):
         if fault_stage==stage:await close(1,epoch,'capture_stream_unavailable','OSError')
     scope['asyncio']=asyncio
     from homeplane.embodied.room_protocol import unavailable_layout
+    from homeplane.embodied.media_packet import media_bytes
+    scope['media_bytes']=media_bytes
     scope['unavailable_layout']=unavailable_layout
     async def analyze(*_,**__):await lose('identity');return []
+    for helper in ('registration_masks', 'frame_identities'):
+        actual('homeplane/embodied/camera_recognition.py', helper, scope)
     scope['analyze']=analyze
     async def enable():await lose('enable')
     async def observe(*_,**__):await lose('home')

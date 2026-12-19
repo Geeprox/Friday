@@ -118,6 +118,7 @@ async def test_observer_only_reads_existing_state_and_checkpoints(tmp_path):
         if request.url.path == "/api/embodied/cameras":
             return httpx.Response(200, json=dict(cameras=CAMERAS))
         assert request.url.path == "/api/embodied/status"
+        assert request.url.params["coverage"] == "true"
         sequence += 1
         if sequence == 2:
             return httpx.Response(503)
@@ -136,3 +137,30 @@ async def test_observer_only_reads_existing_state_and_checkpoints(tmp_path):
     assert reports[-1] == report and report["complete"]
     assert "worker_unreadable" in report["cameras"][CAMERAS[0]["id"]]["status_seconds"]
     assert [path.name for path in tmp_path.iterdir()] == [output.name]
+
+
+def test_four_way_uses_only_the_measured_window():
+    from homeplane.care_coverage import four_way_overlap
+
+    cameras = [dict(id=i, intervals=[dict(start=1, end=55, view='usable'),
+                                     dict(start=56, end=110, view='usable')]) for i in range(4)]
+    cameras.append(cameras[0])
+    assert four_way_overlap(cameras, 50, 60, field='view', value='usable') == (9, 1)
+    assert four_way_overlap(cameras, 111, 115, field='view', value='usable') == (0, 4)
+
+
+def test_monthly_target_needs_a_complete_observation_and_counts_unknown_time():
+    run = observe_care.Observation(CAMERAS, .5)
+    run.elapsed = run.fresh = 60
+    assert run.report(True)['four_way_30d_target_met'] is None
+    run.elapsed = 30 * 86400
+    run.unknown = 259.3
+    run.fresh = run.elapsed - run.unknown
+    assert run.report(False)['four_way_30d_target_met'] is None
+    report = run.report(True)
+    assert report['four_way_recognition_budget_seconds'] == 259.2
+    assert report['four_way_recognition_budget_remaining_seconds'] == -.1
+    assert report['four_way_30d_target_met'] is False
+    run.fresh = run.elapsed - 259.2
+    run.unknown = 259.2
+    assert run.report(True)['four_way_30d_target_met'] is True
