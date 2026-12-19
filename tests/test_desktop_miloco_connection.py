@@ -85,7 +85,12 @@ async def test_restoration_waits_for_upstream_credential_replacement_after_rejec
             await wrapper.restore_home()
         assert not upstream.controls and token.read_bytes() == contents
     finally:
-        await wrapper.close()
+        # 直接运行恢复循环会启动跨家庭会话的 SDK 心跳。模拟服务退出，连同它一起关闭。
+        events = asyncio.Queue()
+        events.put_nowait({"type": "lifespan.shutdown"})
+        await wrapper({"type": "lifespan"}, events.get, events.put)
+        assert events.get_nowait() == {"type": "lifespan.shutdown.complete"}
+        assert wrapper.arl_runtime.application.status()["state"] == "closed"
 
 
 @pytest.mark.asyncio
