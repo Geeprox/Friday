@@ -1,4 +1,4 @@
-"""Real game/effect/controller flow with silent output and inert HA transport."""
+"""使用真实游戏与灯光控制流程，语音静默，米家传输使用合成设备。"""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from tests.miloco_household_fixture import written
+from tests.miloco_household_fixture import Household, written
 from fastapi import FastAPI
 import httpx
 
@@ -16,13 +16,15 @@ from homeplane.werewolf_api import create_router
 from homeplane.werewolf_effects import HostEffects, SceneLights
 from homeplane.werewolf_service import Join, WerewolfService
 from tests.test_homeplane_actions import close
-from tests.test_homeplane_device_controls import rig
 from tests.test_werewolf_service import begin_play
 
 
 @asynccontextmanager
 async def party(tmp_path, *, clock=time.monotonic):
-    core, rows, writes, *_ = await rig(tmp_path)
+    # 暂停和恢复只依赖选中的灯，避免每次读回都构建整屋无关设备。
+    home = Household(tmp_path, ["light"])
+    await home.grants()
+    core = home.core
     lights = SceneLights(core, asyncio.Lock(), tmp_path / 'scene.json')
     spoken = []
 
@@ -44,7 +46,7 @@ async def party(tmp_path, *, clock=time.monotonic):
             joined = await service.join(Join(code=service.join_code, seat=seat, name=f'合成玩家{seat}'))
             tokens[seat] = joined['token']
             await service.ready(joined['token'], True)
-        yield SimpleNamespace(core=core, rows=rows, writes=writes, lights=lights,
+        yield SimpleNamespace(core=core, rows=home.rows, writes=home.calls, lights=lights,
                               effects=effects, service=service, spoken=spoken, target=target, tokens=tokens)
     finally:
         await service.close()
