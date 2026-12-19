@@ -753,12 +753,12 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
             raise HTTPException(409,detail='household_mode_unavailable') from None
 
     @router.get('/recordings')
-    async def recordings(folder:str|None=None,date:str|None=None,
+    async def recordings(request:Request,folder:str|None=None,date:str|None=None,
                          camera:str|None=Query(default=None,pattern=r'^cam_[a-f0-9]{10}$')):
         if folder is not None and camera is not None:
             raise HTTPException(422, detail='invalid_recording_camera_filter')
         try:
-            result=await owner.recordings.browse(folder,date,camera=camera)
+            result=await prepare_for_viewer(request, lambda: owner.recordings.browse(folder,date,camera=camera))
             return dict(**result,names=owner.preferences['recording_names'])
         except (ValueError,OSError,TimeoutError)as exc:
             code='recordings_temporarily_unavailable'

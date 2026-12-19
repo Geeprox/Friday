@@ -250,3 +250,24 @@ test('空增量保留焦点和卡片，设备推送只替换变化项，主动�
  const manual=f.load();assert.equal(f.reads.at(-1).headers,undefined);
  f.reads.at(-1).resolve(f.overview('on',4));await manual;f.dispose();
 });
+
+test('回看刷新和离开页面会取消旧的录像列表请求',async()=>{
+ const pending=[];
+ const element=()=>({append(){},setAttribute(){},replaceChildren(){},remove(){},addEventListener(){}});
+ const api=(url,body,{signal})=>new Promise((resolve,reject)=>{
+  pending.push({signal,url});
+  signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true});
+ });
+ const code=fs.readFileSync('homeplane/static/protected-recordings.js','utf8')
+  .replace(/^import .*$/m,'').replaceAll('export function','function');
+ const context=vm.createContext({document:{createElement:element,getElementById:()=>true},AbortController,URLSearchParams,
+  setInterval:()=>1,clearInterval(){}});
+ vm.runInContext(code,context);
+ const view=context.mountRecordings(element(),{api,camera:'cam_0000000000'});
+ assert.equal(pending[0].url,'/api/home/recordings?camera=cam_0000000000');
+ const refresh=view.refresh();
+ assert.equal(pending[0].signal.aborted,true);
+ assert.equal(pending[1].signal.aborted,false);
+ view.dispose();await refresh;
+ assert.equal(pending[1].signal.aborted,true);
+});

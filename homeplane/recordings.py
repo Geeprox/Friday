@@ -14,13 +14,16 @@ import secrets
 import stat
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import chain, count
 from pathlib import Path
 
 from .archive_playback import SESSION_BUDGET, ArchiveReader, byte_range
 from .archive_privacy_previews import PrivacyPreviews
 from .archive_worker import open_beneath, root_handle, signature
-from .runtime_log import stage_span
+from .runtime_log import observe, stage_span
 from .media_tools import ffprobe_executable
 from .worker_runtime import module_command
 
@@ -29,62 +32,61 @@ FILE = re.compile(r"[0-9]{2}_([0-9]{14})_([0-9]{14})\.(?:mp4|mov)", re.I)
 
 
 def listing(root, selected=None, date=None, limit=80, *, only_selected=False):
-    candidates, folders, visited = [], [], 0
-    fd = root_handle(root)
-    try:
+    with ExitStack() as stack:
+        fd = root_handle(root)
+        stack.callback(os.close, fd)
         if only_selected:
             if not isinstance(selected, str) or not FOLDER.fullmatch(selected):
                 raise ValueError("invalid_recording_folder")
             names = [selected]
         else:
             with os.scandir(fd) as entries:
-                names = [e.name for e in entries if FOLDER.fullmatch(e.name) and e.is_dir(follow_symlinks=False)][
-                    :8
-                ]
+                names = [e.name for e in entries if FOLDER.fullmatch(e.name) and e.is_dir(follow_symlinks=False)][:8]
+        folders, handles = [], {}
         for folder in sorted(names):
-            if selected and selected != folder:
-                folders.append(folder)
-                continue
-            try:
-                sub = open_beneath(fd, folder, directory=True)
-            except FileNotFoundError:
-                if only_selected:
-                    continue
-                raise
-            folders.append(folder)
-            try:
-                with os.scandir(sub) as entries:
-                    for e in entries:
-                        visited += 1
-                        if visited > 20000:
-                            break
-                        m = FILE.fullmatch(e.name)
-                        if not m or date and m[1][:8] != date:
-                            continue
-                        row = dict(folder=folder, name=e.name, recorded_start=m[1], recorded_end=m[2])
-                        heapq.heappush(candidates, (m[1] + "/" + folder + "/" + e.name, row))
-                        if len(candidates) > limit:
-                            heapq.heappop(candidates)
-            finally:
-                os.close(sub)
-        result = []
-        # SMB directory enumeration is cheap relative to one stat per historic
-        # file. Inspect only the selected newest candidates and never follow links.
-        for _, row in sorted(candidates, reverse=True):
-            try:
-                candidate = open_beneath(fd, row["folder"] + "/" + row["name"])
+            if not selected or selected == folder:
                 try:
-                    info = os.fstat(candidate)
-                finally:
-                    os.close(candidate)
-                if not stat.S_ISREG(info.st_mode) or info.st_size < 1:
-                    continue
-                result.append(dict(row, size=info.st_size, revision=signature(info)))
+                    sub = open_beneath(fd, folder, directory=True)
+                except FileNotFoundError:
+                    if only_selected:
+                        continue
+                    raise
+                handles[folder] = sub
+                stack.callback(os.close, sub)
+            folders.append(folder)
+
+        # 每个目录独立枚举，所有线程共用本次浏览的条目上限。
+        counter = count(1)
+
+        def candidates(folder):
+            with os.scandir(handles[folder]) as entries:
+                for entry in entries:
+                    if next(counter) > 20000:
+                        break
+                    match = FILE.fullmatch(entry.name)
+                    if match and (not date or match[1][:8] == date):
+                        yield match[1], folder, entry.name, match[2]
+
+        def latest(folder):
+            return heapq.nlargest(limit, candidates(folder))
+
+        def metadata(item):
+            start, folder, name, end = item
+            # 只查已固定目录下的单个文件名，不跟随链接。播放前仍独立打开并复核签名。
+            try:
+                info = os.stat(name, dir_fd=handles[folder], follow_symlinks=False)
             except OSError:
-                continue
-        return dict(folders=folders, files=result, visited=visited, partial=visited > 20000)
-    finally:
-        os.close(fd)
+                return None
+            if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                return dict(folder=folder, name=name, recorded_start=start, recorded_end=end,
+                            size=info.st_size, revision=signature(info))
+            return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            newest = heapq.nlargest(limit, chain.from_iterable(pool.map(latest, handles)))
+            files = [row for row in pool.map(metadata, newest) if row]
+        visited = min(20001, next(counter) - 1)
+        return dict(folders=folders, files=files, visited=visited, partial=visited > 20000)
 
 
 @dataclass
@@ -128,6 +130,7 @@ class Recordings:
             raise ValueError("recording_camera_mapping_required")
         return folder, capture
 
+    @observe("archive.listing")
     async def browse(self, folder=None, date=None, *, camera=None):
         if self.closed:
             raise ValueError("archive_playback_expired")

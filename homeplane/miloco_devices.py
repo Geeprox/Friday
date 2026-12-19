@@ -360,8 +360,9 @@ class MilocoDevices:
                     if not device or device["online"] is not True or not device["addressable"]:
                         raise MilocoError("miloco_scope_changed")
                     self._check_read(device, plan[did])
-                reply = await self._request(client, "POST", "friday/device/status-batch", json=plan,
-                                            params={"scope": scope, "home_id": homes.pop(), "sync": "true" if sync else "false"})
+                params = {"scope": scope, "home_id": homes.pop(), "sync": "true" if sync else "false"}
+                with stage_span("miloco.display.sync" if sync else "miloco.display.local", upstream="miloco"):
+                    reply = await self._request(client, "POST", "friday/device/status-batch", json=plan, params=params)
                 validate()
                 if any(self._devices.get(did) != device for did, device in devices.items()):
                     raise MilocoError("miloco_scope_changed")

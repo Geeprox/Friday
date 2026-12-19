@@ -242,3 +242,62 @@ def test_installed_gui_path_can_prepare_existing_recording(session,monkeypatch):
     response=client.post("/api/home/recordings/play",json={"id":listed(client)})
     assert response.status_code==200,response.text
     assert response.json()["privacy_protected"]
+
+
+def test_listing_merges_folders_and_never_opens_or_follows_media(tmp_path, monkeypatch):
+    from homeplane import recordings
+    from homeplane.archive_worker import signature
+
+    root = tmp_path.resolve()
+    sources, files = [], []
+    for n in range(4):
+        folder = root / f'XiaomiCamera_{n:02d}_AABBCCDDEE{n:02d}'
+        folder.mkdir()
+        sources.append(folder.name)
+        for i in range(30):
+            stamp = f'202611{10+i//15:02d}0010{i%15:02d}'
+            clip = folder / f'00_{stamp}_{stamp}.mp4'
+            clip.write_bytes(b'synthetic')
+            files.append((stamp, folder.name, clip))
+    (folder / '00_20261109000000_20261109000000.mp4').symlink_to(files[0][2])
+    (folder / '00_20261109000001_20261109000002.mov').touch()
+    (folder / '00_20261109000003_20261109000004.mp4').mkdir()
+    (root / 'XiaomiCamera_09_AABBCCDDEE09').symlink_to(folder, target_is_directory=True)
+    original = recordings.open_beneath
+
+    def guarded(fd, component, *, directory=False):
+        assert directory and component in sources
+        return original(fd, component, directory=True)
+
+    monkeypatch.setattr(recordings, 'open_beneath', guarded)
+    result = recordings.listing(str(root))
+    assert result['folders'] == sources and not result['partial'] and result['visited'] == 123
+    assert [(r['folder'], r['name'], r['revision']) for r in result['files']] == [
+        (folder, clip.name, signature(clip.stat())) for _, folder, clip in sorted(files, reverse=True)[:80]]
+    assert not recordings.listing(str(root), date='20261109')['files']
+    selected = recordings.listing(str(root), selected=sources[1], date='20261110', only_selected=True)
+    assert selected['folders'] == sources[1:2] and len(selected['files']) == 15
+
+
+def test_listing_work_budget_is_shared_by_all_directories(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from homeplane import recordings
+
+    for n in range(4):
+        (tmp_path / f'XiaomiCamera_{n:02d}_AABBCCDDEE{n:02d}').mkdir()
+    original = recordings.os.scandir
+    root_id = tmp_path.stat().st_ino
+
+    @contextmanager
+    def scan(fd):
+        if recordings.os.fstat(fd).st_ino == root_id:
+            with original(fd) as entries:
+                yield entries
+        else:
+            yield (SimpleNamespace(name='other') for _ in range(7000))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recordings.os, 'scandir', scan)
+        report = recordings.listing(str(tmp_path.resolve()))
+    assert report['visited'] == 20001 and report['partial'] and not report['files']

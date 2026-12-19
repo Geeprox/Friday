@@ -30,7 +30,7 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
     (document.head||root).append(style);
   }
   let alive=true,generation=0,listingGeneration=0,plan=null,video=null,request=null,expiry=null;
-  let folderValue='',dateValue='',listingContext=null,contextTimer=null,contextVersion=0;
+  let folderValue='',dateValue='',listingRequest=null,listingContext=null,contextTimer=null,contextVersion=0;
   let nextPlan=null,nextRequest=null,nextTask=null,cleanup=Promise.resolve();
   const current=()=>alive&&isAlive();
   const shell=element('div',null,{class:'protected-recordings'}),evidenceRoot=element('div');
@@ -62,13 +62,15 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
   }
   async function load(){
     stop();const version=++listingGeneration;
+    listingRequest?.abort();
+    const controller=listingRequest=new AbortController();
     recordingsRoot.replaceChildren(element('p','正在读取录像…',{class:'recording-loading',role:'status'}));
     const query=new URLSearchParams();
     if(camera)query.set('camera',camera);
     else if(folderValue)query.set('folder',folderValue);
     if(dateValue)query.set('date',dateValue.replaceAll('-',''));
     try{
-      const listing=await api('/api/home/recordings?'+query);
+      const listing=await api('/api/home/recordings?'+query,undefined,{signal:controller.signal});
       if(!current()||version!==listingGeneration)return;
       listingContext=listing.context_fingerprint??null;
       if(camera&&['recording_camera_mapping_required','recording_camera_folder_unavailable'].includes(listing.code)){
@@ -221,6 +223,7 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
       if(listing.partial)recordingsRoot.append(element('p','目录条目较多，当前列表不完整。可按日期缩小范围。',{class:'caption'}));
       recordingsRoot.append(details);
     }catch(_){if(current()&&version===listingGeneration)recordingsRoot.replaceChildren(recordingState('alert-circle','暂时无法读取录像','请检查存储连接后重试。',button('重新读取',()=>void load(),{class:'primary'}),button('存储设置',()=>go('Settings')),camera?allRecordings():null));}
+    finally{if(listingRequest===controller)listingRequest=null;}
   }
   function sourceChanged(title,detail){
     const focused=recordingsRoot.contains(document.activeElement);
@@ -240,5 +243,5 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
   }
   contextTimer=setInterval(checkSource,15000);
   void load();
-  return {refresh(){evidence?.refresh();return plan?checkSource():request?undefined:load();},dispose(){alive=false;listingGeneration++;stop();clearInterval(contextTimer);evidence?.dispose();clearEvidence();shell.remove();}};
+  return {refresh(){evidence?.refresh();return plan?checkSource():request?undefined:load();},dispose(){alive=false;listingGeneration++;listingRequest?.abort();stop();clearInterval(contextTimer);evidence?.dispose();clearEvidence();shell.remove();}};
 }
