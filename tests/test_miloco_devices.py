@@ -384,3 +384,31 @@ def test_exact_integer_and_decimal_steps(limits, value, ok):
     else:
         with pytest.raises(MilocoError, match="miloco_invalid_value"):
             _check_value(spec, value)
+
+
+@pytest.mark.asyncio
+async def test_query_device_reuses_verified_catalog_only_while_bridge_matches(api):
+    from homeplane.miloco_protocol import miloco_digest
+
+    api.did = api.roster_did = 'special/identifier'
+    scope = miloco_digest([api.settings.miloco_origin, api.uid, api.home])
+    probes = []
+
+    async def upstream(req):
+        if not req.url.path.endswith('/friday/device/features'):
+            return await api.serve(req)
+        probes.append(1)
+        if len(probes) == 3:
+            return httpx.Response(404)
+        return httpx.Response(200, json={'code': 0, 'data': {
+            'scope': scope, 'query_ids': True, 'property_reads': 1}})
+
+    api.settings.transport = httpx.MockTransport(upstream)
+    first = await api.devices.snapshot_catalog()
+    assert first['devices'][0]['addressing'] == 'query' and api.devices.property_channel
+    assert await api.devices.snapshot_catalog() is first
+    missing = await api.devices.snapshot_catalog()
+    assert not missing['devices'][0]['addressable'] and api.devices.property_channel is None
+    restored = await api.devices.snapshot_catalog()
+    assert restored['devices'][0]['addressable'] and api.devices.property_channel
+    assert len(probes) == api.requests.count('user_info') == 4

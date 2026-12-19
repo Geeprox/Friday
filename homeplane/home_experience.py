@@ -9,6 +9,8 @@ import os
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
@@ -87,6 +89,11 @@ class PresentationEdit(BaseModel):
     profile: home_presentation.Profile
 
 
+def _json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
+                      default=jsonable_encoder).encode()
+
+
 class HomeExperience:
     def __init__(self, core, settings, embodied, archive, runtime, *, household_mode=None):
         self.core, self.settings, self.embodied = core, settings, embodied
@@ -94,6 +101,7 @@ class HomeExperience:
         self.household_mode=household_mode
         self.preference_lock=asyncio.Lock()
         self._display_read = None
+        self._baseline = None
         self._viewers = 0
         self.task=None
         from .storage_preparation import StoragePreparation
@@ -206,7 +214,28 @@ class HomeExperience:
         return {'status':'paused','simulated':False,'governed_only':True,
                 'external_rules_intercepted':False,'real_write_attempted':False}
 
-    async def display_bytes(self, *, passive):
+    def _frames(self, result, epoch):
+        # 只记一版摘要。单次读取的多个窗口各自选择完整结果或差量，慢窗口不会错套补丁。
+        devices = result.pop("devices")
+        rows = [_json_bytes(d) for d in devices]
+        stamps = [sha256(row).digest() for row in rows]
+        head = {k: result.pop(k) for k in ("generated_at", "display_revision")}
+        identity = epoch, tuple(d["id"] for d in devices), sha256(_json_bytes(result)).digest()
+        base = delta = None
+        token = uuid4().hex
+        if self._baseline and self._baseline[0] == identity:
+            _, base, previous = self._baseline
+            changed = [row for row, old, new in zip(rows, previous, stamps) if old != new]
+            if not changed:
+                token = base
+            delta = _json_bytes(dict(**head, display_base=base, display_token=token))[:-1] + (
+                b',"changed":[' + b','.join(changed) + b']}')
+        full = _json_bytes(dict(**head, **result, display_token=token))[:-1] + (
+            b',"devices":[' + b','.join(rows) + b']}')
+        self._baseline = identity, token, stamps
+        return full, base, delta
+
+    async def display_bytes(self, *, passive, known=None):
         """只共用同一实例正在进行的后台展示读取。主动刷新和写后核验始终独立。"""
         if not passive:
             return await self._encode_overview()
@@ -215,11 +244,12 @@ class HomeExperience:
         with stage_span('home.passive'):
             task = self._display_read
             if task is None or task.done() or task.cancelling():
-                task = self._display_read = asyncio.create_task(self._encode_overview(passive=True))
+                task = self._display_read = asyncio.create_task(self._encode_overview(passive=True, frames=True))
                 self._viewers = 0
             self._viewers += 1
             try:
-                return await asyncio.shield(task)
+                full, base, delta = await asyncio.shield(task)
+                return delta if base and base == known else full
             finally:
                 if task is self._display_read:
                     self._viewers -= 1
@@ -229,7 +259,7 @@ class HomeExperience:
                             task.cancel()
                             await asyncio.gather(task, return_exceptions=True)
 
-    async def _encode_overview(self, *, passive=False, automation=False):
+    async def _encode_overview(self, *, passive=False, automation=False, frames=False):
         with stage_span('home.overview'):
             adapter = getattr(self.core, 'adapter', None)
             live = passive and hasattr(adapter, 'display_snapshot') and hasattr(adapter.service, 'display_reader')
@@ -239,12 +269,18 @@ class HomeExperience:
                 result = await self.overview(live=True) if live else await self.overview()
             for key in ('preferences', 'presentation'):
                 result[key] = jsonable_encoder(result[key])
-            return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
-                              default=jsonable_encoder).encode()
+            if frames and live:
+                if self.core.adapter is not adapter:
+                    raise ValueError("miloco_scope_changed")
+                return self._frames(result, adapter.display.epoch)
+            payload = _json_bytes(result)
+            return (payload, None, None) if frames else payload
 
     async def overview(self, *, live=False, automation=False):
         if live:
-            snapshot, native_targets = await self.core.display_snapshot(warm=False) if automation else await self.core.display_snapshot()
+            adapter = self.core.adapter
+            snapshot, native_targets = await self.core.display_snapshot(warm=not automation, reuse=not automation)
+            epoch = adapter.display.epoch
         else:
             snapshot = await self.core.snapshot()
             native_targets = getattr(self.core.adapter, 'household_controls', {})
@@ -440,6 +476,8 @@ class HomeExperience:
                 if not report.get('capture_enabled',True):
                     camera_sessions={c['id']:'paused' for c in cameras}
             except (OSError,ValueError,KeyError):pass
+        if live and (self.core.adapter is not adapter or adapter.display.epoch is not epoch):
+            raise ValueError("miloco_scope_changed")
         for camera in cameras:
             did=camera_ids.get(camera['id'])
             native=camera_catalog.get(did)
@@ -649,7 +687,7 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         if passive and request.headers.get('x-friday-view') == 'automations':
             payload = await owner._encode_overview(passive=True, automation=True)
         else:
-            payload = await owner.display_bytes(passive=passive)
+            payload = await owner.display_bytes(passive=passive, known=request.headers.get("x-friday-base"))
         return Response(payload, media_type='application/json', headers={'Cache-Control': 'no-store'})
 
     @router.post('/preferences')

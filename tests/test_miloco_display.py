@@ -446,3 +446,58 @@ async def test_control_version_preserves_power_changes_without_unrelated_diagnos
     assert before == await version()
     lamp['values']['prop.7.1'] = not lamp['values']['prop.7.1']
     assert before != await version()
+
+
+@pytest.mark.asyncio
+async def test_view_delta_is_per_window_and_rechecks_source_freshness_and_permissions(household, monkeypatch):
+    from homeplane import miloco_home
+
+    h = household
+    await h.grants()
+    await h.start_stream()
+    home = h.adapter
+    owner = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []),
+                          None, SimpleNamespace()).home_owner
+    projected = []
+    original = miloco_home._project_device
+
+    def track(scope, device, *args):
+        projected.append(device['did'])
+        return original(scope, device, *args)
+
+    async def view(known=None):
+        return json.loads(await owner.display_bytes(passive=True, known=known))
+
+    monkeypatch.setattr(miloco_home, '_project_device', track)
+    try:
+        initial = await view()
+        token = initial['display_token']
+        assert initial['control_count'] and len(projected) == 3
+        projected.clear()
+        same, new = await asyncio.gather(view(token), view())
+        assert same['display_base'] == same['display_token'] == token
+        assert same['changed'] == [] and 'devices' not in same and not projected
+        assert new['devices'] == initial['devices']
+        h.push('light', 'prop.7.1', True)
+        updated = await view(token)
+        assert projected == ['light']
+        assert len(updated['changed']) == 1
+        assert updated['display_token'] != token
+        assert (await view(token))['devices'] != initial['devices']
+        projected.clear()
+        # 不发事件也要撤掉自然过期的值，不能靠新的页面时间戳给旧状态续期。
+        samples = home.display.samples['light']
+        samples['prop.7.1'] = replace(samples['prop.7.1'], received=time.monotonic()-31)
+        home.display.retry_after = time.monotonic()+5
+        expired = await view(updated['display_token'])
+        assert projected == ['light'] and len(expired['changed']) == 1
+        assert expired['changed'][0] != updated['changed'][0]
+        await h.grants(False)
+        revoked = await view(expired['display_token'])
+        assert revoked['control_count'] == 0 and all(not d['controls'] for d in revoked['devices'])
+        home._disconnect_stream()
+        reset = await view(revoked['display_token'])
+        assert 'display_base' not in reset and reset['display_token'] != revoked['display_token']
+        assert 'display_token' not in json.loads(await owner.display_bytes(passive=False, known=reset['display_token']))
+    finally:
+        await owner.close()

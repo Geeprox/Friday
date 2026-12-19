@@ -83,7 +83,7 @@ class MilocoDevices:
         self.settings = settings
         self._devices = {}
         self._origin = self._scope = None
-        self._catalog_key = self._catalog_view = self._catalog_grants = None
+        self._catalog_view = self._catalog_grants = None
         self._catalog_credential = self._catalog_revision = None
         self._catalog_lock = asyncio.Lock()
         self.property_channel = None
@@ -144,7 +144,7 @@ class MilocoDevices:
         self.property_channel = None
         self._origin = self._scope = None
         self._devices = {}
-        self._catalog_key = self._catalog_view = self._catalog_grants = None
+        self._catalog_view = self._catalog_grants = None
         self._catalog_revision = self._catalog_credential = None
 
     async def catalog(self):
@@ -186,6 +186,7 @@ class MilocoDevices:
                 missing_rooms = any("room_id" not in row for row in registered.values())
                 rooms = {}
                 if needs_bridge or missing_rooms:
+                    channel = None
                     params = {"scope": scope, "home_id": home_id}
                     if missing_rooms:
                         params["rooms"] = "true"
@@ -203,11 +204,14 @@ class MilocoDevices:
                         raise MilocoError("miloco_scope_changed")
                     if isinstance(features, dict) and features.get("scope") == scope:
                         query_addressable = features.get("query_ids") is True
-                        self.property_channel = (origin, scope) if features.get("property_reads") == 1 else None
+                        if features.get("property_reads") == 1:
+                            channel = (origin, scope)
                         if missing_rooms and isinstance(features.get("rooms"), dict):
                             rooms = features["rooms"]
-                key = (origin, credential, fingerprints, empty_home)
-                if key == self._catalog_key and self._catalog_view is not None:
+                    self.property_channel = channel
+                # 每次核对桥接能力。响应指纹包含本轮特性接口，卸载、失联或路由变化都会失效。
+                revision = (origin, credential, fingerprints, empty_home, query_addressable)
+                if revision == self._catalog_revision and self._catalog_view is not None:
                     return self._view_with_grants(self._catalog_view)
                 result = {}
                 for did, row in devices.items():
@@ -242,9 +246,7 @@ class MilocoDevices:
                 raise MilocoError("miloco_invalid_response") from None
             self._devices, self._scope, self._origin = result, scope, origin
             self._catalog_credential = credential
-            self._catalog_revision = (key, query_addressable)
-            # 受管组件可以独立安装或卸载。特殊 DID 的路由能力每次重新核对。
-            self._catalog_key = None if needs_bridge else key
+            self._catalog_revision = revision
             self._catalog_grants = None
             self._catalog_view = {"home_id": home_id, "home_name": home.get("home_name"), "scope": scope,
                                   "devices": [], "scenes": scenes}

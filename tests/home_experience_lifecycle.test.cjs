@@ -11,7 +11,7 @@ function fixture(){
  const reads=[],events=[],toasts=[],draws=[],updates=[],attrs=new Map();let tick,now=0;
  const view={children:[],setAttribute:(k,v)=>attrs.set(k,v),removeAttribute:k=>attrs.delete(k),replaceChildren(...nodes){this.children=nodes;}};
  const h=(tag,text,attrs={})=>({tag,text,attrs,children:[],append(node){this.children.push(node);}});
- const context=vm.createContext({alive:true,busy:false,page:'Home',handoff:null,placementSaving:false,performance:{now:()=>now},loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
+ const context=vm.createContext({alive:true,busy:false,page:'Home',spatialRoom:null,handoff:null,placementSaving:false,performance:{now:()=>now},loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
   entityLabel:d=>d.name==='Hall light'?'玄关灯':d.name,roomName:r=>r==='hall'?'玄关':r,
   requestedPositions:new Map(),view,h,add:(node,...children)=>{node.children.push(...children);return node;},
   homeStatus:null,connectionSetup:null,layoutDialog:null,speechOutput:null,timer:null,setInterval(fn){tick=fn;return 1;},clearInterval(){tick=null;},stopPreview(){},recordingsView:null,cameraPrivacy:null,cameraConnection:null,recognitionDebug:null,automationView:null,model:null,thumbnails:null,interactions:null,
@@ -228,4 +228,25 @@ test('自动化首屏只识别家庭来源，不依赖概览回包',async()=>{
  assert.equal(mode,'miloco');
  assert.equal(f.reads.length,0);
  f.dispose();
+});
+
+test('空增量保留焦点和卡片，设备推送只替换变化项，主动刷新不用旧版本',async()=>{
+ const f=fixture(),first=f.load(true);
+ const overview={...f.overview('on',1),simulated:false,display_token:'a',display_revision:'r1'};
+ const sensor={id:'sensor',name:'温度',controls:[]};
+ overview.devices.push(sensor);
+ f.reads.at(-1).resolve(overview);await first;
+ const passive=f.context.load(false,true);
+ assert.equal(f.reads.at(-1).headers['X-Friday-Base'],'a');
+ f.reads.at(-1).resolve({display_base:'a',display_token:'a',display_revision:'r2',generated_at:2,changed:[]});
+ await passive;
+ assert.equal(f.context.data.display_revision,'r2');assert.equal(f.updates.length,0);
+ assert.equal(f.events.at(-1).detail.connected,true);
+ const push=f.context.load(false,true);
+ f.reads.at(-1).resolve({display_base:'a',display_token:'b',display_revision:'r3',generated_at:3,changed:f.overview('off',3).devices});
+ await push;
+ assert.equal(f.updates.length,1);assert.equal(f.context.data.devices[0].controls[0].value,'off');
+ assert.equal(f.context.data.devices[1],sensor);
+ const manual=f.load();assert.equal(f.reads.at(-1).headers,undefined);
+ f.reads.at(-1).resolve(f.overview('on',4));await manual;f.dispose();
 });

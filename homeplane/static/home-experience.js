@@ -158,11 +158,21 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
     return;
    }
    if(initial&&['Home','Devices','Cameras','Interaction','Activity'].includes(page))passive=true;
-   const [next,layout]=await Promise.all([
-    api('/api/home/overview',undefined,passive?{...options,headers:{'X-Friday-Refresh':'passive'}}:options),
+   const headers={'X-Friday-Refresh':'passive'};
+   const base=passive&&hasDrawn&&receivedAt!==null&&data?.display_token;
+   if(base)headers['X-Friday-Base']=base;
+   const [reply,layout]=await Promise.all([
+    api('/api/home/overview',undefined,passive?{...options,headers}:options),
     page==='Home'?api('/api/home/layout',undefined,options).catch(()=>null):null,
    ]);
    if(!alive||version!==loadVersion)return;
+   let next=reply;
+   if(reply.display_base){
+    if(!base||reply.display_base!==base||data?.display_token!==base)throw Error('home_base_changed');
+    const changed=new Map(reply.changed.map(d=>[d.id,d]));
+    next={...data,generated_at:reply.generated_at,display_revision:reply.display_revision,
+     display_token:reply.display_token,devices:data.devices.map(d=>changed.get(d.id)??d)};
+   }
    const layoutChanged=hasDrawn&&(page==='Cameras'&&JSON.stringify(data?.paused_cameras)!==JSON.stringify(next.paused_cameras)||data?.connected!==next.connected||data?.simulated!==next.simulated||data?.layout_scope!==next.layout_scope||data?.layout?.revision!==layout?.revision);
    if(layoutChanged){spatialDevice=null;spatialRoom=null;spatialRoomId=null;selected=null;requestedPositions.clear();}
    if(next.simulated===true&&entityLabel&&roomName){
@@ -178,7 +188,9 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
    if(unseen===data.display_revision)unseen=null;
    for(const d of data.devices)for(const c of d.controls)if(requestedPositions.has(c.id))c.attributes.requested_position=requestedPositions.get(c.id);
    document.dispatchEvent(new CustomEvent('Friday.homeStatus',{detail:{generated_at:next.generated_at,connected:next.connected,simulated:next.simulated,control_count:next.control_count}}));
-   if(initial||!hasDrawn||layoutChanged){draw();hasDrawn=true;showDeviceFocus();}else update();
+   if(initial||!hasDrawn||layoutChanged){draw();hasDrawn=true;showDeviceFocus();}
+   // 摄像头电源有独立的读取周期。详情面板失去焦点后也需要补上编辑期间推迟的更新。
+   else if(!reply.display_base||reply.changed.length||page!=='Home'||spatialRoom)update();
   }catch(e){
    if(!alive||version!==loadVersion)return;
    receivedAt=null;stopUpdates();

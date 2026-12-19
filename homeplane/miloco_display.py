@@ -75,6 +75,8 @@ class DisplayReadings:
     """单个家庭会话内的增量读数和变更通知。只在有展示请求时启动补读。"""
 
     def __init__(self):
+        self.epoch = object()
+        self.projections = {}
         self.devices = {}
         self.summary = {}
         self.failures = {}
@@ -97,6 +99,8 @@ class DisplayReadings:
         self.retry_after = 0
         self.samples = {}
         self.devices = {}
+        self.epoch = object()
+        self.projections.clear()
         self.summary.clear()
         self.failures.clear()
         self.blocked.clear()
@@ -117,6 +121,7 @@ class DisplayReadings:
             self.blocked.discard(did)
         else:
             self.blocked.add(did)
+        self.projections.pop(did, None)
         self.samples.pop(did, None)
         self.failures.pop(did, None)
         self.signal()
@@ -143,6 +148,7 @@ class DisplayReadings:
             self.failures.setdefault(did, {})[key] = (attempts, now + min(900, 30 * 2 ** attempts))
         else:
             self.failures.get(did, {}).pop(key, None)
+        self.projections.pop(did, None)
         values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
         if (prior is None or now - prior.received >= 30 or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
                 or (prior.notice is None) != (notice is None)):
@@ -168,6 +174,7 @@ class DisplayReadings:
         devices = {d["did"]: d for d in catalog["devices"]}
         for did, old in self.devices.items():
             if old != devices.get(did):
+                self.projections.pop(did, None)
                 self.samples.pop(did, None)
                 self.blocked.discard(did)
                 self.summary.pop(did, None)
@@ -311,6 +318,7 @@ class DisplayReadings:
                     group.create_task(worker(read, pending))
         except* (ValueError, OSError, httpx.HTTPError):
             if self.samples is session and self.binding == (scope, credential):
+                self.projections.clear()
                 self.samples = {}
                 self.retry_after = time.monotonic() + 5
                 self.signal()

@@ -510,11 +510,11 @@ class MilocoHome(SourceContextProvider):
                     state_ids.append(prefix + iid + ":" + _property_name(spec, iid))
         return list(self._functions.values()), state_ids, MilocoQuestionSource((self._boot, self.scope, self.query_generation))
 
-    async def display_snapshot(self, *, warm=True):
+    async def display_snapshot(self, *, warm=True, reuse=False):
         """仅供页面展示。调用方与控制层分别持有目标表。"""
-        return await self._refresh(display=True, warm=warm)
+        return await self._refresh(display=True, warm=warm, reuse=reuse)
 
-    async def _refresh(self, selection=None, *, display=False, warm=False):
+    async def _refresh(self, selection=None, *, display=False, warm=False, reuse=False):
         async with self._lock:
             if selection is None and not display:
                 self._queued_refresh = None
@@ -590,11 +590,21 @@ class MilocoHome(SourceContextProvider):
                         ordered = [d for d in ordered if d["did"] in projection]
 
                 def project_display(device):
+                    did = device["did"]
                     rows, reports, stamps = self.display.read(device)
-                    if device["did"] in self.display.blocked:
+                    if did in self.display.blocked:
                         device = {**device, "online": False}
-                    return _project_device(realm, device, rows, reports, datetime.now(UTC),
-                                           calibration, self._extra_event_specs(device), stamps)
+                    extras = self._extra_event_specs(device)
+                    # 仅总览内部复用。重读时间戳集合，使自然过期也会失效。
+                    # 绑定、样本和在线变化由 DisplayReadings 作废对应项。
+                    key = (device, calibration, extras, stamps)
+                    if reuse and (cached := self.display.projections.get(did)) and cached[0] == key:
+                        return cached[1]
+                    result = _project_device(realm, device, rows, reports, datetime.now(UTC),
+                                             calibration, extras, stamps)
+                    if reuse:
+                        self.display.projections[did] = key, result
+                    return result
 
                 completed = []
                 started = time.monotonic()
