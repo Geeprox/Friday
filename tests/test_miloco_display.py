@@ -120,6 +120,68 @@ async def test_only_due_attributes_are_reconciled_and_receipt_time_is_preserved(
 
 
 @pytest.mark.asyncio
+async def test_switch_mode_survives_normal_poll_alignment_but_expires_on_loss(household, monkeypatch):
+    h = household
+    switch = h.row("switch")
+    key = "prop.7.3"
+    switch["spec"][key] = dict(
+        type_name="switch-mode", service_type_name="outlet", format="uint8", readable=True, notify=True,
+        value_list=[{"name": "wired", "value": 1}, {"name": "wireless", "value": 2}],
+    )
+    switch["values"][key] = 1
+    await h.grants()
+    await h.adapter.display_snapshot(warm=False)
+    h.adapter._receive(dict(kind="open", stream_id=str(uuid4()), seq=0, scope=h.adapter.scope,
+                            property_reports="miot_proxy", cloud_connected=True))
+    now = 100.
+    monkeypatch.setattr("homeplane.miloco_display.time", SimpleNamespace(monotonic=lambda: now))
+    display = h.adapter.display
+
+    async def visible(*, warm=True):
+        snapshot, controls = await h.core.display_snapshot(warm=warm, reuse=True)
+        return any(controls[t].kind == "switch" for t in snapshot.action_targets)
+
+    # 首批在可见窗口的整十秒检查后 1.5 秒交付；第二次检查时样本仅 18.5 秒。
+    await visible()
+    now = 101.5
+    await display.task
+    first = display.task
+    now = 110.
+    assert await visible() and display.task is first
+    now = 120.
+    assert await visible()
+    now = 121.5
+    await display.task
+    # 第三次检查后的在途读尚未返回，此时其他设备触发了全屋重绘。
+    gate = asyncio.Event()
+
+    async def upstream(req):
+        if req.url.path.endswith('/status'):
+            await gate.wait()
+        return await h.serve(req)
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    try:
+        now = 130.
+        assert await visible()
+        now = 131.6
+        assert await visible(warm=False)
+        assert not display.pending("switch")
+    finally:
+        gate.set()
+        await display.task
+    # 超过原来的 30 秒仍要撤掉资格，不能拿上一次的模式继续控制。
+    now = 151.5
+    assert not await visible(warm=False)
+    assert display.pending("switch")
+    switch["values"][key] = 2
+    await visible()
+    await display.task
+    assert not await visible(warm=False)
+    assert not display.pending("switch")
+
+
+@pytest.mark.asyncio
 async def test_cancel_background_read_when_household_closes(household):
     h, home = household, household.adapter
     started = asyncio.Event()

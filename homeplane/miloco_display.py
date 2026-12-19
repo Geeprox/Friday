@@ -15,6 +15,12 @@ from .miloco_protocol import MilocoError, valid_miot_value
 from .runtime_log import observe
 
 
+# 可见页每 10 秒检查一次，另为补读和调度留 5 秒，避免等到过期才核对。
+MAX_AGE = 30
+PAGE_INTERVAL = 10
+NOTIFY_REFRESH = MAX_AGE - PAGE_INTERVAL - 5
+
+
 @dataclass(frozen=True)
 class Sample:
     row: dict
@@ -129,7 +135,7 @@ class DisplayReadings:
     def push(self, did, iid, notice, spec):
         value, reported, _, _, now = notice
         age = (now - reported).total_seconds()
-        if not 0 <= age < 30 or did in self.blocked or not self.binding:
+        if not 0 <= age < MAX_AGE or did in self.blocked or not self.binding:
             return
         if spec.get("format") and not valid_miot_value(spec["format"], value):
             return
@@ -150,7 +156,7 @@ class DisplayReadings:
             self.failures.get(did, {}).pop(key, None)
         self.projections.pop(did, None)
         values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
-        if (prior is None or now - prior.received >= 30 or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
+        if (prior is None or now - prior.received >= MAX_AGE or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
                 or (prior.notice is None) != (notice is None)):
             self.signal()
 
@@ -191,7 +197,7 @@ class DisplayReadings:
         values = self.samples.get(did, {})
         now = time.monotonic()
         failures = self.failures.get(did, {})
-        return any((key not in values or now - values[key].received >= 30)
+        return any((key not in values or now - values[key].received >= MAX_AGE)
                    and failures.get(key, (0, 0))[1] <= now for key in self.summary.get(did, ()))
 
     def read(self, device):
@@ -201,7 +207,7 @@ class DisplayReadings:
         now = time.monotonic()
         rows, reports, stamps = [], {}, {}
         for iid, sample in self.samples.get(did, {}).items():
-            if not 0 <= now - sample.received < 30:
+            if not 0 <= now - sample.received < MAX_AGE:
                 continue
             stamps[iid] = sample.wall_time
             if device["spec"][iid].get("readable"):
@@ -226,7 +232,7 @@ class DisplayReadings:
                 sample = values.get(iid)
                 if self.failures.get(did, {}).get(iid, (0, 0))[1] > now:
                     continue
-                interval = 20 if continuous and device["spec"][iid].get("notify") else 10
+                interval = NOTIFY_REFRESH if continuous and device["spec"][iid].get("notify") else PAGE_INTERVAL
                 if not sample or now - sample.received >= interval:
                     due.setdefault(did, []).append(iid)
         if due:
