@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 
+from .miloco_display import DisplayReadings
 from .contracts import (
     Binding,
     CanonicalState,
@@ -45,7 +46,8 @@ def _spec_revision(prop):
     return prop.get("revision") or miloco_digest(prop)
 
 
-def _project_device(scope, device, rows, reports, received_at, calibration=None, event_specs=None):
+def _project_device(scope, device, rows, reports, received_at, calibration=None, event_specs=None, stamps=None):
+    stamps = stamps or {}
     did, home_id = device["did"], device["home_id"]
     physical = _identity(scope, did)
     room, name = device.get("room") or None, device.get("name") or device.get("model") or did
@@ -101,7 +103,7 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
             entity_id=entity_id, capability=label, value=value, unit=unit, physical_source_id=physical,
             ingest_source="miloco:" + notice[2] if notice else "miloco",
             source_reported_at=notice[1] if notice else None,
-            received_at=notice[4] if notice else received_at,
+            received_at=notice[4] if notice else stamps.get(iid, received_at),
             freshness_basis="upstream_report" if notice else "unknown",
             semantics="change_triggered" if notice and notice[2] == "iot_push" else "latched_state",
             transport_health="online" if available else "offline" if device.get("online") is False else "unknown",
@@ -110,7 +112,7 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
         states.append(CanonicalState(
             id=entity_id + ":" + label, value=value, unit=unit, quality="suspect" if available else "unknown",
             reasons=["sample_time_unknown" if available else "property_unavailable"],
-            selected_source=physical if available else None, as_of=notice[1] if notice else received_at,
+            selected_source=physical if available else None, as_of=notice[1] if notice else stamps.get(iid, received_at),
         ))
     product = PhysicalDevice(id=physical, name=name, kind=device.get("category") or "device", room=room,
                              function_ids=[e.id for e in entities], bindings=bindings,
@@ -123,7 +125,8 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
     for target in targets:
         entities.append(target.entity)
         product.function_ids.append(target.id)
-        reported = observation(target, received_at)
+        reported = observation(target, min((stamps.get(iid, received_at) for iid in target.latch_iids()),
+                                           default=received_at))
         notices = [reports.get((did, iid)) for iid in target.latch_iids()]
         if (target.online and reported.value is not None and notices and
                 all(n and n[2] == "iot_push" and timedelta(0) <= received_at - n[1] < timedelta(seconds=30)
@@ -162,6 +165,7 @@ class MilocoHome(SourceContextProvider):
         self._functions = {}
         self._sequence = 0
         self._reports = {}
+        self.display = DisplayReadings()
         self._event_devices = {}
         self._event_members = {}
         self._source_contexts = set()
@@ -210,6 +214,7 @@ class MilocoHome(SourceContextProvider):
         self._event_devices.clear()
         self.connection_id, self._sequence = None, 0
         self._reports.clear()
+        self.display.clear()
 
     def _extra_event_specs(self, device):
         announced = self._event_devices.get(device["did"])
@@ -363,10 +368,12 @@ class MilocoHome(SourceContextProvider):
         if kind == "open":
             if stream == self.connection_id:
                 return
-            self._disconnect_stream()
+            if self.connection_id is not None:
+                self._disconnect_stream()
             if isinstance(stream, str) and stream and type(seq) is int:
                 self.connection_id, self._sequence = stream, seq
                 self._last_gap = None
+                self.display.signal()
             return
         if not self.connection_id or stream != self.connection_id or type(seq) is not int or seq <= self._sequence:
             return
@@ -383,6 +390,7 @@ class MilocoHome(SourceContextProvider):
             self._record_device_event(frame)
             return
         if kind == "availability":
+            self.display.availability(frame.get("did"), frame.get("online") is True)
             if frame.get("online") is not True:
                 self._reports = {key: val for key, val in self._reports.items() if key[0] != frame.get("did")}
             return
@@ -408,6 +416,9 @@ class MilocoHome(SourceContextProvider):
             return
         value = frame["value"]
         self._reports[key] = (value, recorded, source, seq, now)
+        device = self.display.devices.get(did)
+        if device and self.display.binding and self.display.binding[0] == self.scope and iid in device["spec"]:
+            self.display.push(did, iid, self._reports[key], device["spec"][iid])
         same = bool(previous and previous[0] == value and type(previous[0]) is type(value))
         if same and frame.get("report_kind") != "report":
             return
@@ -495,9 +506,13 @@ class MilocoHome(SourceContextProvider):
                     state_ids.append(prefix + iid + ":" + _property_name(spec, iid))
         return list(self._functions.values()), state_ids, MilocoQuestionSource((self._boot, self.scope, self.query_generation))
 
-    async def _refresh(self, selection=None):
+    async def display_snapshot(self, *, warm=True):
+        """仅供页面展示。调用方与控制层分别持有目标表。"""
+        return await self._refresh(display=True, warm=warm)
+
+    async def _refresh(self, selection=None, *, display=False, warm=False):
         async with self._lock:
-            if selection is None:
+            if selection is None and not display:
                 self._queued_refresh = None
             if self._closed:
                 raise ValueError("miloco_home_closed")
@@ -532,6 +547,20 @@ class MilocoHome(SourceContextProvider):
                     if self._event_members.get(did) != (entry["home_id"], entry["room_id"], entry["model"]):
                         del self._event_devices[did]
                 self._prune_reports(realm, devices)
+                if (display or selection is None) and hasattr(self.service, "display_reader"):
+                    self.display.bind(catalog, self.service.display_credential)
+                    if warm and realm:
+                        from .embodied.paths import configuration
+                        try:
+                            cfg = configuration()
+                            cameras = {str(d["device"]["did"]) for group in ("cameras", "suspended_cameras")
+                                       for d in cfg.get(group, [])}
+                        except FileNotFoundError:
+                            cameras = set()
+                        except (KeyError, OSError, ValueError, TypeError):
+                            cameras = set(self.display.devices)
+                        cameras.update(d["did"] for d in devices if d.get("category") == "camera")
+                        self.display.refresh(self.service, continuous=bool(self.connection_id), excluded=cameras)
                 # 每台在线设备一次请求读一组属性，限制并发，防止全屋刷新占满中枢。
                 slots = asyncio.Semaphore(8)
                 from .embodied.miot_spec import cover_calibration
@@ -556,6 +585,16 @@ class MilocoHome(SourceContextProvider):
                     if not registry_changed:
                         ordered = [d for d in ordered if d["did"] in projection]
 
+                def project_display(device):
+                    rows, reports, stamps = self.display.read(device)
+                    if device["did"] in self.display.blocked:
+                        device = {**device, "online": False}
+                    return _project_device(realm, device, rows, reports, datetime.now(UTC),
+                                           calibration, self._extra_event_specs(device), stamps)
+
+                completed = []
+                started = time.monotonic()
+
                 async def read(device):
                     iids = ([iid for iid, prop in device["spec"].items() if prop.get("readable") is True]
                             if plan is None else plan.get(device["did"], []))
@@ -564,6 +603,8 @@ class MilocoHome(SourceContextProvider):
                         async with slots:
                             try:
                                 rows = await read_status(device["did"], iids, home_id=device["home_id"])
+                                if selection is None and self.display.binding:
+                                    completed.append((device, rows, started, time.monotonic()))
                             except (httpx.TransportError, TimeoutError):
                                 pass
                             except ValueError as exc:
@@ -573,19 +614,26 @@ class MilocoHome(SourceContextProvider):
                     return _project_device(realm, device, rows, reports, datetime.now(UTC),
                                            calibration, self._extra_event_specs(device))
 
-                try:
+                if display:
+                    results = [project_display(d) for d in ordered]
+                else:
                     if hasattr(self.service, "snapshot_reader"):
                         reader = self.service.snapshot_reader(realm, plan=plan) if plan is not None else self.service.snapshot_reader(realm)
                     else:
                         reader = nullcontext(self.service.read)
-                    async with reader as read_status, asyncio.TaskGroup() as group:
-                        reads = [group.create_task(read(d)) for d in ordered]
-                except ExceptionGroup as exc:
-                    raise exc.exceptions[0] from None
+                    try:
+                        async with reader as read_status, asyncio.TaskGroup() as group:
+                            reads = [group.create_task(read(d)) for d in ordered]
+                    except ExceptionGroup as exc:
+                        raise exc.exceptions[0] from None
+                    results = [task.result() for task in reads]
+                    # 完整读回通过连接和账号复核后才允许同步给界面。
+                    for item in completed:
+                        self.display.accept(*item)
                 products, entities, observations, states, controls = [], [], [], [], {}
                 registered = []
-                for device, task in zip(ordered, reads):
-                    product, functions, observed, canonical, targets = task.result()
+                for device, projected in zip(ordered, results):
+                    product, functions, observed, canonical, targets = projected
                     registered.extend(functions)
                     if selection is not None and device["did"] not in projection:
                         continue
@@ -622,7 +670,7 @@ class MilocoHome(SourceContextProvider):
                 raise
             self._transport, self.scope = "online", realm
             self._failure = None
-            if selection is not None:
+            if selection is not None or display:
                 if registry_changed:
                     self._last, self.household_controls = None, {}
                 return result, controls
@@ -687,6 +735,7 @@ class MilocoHome(SourceContextProvider):
 
     async def close(self):
         self._closed = True
+        await self.display.close()
         if self._task:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)

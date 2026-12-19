@@ -360,6 +360,8 @@ def create_app(
                 await active.subscribe(event_sink=lambda events: ingress(active, events))
             core_rule_runtime.start()
             await app.state.home_experience.start()
+            if background_enabled and console_read_only and isinstance(core.adapter, MilocoHome):
+                app.state.home_experience.storage.start()
             await infrastructure.start()
             if background_enabled and care_writable:
                 care_originals.start()

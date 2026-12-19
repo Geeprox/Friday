@@ -24,6 +24,7 @@ export function roomDeviceSummary(devices,room){
  const inactive=new Set(['off','closed']);
  for(const device of devices.filter(d=>inLayoutRoom(d,room))){
   counts.total++;const controls=device.controls||[];
+  if(device.available===null){counts.unknown++;continue;}
   if(device.available===false||controls.length&&controls.every(c=>c.available===false)){counts.unavailable++;continue;}
   const values=controls.filter(c=>c.available!==false).map(c=>c.value);
   if(values.some(v=>active.has(v)))counts.on++;

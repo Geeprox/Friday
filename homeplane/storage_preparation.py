@@ -10,7 +10,7 @@ import time
 
 from fastapi import APIRouter
 
-from .settings import SettingsConfig
+from .settings import SettingsConfig, resolve_smb_path, run_bounded
 from .worker_runtime import module_command
 
 
@@ -30,14 +30,60 @@ class StoragePreparation:
         self.settings,self.runner,self.platform,self.simulated=settings,runner,platform,simulated
         self.lock=asyncio.Lock();self.last=None;self.last_at=0;self.last_source=None
 
-    async def prepare(self):
+        self.task = None
+
+    def start(self):
+        if self.platform == 'darwin' and not self.simulated() and not self.task:
+            self.task = asyncio.create_task(self._maintain(), name='recording-share')
+
+    async def close(self):
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+
+    async def _maintain(self):
+        delay = 30
+        while True:
+            try:
+                state = await self.check_mount()
+            except (OSError, ValueError, TimeoutError):
+                state = 'unavailable'
+            if state == 'unavailable':
+                await asyncio.sleep(delay)
+                delay = min(300, delay * 2)
+            else:
+                delay = 30
+                await asyncio.sleep(60)
+
+    async def check_mount(self):
+        # 挂载正常时只查系统挂载表，不枚举文件，不打开录像。
+        source = self.settings.config.nas_url, self.settings.config.nas_path
+        if self.simulated() or not source[0]:
+            return 'not_configured'
+        code, output = await run_bounded(['/sbin/mount'])
+        if code:
+            return 'unavailable'
+        if resolve_smb_path(source[0], output.decode(errors='replace')) is not None:
+            self.last = None
+            return 'mounted'
+        return (await self.prepare(automatic=source))['state']
+
+    async def prepare(self, *, automatic=None):
         async with self.lock:
             source=(self.settings.config.nas_url,self.settings.config.nas_path)
+            if automatic is not None:
+                if source != automatic:
+                    return dict(state='changed', readable=False)
+                if self.last_source == source and self.last and self.last['state'] == 'needs_authentication':
+                    return self.last
             report=await self.settings.probe_nas()
             if report.get('readable') is True:return dict(state='online',readable=True,automatically_prepared=False)
             if not any(source):return dict(state='not_configured',readable=False,code='storage_not_configured')
             if self.simulated():return dict(state='unavailable',readable=False,code='simulated_storage_not_connected')
-            if self.last_source==source and time.monotonic()-self.last_at<2 and self.last:return self.last
+            if (self.last_source == source and time.monotonic() - self.last_at < 2
+                    and self.last and not self.last['readable']):
+                return self.last
             result=dict(state='unavailable',readable=False,code='storage_unavailable')
             if source[0] and report.get('status')=='mount_required' and self.platform=='darwin':
                 if source!=(self.settings.config.nas_url,self.settings.config.nas_path):return dict(state='changed',readable=False)
@@ -54,9 +100,8 @@ class StoragePreparation:
             return result
 
 
-def create_router(settings,core):
+def create_router(owner):
     router=APIRouter(prefix='/storage')
-    owner=StoragePreparation(settings,simulated=lambda:getattr(core.adapter,'mode',None)=='simulator')
     @router.post('/prepare')
     async def prepare():return await owner.prepare()
     return router

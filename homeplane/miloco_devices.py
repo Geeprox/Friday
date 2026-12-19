@@ -318,6 +318,36 @@ class MilocoDevices:
         async with self._client(expected_origin=self._origin) as client:
             return await self._read(client, device, iids)
 
+    @property
+    def display_credential(self):
+        return self._catalog_credential
+
+    @asynccontextmanager
+    async def display_reader(self, scope, credential):
+        """逐设备独立交付，连接池、账号和家庭绑定只在本轮有效。"""
+        origin = self._origin
+        async with self._client(expected_origin=origin) as client:
+            def validate():
+                if (not scope or scope != self._scope or origin != self.settings.miloco_origin
+                        or credential != self._catalog_credential
+                        or sha256(client.headers["Authorization"].encode()).digest() != credential
+                        or client.headers["Authorization"] != "Bearer " + service_token(self.settings.miloco_config_path)):
+                    raise MilocoError("miloco_scope_changed")
+
+            async def read(did, iids, *, home_id):
+                validate()
+                device = await self._device(did, home_id)
+                if device["online"] is not True or not device["addressable"]:
+                    raise MilocoError("miloco_scope_changed")
+                rows = await self._read(client, device, iids)
+                validate()
+                if self._devices.get(did) != device:
+                    raise MilocoError("miloco_scope_changed")
+                return rows
+
+            validate()
+            yield read
+
     @asynccontextmanager
     async def snapshot_reader(self, scope, *, plan=None):
         """同一轮家庭状态读取复用一个连接池，在返回前再次核验当前凭据。"""

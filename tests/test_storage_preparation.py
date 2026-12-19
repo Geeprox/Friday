@@ -54,3 +54,36 @@ def test_url_credentials_and_arbitrary_protocols_are_rejected_before_os_calls():
     if sys.platform!='darwin':pytest.skip('macOS input fence')
     for url in ('smb://name:secret@example.invalid/share','file:///tmp','https://nas.invalid/share'):
         with pytest.raises(ValueError):mount_saved_url(url)
+
+
+@pytest.mark.asyncio
+async def test_maintenance_checks_exact_mount_and_quiets_after_auth_failure(monkeypatch):
+    mounts = AsyncMock(return_value=(0, b'//nas.invalid/other on /Volumes/other (smbfs, read-only)'))
+    monkeypatch.setattr('homeplane.storage_preparation.run_bounded', mounts)
+    runner = AsyncMock(side_effect=[(0, b'{"authentication_required":true}'), (0, b'{"mounted":true}')])
+    saved = settings([{'status':'mount_required'}]*3 + [{'readable':True}])
+    owner = StoragePreparation(saved, runner=runner, platform='darwin')
+    assert await owner.check_mount() == 'needs_authentication'
+    owner.last_at = 0
+    assert await owner.check_mount() == 'needs_authentication'
+    runner.assert_awaited_once()
+    mounts.return_value = 0, b'//nas.invalid/recordings on /Volumes/recordings (smbfs, read-only)'
+    assert await owner.check_mount() == 'mounted'
+    assert saved.probe_nas.await_count == 2
+    mounts.return_value = 0, b''
+    assert await owner.check_mount() == 'online'
+    assert runner.await_count == 2
+    owner.start()
+    task = owner.task
+    owner.start()
+    assert owner.task is task
+    await owner.close()
+    assert task.done()
+
+
+@pytest.mark.asyncio
+async def test_no_background_worker_for_simulation_or_other_platforms():
+    for simulated, platform in [(True, 'darwin'), (False, 'linux')]:
+        owner = StoragePreparation(settings([]), simulated=lambda: simulated, platform=platform)
+        owner.start()
+        assert owner.task is None

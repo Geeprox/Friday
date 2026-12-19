@@ -99,7 +99,7 @@ async def real_adapter():
     settings = home_settings()
     adapter = MilocoHome(MilocoDevices(settings))
     try:
-        snapshot = await adapter.snapshot()
+        snapshot, _ = await adapter.display_snapshot(warm=False)
     except Exception as error:
         await adapter.close()
         code = failure_code(error)
@@ -570,7 +570,7 @@ class DesktopService:
                 self.inner, self.lifespan, self.adapter = inner, lifespan, adapter
                 self._cleanup_task, self._cleanup_state = None, 'idle'
                 self.entity_count = len(snapshot.entities)
-                self.provider_reads = [{'source': 'miloco', 'operation': 'household_snapshot', 'status': 'received'}]
+                self.provider_reads = [{'source': 'miloco', 'operation': 'household_catalog', 'status': 'received'}]
                 self.connection = 'connected'
             except BaseException as error:
                 if lifespan_entered:

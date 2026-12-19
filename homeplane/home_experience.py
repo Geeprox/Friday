@@ -96,6 +96,9 @@ class HomeExperience:
         self._display_read = None
         self._viewers = 0
         self.task=None
+        from .storage_preparation import StoragePreparation
+        from .simulator import Simulator
+        self.storage = StoragePreparation(settings, simulated=lambda: isinstance(self.core.adapter, Simulator))
         self.closed=False
         self.path = settings.path.with_name('home-experience.json')
         self.recordings = Recordings(archive, directory=settings.path.parent / 'recording-previews')
@@ -119,6 +122,7 @@ class HomeExperience:
 
     async def close(self):
         self.closed=True
+        await self.storage.close()
         if self._display_read:
             self._display_read.cancel()
             await asyncio.gather(self._display_read, return_exceptions=True)
@@ -211,7 +215,7 @@ class HomeExperience:
         with stage_span('home.passive'):
             task = self._display_read
             if task is None or task.done() or task.cancelling():
-                task = self._display_read = asyncio.create_task(self._encode_overview())
+                task = self._display_read = asyncio.create_task(self._encode_overview(passive=True))
                 self._viewers = 0
             self._viewers += 1
             try:
@@ -225,16 +229,23 @@ class HomeExperience:
                             task.cancel()
                             await asyncio.gather(task, return_exceptions=True)
 
-    async def _encode_overview(self):
+    async def _encode_overview(self, *, passive=False):
         with stage_span('home.overview'):
-            result = await self.overview()
+            adapter = getattr(self.core, 'adapter', None)
+            live = passive and hasattr(adapter, 'display_snapshot') and hasattr(adapter.service, 'display_reader')
+            result = await self.overview(live=True) if live else await self.overview()
             for key in ('preferences', 'presentation'):
                 result[key] = jsonable_encoder(result[key])
             return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
                               default=jsonable_encoder).encode()
 
-    async def overview(self):
-        snapshot = await self.core.snapshot()
+    async def overview(self, *, live=False):
+        if live:
+            snapshot, native_targets = await self.core.display_snapshot()
+        else:
+            snapshot = await self.core.snapshot()
+            native_targets = getattr(self.core.adapter, 'household_controls', {})
+        live_fields = {"display_revision": self.core.adapter.display.revision} if live else {}
         scope = getattr(self.core.adapter, "scope", None) if snapshot.mode == "miloco" else None
         entities = {e.id:e for e in snapshot.entities}
         observations = {(o.entity_id,o.capability):o for o in snapshot.observations}
@@ -264,7 +275,6 @@ class HomeExperience:
         camera_dids=set(camera_ids.values())
         camera_catalog={}
         devices=[]
-        native_targets = getattr(self.core.adapter, 'household_controls', {})
         native_buttons = getattr(self.core.adapter, 'button_channels', None)
         for device in snapshot.devices:
             native_did=next((b.external_id for b in device.bindings if b.source=='miloco-device'),None)
@@ -365,6 +375,13 @@ class HomeExperience:
                 # 纯按键可能只发事件；以本轮目录的在线回报判断，不依赖电量等可读属性。
                 available = not any(reason in device.limitations for reason in
                                     ('miloco_device_offline', 'miloco_device_availability_unknown'))
+            if live and native_did and self.core.adapter.display.pending(native_did):
+                # 目录已确认在线但采样尚未返回，不能显示为离线或将未知电源当作关闭。
+                if not available:
+                    available = None
+                for control in controls:
+                    if not available or control['value'] is None:
+                        control.update(available=False, pending=True)
             devices.append(dict(id=device.id,name=name,room=room_name(device.room),kind=kind,controls=controls,
                 readings=readings,triggers=triggers,available=available,bindings=[b.model_dump(mode='json')for b in device.bindings]))
         devices.sort(key=lambda d: ({'light':0,'cover':1,'climate':2,'camera':3,'sensor':4,'binary_sensor':5,'media_player':6}.get(d['kind'],9),d['room'],d['name']))
@@ -401,7 +418,7 @@ class HomeExperience:
         except (OSError,ValueError):
             membership=None
         devices=home_spatial.project(devices,layout,membership,scope=scope)
-        return dict(home_name=HOME_NAME,devices=devices,layout_scope=scope,preferences=self.preferences,presentation=profile.model_dump(),
+        return dict(**live_fields,home_name=HOME_NAME,devices=devices,layout_scope=scope,preferences=self.preferences,presentation=profile.model_dump(),
                     rooms=sorted({d['room']for d in devices if d['room']!='其他'} | {r.name for r in layout.rooms} if layout else {d['room']for d in devices if d['room']!='其他'}),
                     connected=self.connection_health().get('transport')=='online',
                     generated_at=snapshot.generated_at,simulated=snapshot.mode=='simulator',
@@ -416,7 +433,7 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
     if getattr(runtime,'manager',None) is not None:
         router.include_router(automation_actions_router(runtime.manager,runtime,lock))
     from .storage_preparation import create_router as storage_router
-    router.include_router(storage_router(settings,core))
+    router.include_router(storage_router(owner.storage))
 
     from .embodied.interaction import Configuration, load as interactions_load, save as interactions_save, GESTURES
     from .embodied.household import DeviceCommands
@@ -550,6 +567,30 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
             return interactions_save(edit,inventory,{c['id'] for c in embodied.cameras()}).model_dump()
         except ValueError as exc:
             raise HTTPException(409,detail=str(exc))from None
+
+    @router.get('/updates')
+    async def updates():
+        adapter = core.adapter
+        if not isinstance(adapter, MilocoHome):
+            return Response(status_code=204)
+        display = adapter.display
+
+        async def revisions():
+            while not owner.closed and core.adapter is adapter and not display.closed:
+                changed = display.changed
+                # 只通知版本号。重新进入总览时再核对家庭、设备、凭据与授权。
+                yield f"data: {display.revision}\n\n"
+                while not changed.is_set():
+                    try:
+                        await asyncio.wait_for(changed.wait(), 15)
+                    except TimeoutError:
+                        if owner.closed or core.adapter is not adapter or display.closed:
+                            return
+                        yield ": keepalive\n\n"
+                await asyncio.sleep(.4)
+
+        return StreamingResponse(revisions(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @router.get('/overview')
     async def overview(request: Request):

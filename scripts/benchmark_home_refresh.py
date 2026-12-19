@@ -17,7 +17,8 @@ import httpx
 
 async def measure(root):
     os.environ.update(FRIDAY_EMBODIED_DATA=str(root/'embodied'), FRIDAY_HOME=str(root))
-    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    project = Path(__file__).resolve().parents[1]
+    sys.path.extend((str(project), str(project / 'tests')))
     from homeplane.home_experience import create_router
     from homeplane.people.live import IdentityStore
     from tests.miloco_household_fixture import Household, device
@@ -25,13 +26,11 @@ async def measure(root):
     house = Household(root, [])
     house.rows = [device('light', did=f'lamp{i}') for i in range(160)]
     calls = 0
-    started = asyncio.Event()
 
     async def upstream(request):
         nonlocal calls
-        if request.url.path.endswith('/status-batch'):
+        if request.url.path.endswith(('/status-batch', '/status')):
             calls += 1
-            started.set()
             await asyncio.sleep(.15)
         return await house.serve(request)
 
@@ -52,16 +51,13 @@ async def measure(root):
                 return elapsed*1000
 
             await view(False)
-            for viewers in (1, 4):
+            for passive, viewers in ((False, 1), (True, 1), (True, 4)):
                 elapsed = []
                 cpu = time.process_time()
                 calls = 0
                 for _ in range(8):
-                    started.clear()
-                    first = asyncio.create_task(view(viewers > 1))
-                    await asyncio.wait_for(started.wait(), 5)
-                    elapsed.extend(await asyncio.gather(first, *(view(True) for _ in range(viewers-1))))
-                print(json.dumps(dict(viewers=viewers, http=len(elapsed), batches=calls,
+                    elapsed.extend(await asyncio.gather(*(view(passive) for _ in range(viewers))))
+                print(json.dumps(dict(passive=passive, viewers=viewers, http=len(elapsed), status_requests=calls,
                       p50_ms=round(statistics.median(elapsed), 1),
                       p95_ms=round(sorted(elapsed)[math.ceil(.95*len(elapsed))-1], 1),
                       cpu_ms_per_round=round((time.process_time()-cpu)*1000/8, 1))), flush=True)
