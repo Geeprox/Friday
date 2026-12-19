@@ -102,7 +102,12 @@ struct DesktopStatus: Decodable {
     var arl: ARLStatus
     var lifetime: String?
 
+    var failure: String? = nil
     var homeReadable: Bool { connection == "connected" }
+    // 已建立的家庭会话在网络恢复期间保留当前页面。明确的授权失败仍进入设置。
+    var presentsHome: Bool {
+        homeReadable || (source == "miloco" && failure == "miloco_unavailable")
+    }
 }
 
 enum ServicePhase: String {

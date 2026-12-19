@@ -89,6 +89,7 @@ test('居民首页只请求总览，基础控制台和自动化保留完整快�
  const boot=shell.slice(begin,shell.indexOf('globalThis.addEventListener',begin));
  for(const [page,surface,expected] of [
   ['Home','product',0],['Devices','product',0],['Cameras','product',0],
+  ['Interaction','product',0],['Activity','product',0],['Mijia','product',0],['Games','product',0],
   ['Home','legacy',1],['Automations','product',1],['Settings','product',1],
  ]){
   let renders=0,reads=0;
@@ -196,4 +197,23 @@ test('合并展示通知，切到后台和退出时关闭订阅，旧事件不�
  f.context.document.hidden=false;f.context.document.visibilitychange();
  f.reads[2].resolve({...f.overview('on',3),display_revision:'e'});await settle();
  assert.equal(streams.length,2);f.dispose();assert.equal(streams[1].closed,true);
+});
+
+test('独立页面读取家庭连接时不启动整屋快照，过期的失败不会覆盖新页面',async()=>{
+ const shell=fs.readFileSync('homeplane/static/app.js','utf8');
+ const source=shell.slice(shell.indexOf('function startsWithOverview()'),shell.indexOf('function renderSourceStatus()'));
+ const reads=[],mode={setAttribute(_,value){this.state=value;}};
+ const context=vm.createContext({page:'Games',document:{hidden:false},AbortController,overviewStatus:{simulated:false},
+   $:id=>id==='mode'?mode:{},api:(path,options)=>new Promise((resolve,reject)=>reads.push({path,options,resolve,reject}))});
+ vm.runInContext(source,context);
+ const first=context.refreshConnection();context.page='Mijia';
+ const next=context.refreshConnection();
+ assert.deepEqual(reads.map(r=>r.path),['/api/home/health','/api/home/health']);
+ assert.equal(reads[0].options.signal.aborted,true);
+ reads[1].resolve({connected:true,simulated:false});await next;
+ reads[0].reject(Error());await first;
+ assert.equal(mode.textContent,'家庭已连接');
+ const offline=context.refreshConnection();
+ reads[2].resolve({connected:false,simulated:false});await offline;
+ assert.equal(mode.state,'offline');assert.equal(context.overviewStatus,null);
 });

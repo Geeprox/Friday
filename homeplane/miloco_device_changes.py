@@ -58,6 +58,8 @@ async def _frames(service, catalog):
             response.raise_for_status()
             if response.headers.get("content-type", "").split(";")[0] != "text/event-stream":
                 raise MilocoError("bridge_unavailable")
+            service.property_channel = ((origin, scope)
+                                        if response.headers.get("X-Friday-Property-Reads") == "1" else None)
             async for line in response.aiter_lines():
                 if service._scope != scope or service.settings.miloco_origin != origin:
                     raise MilocoError("scope_changed")

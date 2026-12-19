@@ -58,6 +58,14 @@ struct NativeStateConsumerProbe {
                       lifetime: "persistent")
     }
     @MainActor static func main() async {
+        var transient = report("failed")
+        transient.failure = "miloco_unavailable"
+        precondition(!transient.homeReadable && transient.presentsHome)
+        transient.failure = "miloco_authorization_required"
+        precondition(!transient.presentsHome)
+        transient.source = "not_connected"
+        transient.failure = "miloco_unavailable"
+        precondition(!transient.presentsHome)
         let service = ServiceManager()
         let start = Task { await service.start(userInitiated: true) }
         await waiting(1)

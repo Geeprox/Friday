@@ -218,8 +218,34 @@ class DisplayReadings:
             self.accept(device, rows, started, time.monotonic())
             return True
 
+        async def backfill(batch, deferred, *, sync):
+            before = {did: session.get(did) for did in deferred}
+            try:
+                results = await batch(deferred, sync=sync)
+            except MilocoError as exc:
+                if str(exc) not in {"miloco_batch_unavailable", "miloco_unavailable"}:
+                    raise
+                # 不把服务短时不可用解释为已有属性或家庭失效。下一轮重新核对。
+                return
+            received = time.monotonic()
+            for did, rows in results.items():
+                if self.samples is session and self.samples.get(did) is before[did]:
+                    self.accept(devices[did], rows, scheduled, received)
+
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:
+                # 主要状态逐台交付。大设备留在网关，避免它的云端超时拖住其他家庭成员。
+                if hasattr(read, "batch"):
+                    parts = list(pending)
+                    deferred = {did: iids for did, iids, later in parts if later}
+                    if len(deferred) > 1 and sum(map(len, deferred.values())) >= 32:
+                        for sync in (True, False):
+                            part = {did: iids for did, iids in deferred.items() if (len(iids) < 32) == sync}
+                            if part:
+                                group.create_task(backfill(read.batch, part, sync=sync))
+                        pending = iter(item for item in parts if not item[2])
+                    else:
+                        pending = iter(parts)
                 for _ in range(min(8, len(plan))):
                     group.create_task(worker(read))
         except* (ValueError, OSError, httpx.HTTPError):

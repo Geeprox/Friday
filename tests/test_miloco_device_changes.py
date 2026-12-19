@@ -628,3 +628,108 @@ async def test_vendor_only_property_advances_sequence_without_leaking_or_losing_
         home._receive(following)
         assert home.health()["continuous_subscription"] and home._sequence == 3
         assert (await anext(frames))["reason"] == "catalog_changed"
+
+
+@pytest.fixture
+def sdk_reads(monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setitem(sys.modules, 'miot.types', SimpleNamespace(MIoTGetPropertyParam=SimpleNamespace))
+    local = SimpleNamespace(get_prop_async=AsyncMock())
+    hub = SimpleNamespace(enabled=True, can_control=lambda _: True, in_local_cooldown=lambda _: False,
+                          local_device=lambda _: {'group_id': 'example'}, _clients={'example': local})
+    cloud = AsyncMock()
+    sdk = SimpleNamespace(central_hub=hub, _http_client=SimpleNamespace(get_props_async=cloud))
+    manager = SimpleNamespace(miot_proxy=SimpleNamespace(miot_client=sdk),
+                              miot_service=SimpleNamespace(_safe_lru_touch=Mock()))
+    return manager, local.get_prop_async, cloud
+
+
+@pytest.mark.asyncio
+async def test_local_miss_falls_back_by_exact_property_preserving_siblings(sdk_reads):
+    manager, local, cloud = sdk_reads
+    async def read(did, siid, piid, *, timeout_ms):
+        assert timeout_ms == 900
+        return {1: {'code': -10006}, 2: {'code': 0, 'value': False},
+                3: {'code': -10001}, 4: {'code': 1, 'value': 0}}[piid]
+
+    local.side_effect = read
+    cloud.return_value = [{'did':'other', 'siid':2, 'piid':1, 'code':0, 'value':99},
+                          {'did':'sensor', 'siid':2, 'piid':3, 'code':-704002000, 'value':99},
+                          {'did':'sensor', 'siid':2, 'piid':1, 'code':0, 'value':20}]
+    iids = [f'prop.2.{n}' for n in range(1,5)]
+    rows = (await bridge.PropertyReader().read(manager, lambda: True, 'sensor', iids))['properties']
+    assert [r['iid'] for r in rows] == iids
+    assert [r['value'] for r in rows] == [20,False,None,0] and rows[1]['value'] is False
+    assert [r['code'] for r in rows] == [0,0,-704002000,0]
+    assert rows[0]['local_code'] == -10006 and rows[2]['local_code'] == -10001
+    assert [p.piid for p in cloud.await_args.args[0]] == [1,3]
+    manager.miot_service._safe_lru_touch.assert_called_once_with('sensor', iids)
+
+
+@pytest.mark.asyncio
+async def test_property_concurrency_bounded_across_families_and_duplicate_cloud_rows(sdk_reads):
+    manager, local, cloud = sdk_reads
+    peak = running = 0
+    async def read(*args, **kwargs):
+        nonlocal peak, running
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(.001)
+        running -= 1
+        return {'code': -10006}
+    local.side_effect = read
+    cloud.side_effect = lambda params: [dict(vars(p), code=0, value=1) for p in params]*2
+    reader = bridge.PropertyReader()
+    results = await asyncio.gather(*(reader.read(manager, lambda: True, f'd{i}',
+                                      [f'prop.2.{j}' for j in range(1,19)]) for i in range(5)))
+    assert 4 < peak <= 16
+    assert all(len(c.args[0]) <= 100 for c in cloud.await_args_list)
+    assert all(r['code'] is None and r['value'] is None for d in results for r in d['properties'])
+
+
+@pytest.mark.asyncio
+async def test_scope_changed_during_local_read_never_reaches_cloud(sdk_reads):
+    manager, local, cloud = sdk_reads
+    allowed = True
+    async def change(*args, **kwargs):
+        nonlocal allowed
+        allowed = False
+        return {'code': -10006}
+    local.side_effect = change
+    with pytest.raises(HTTPException) as changed:
+        await bridge.PropertyReader().read(manager, lambda: allowed, 'one', ['prop.2.4'])
+    assert changed.value.status_code == 409
+    cloud.assert_not_awaited()
+    manager.miot_service._safe_lru_touch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gateway_outage_is_bounded_and_backfilled_across_devices(sdk_reads):
+    manager, local, cloud = sdk_reads
+    local.return_value = {'code': -10006}
+    cloud.side_effect = lambda params: [dict(vars(p), code=0, value=p.did) for p in reversed(params)]
+    plan = {f'd{i}': [f'prop.2.{j}' for j in range(1,8)] for i in range(45)}
+    result = await bridge.PropertyReader().read_many(manager, lambda: True, plan)
+    assert local.await_count <= 19
+    assert cloud.await_count == 4
+    for did, readings in result.items():
+        assert [r['iid'] for r in readings['properties']] == plan[did]
+        assert all(r['value'] == did for r in readings['properties'])
+
+
+@pytest.mark.asyncio
+async def test_sync_uses_official_batches_and_confirms_invalid_values_locally(sdk_reads):
+    manager, local, cloud = sdk_reads
+    cloud.return_value = [
+        {'did': 'a', 'siid': 2, 'piid': 1, 'code': -704220043},
+        {'did': 'b', 'siid': 2, 'piid': 1, 'code': 0, 'value': False},
+        {'did': 'c', 'siid': 2, 'piid': 1, 'code': -704010000},
+    ]
+    local.return_value = {'code': 0, 'value': 10}
+    reader = bridge.PropertyReader()
+    plan = {did: ['prop.2.1'] for did in 'abc'}
+    result = await reader.read_many(manager, lambda: True, plan, sync=True)
+    assert [result[k]['properties'][0]['value'] for k in plan] == [10, False, None]
+    assert result['c']['properties'][0]['code'] == -704010000
+    local.assert_awaited_once_with('a', 2, 1, timeout_ms=900)
+    cloud.assert_awaited_once()

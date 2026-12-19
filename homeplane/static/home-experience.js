@@ -135,7 +135,7 @@ export function mountExperience(root,{page,go,handoff=null,entityLabel,roomName,
   }
   if(!hasDrawn){view.setAttribute('aria-busy','true');view.replaceChildren(h('p','正在读取家庭状态…',{class:'loading-state',role:'status'}));}
   try{
-   if(initial&&['Home','Devices','Cameras'].includes(page))passive=true;
+   if(initial&&['Home','Devices','Cameras','Interaction','Activity','Automations'].includes(page))passive=true;
    const options={signal:controller.signal};
    const [next,layout]=await Promise.all([
     api('/api/home/overview',undefined,passive?{...options,headers:{'X-Friday-Refresh':'passive'}}:options),

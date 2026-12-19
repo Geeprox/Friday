@@ -592,6 +592,12 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         return StreamingResponse(revisions(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
+    @router.get('/health')
+    async def health():
+        # 读取当前会话的已知状态，不拉取家庭属性，不检查录像或相机。
+        state = owner.connection_health()
+        return {'connected': state.get('transport') == 'online', 'simulated': state.get('simulated') is True}
+
     @router.get('/overview')
     async def overview(request: Request):
         passive = request.headers.get('x-friday-refresh') == 'passive'

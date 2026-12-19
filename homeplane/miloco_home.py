@@ -519,7 +519,7 @@ class MilocoHome(SourceContextProvider):
             expected = selection.question_source if selection is not None else None
             if expected is not None and expected.identity != (self._boot, self.scope, self.query_generation):
                 raise ValueError("miloco_scope_changed")
-            registry_changed = True
+            registry_changed = None
             try:
                 if self.url != self.service.settings.miloco_origin:
                     raise ValueError("miloco_scope_changed")
@@ -650,8 +650,12 @@ class MilocoHome(SourceContextProvider):
                                   devices=products, entities=entities, observations=observations, states=states,
                                   rules=[], events=list(self._events), limitations=[])
             except BaseException as exc:
-                # 已核验同一家庭和同一目录时，页面结束等待读取不代表上游断线。
-                if isinstance(exc, asyncio.CancelledError) and not registry_changed:
+                # 页面离开时浏览器会取消目录请求。取消不是授权或传输失败。
+                if isinstance(exc, asyncio.CancelledError):
+                    if registry_changed:
+                        self._last, self.household_controls = None, {}
+                        self._registry = None
+                        self._disconnect_stream()
                     raise
                 if self.scope is not None:
                     self.query_generation += 1

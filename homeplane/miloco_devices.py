@@ -86,6 +86,7 @@ class MilocoDevices:
         self._catalog_key = self._catalog_view = self._catalog_grants = None
         self._catalog_credential = self._catalog_revision = None
         self._catalog_lock = asyncio.Lock()
+        self.property_channel = None
 
     @asynccontextmanager
     async def _client(self, *, expected_origin=None):
@@ -140,6 +141,7 @@ class MilocoDevices:
         return "unknown"
 
     def _clear_catalog(self):
+        self.property_channel = None
         self._origin = self._scope = None
         self._devices = {}
         self._catalog_key = self._catalog_view = self._catalog_grants = None
@@ -201,6 +203,7 @@ class MilocoDevices:
                         raise MilocoError("miloco_scope_changed")
                     if isinstance(features, dict) and features.get("scope") == scope:
                         query_addressable = features.get("query_ids") is True
+                        self.property_channel = (origin, scope) if features.get("property_reads") == 1 else None
                         if missing_rooms and isinstance(features.get("rooms"), dict):
                             rooms = features["rooms"]
                 key = (origin, credential, fingerprints, empty_home)
@@ -345,7 +348,29 @@ class MilocoDevices:
                     raise MilocoError("miloco_scope_changed")
                 return rows
 
+            async def batch(plan, *, sync):
+                validate()
+                devices = {did: self._devices.get(did) for did in plan}
+                homes = {d["home_id"] for d in devices.values() if d}
+                if len(homes) != 1:
+                    raise MilocoError("miloco_scope_changed")
+                for did, device in devices.items():
+                    if not device or device["online"] is not True or not device["addressable"]:
+                        raise MilocoError("miloco_scope_changed")
+                    self._check_read(device, plan[did])
+                reply = await self._request(client, "POST", "friday/device/status-batch", json=plan,
+                                            params={"scope": scope, "home_id": homes.pop(), "sync": "true" if sync else "false"})
+                validate()
+                if any(self._devices.get(did) != device for did, device in devices.items()):
+                    raise MilocoError("miloco_scope_changed")
+                data = reply.get("devices") if isinstance(reply, dict) else None
+                if not isinstance(data, dict) or reply.get("scope") != scope or data.keys() != plan.keys():
+                    raise MilocoError("miloco_invalid_response")
+                return {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
+
             validate()
+            if self.property_channel == (origin, scope):
+                read.batch = batch
             yield read
 
     @asynccontextmanager
@@ -436,7 +461,11 @@ class MilocoDevices:
     async def _device_request(self, client, device, operation, *, params=None, **options):
         params = dict(params or {})
         method = "GET" if operation == "status" else "POST"
-        if device["addressing"] == "path":
+        if operation == "status" and self.property_channel == (self._origin, self._scope):
+            # 受管组件通过已认证的目录或事件流声明分属性读能力。保留上游兼容路径。
+            path = "friday/device/status"
+            params.update(did=device["did"], home_id=device["home_id"], scope=self._scope)
+        elif device["addressing"] == "path":
             path = "devices/" + quote(device["did"], safe="") + "/" + operation
         elif device["addressing"] == "query":
             path = "friday/device/" + operation

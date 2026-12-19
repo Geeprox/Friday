@@ -395,12 +395,171 @@ class LocalEventStream:
         self.status.clear()
 
 
+class PropertyReader:
+    """已授权只读接口共用的网关调度器。保持 SDK 的写操作和动作路径原样。"""
+
+    def __init__(self):
+        self.local = asyncio.Semaphore(16)
+        self.cloud = asyncio.Semaphore(4)
+        self.stalls = {}
+
+    @staticmethod
+    def supported(proxy):
+        client = getattr(proxy, "miot_client", None)
+        return callable(getattr(getattr(client, "_http_client", None), "get_props_async", None))
+
+    def gateway(self, client, did):
+        hub = getattr(client, "central_hub", None)
+        if not hub or not hub.enabled or not hub.can_control(did) or hub.in_local_cooldown(did):
+            return None
+        info = hub.local_device(did)
+        gw = hub._clients.get(info["group_id"]) if info else None
+        stalled = self.stalls.get(id(gw))
+        if stalled and stalled[0] > time.monotonic() and len(stalled[1]) >= 4:
+            return None
+        return gw
+
+    def observe(self, gateway, did, code):
+        # 只在同一网关多台设备连续无应答时短暂回退。个别属性超时不能影响整屋或写操作。
+        key = id(gateway)
+        if code != -10006:
+            self.stalls.pop(key, None)
+            return
+        now = time.monotonic()
+        self.stalls = {k: v for k, v in self.stalls.items() if v[0] > now}
+        self.stalls.setdefault(key, (now + 10, set()))[1].add(did)
+
+    async def read(self, mgr, permitted, did, iids):
+        if not self.supported(mgr.miot_proxy):
+            return await mgr.miot_service.get_device_status(did, iids)
+        return (await self.read_many(mgr, permitted, {did: iids}))[did]
+
+    async def read_many(self, mgr, permitted, plan, *, sync=False):
+        from miot.types import MIoTGetPropertyParam
+
+        proxy, service = mgr.miot_proxy, mgr.miot_service
+        client = proxy.miot_client
+
+        def validate():
+            if not permitted() or proxy.miot_client is not client:
+                raise HTTPException(409, "miloco_scope_changed")
+
+        # 长列表先进入队列，按剩余工作量分配空闲通道，避免最后串行等待大设备。
+        queues = {}
+        for did, iids in plan.items():
+            queues[did] = []
+            for iid in reversed(iids):
+                kind, siid, piid = iid.split(".")
+                if kind != "prop":
+                    raise HTTPException(409, "miloco_device_spec_changed")
+                queues[did].append(MIoTGetPropertyParam(did=did, siid=int(siid), piid=int(piid)))
+        active = dict.fromkeys(plan, 0)
+        completed, misses = {}, {}
+
+        async def worker():
+            while True:
+                did = max((d for d in queues if active[d] < 4), key=lambda d: len(queues[d]), default=None)
+                if did is None:
+                    return
+                param = queues[did].pop()
+                if not queues[did]:
+                    del queues[did]
+                active[did] += 1
+                try:
+                    async with self.local:
+                        validate()
+                        key = did, param.siid, param.piid
+                        gateway = self.gateway(client, did)
+                        if gateway is None:
+                            misses[key] = param, None
+                            continue
+                        # 由 MIPS 自己的计时器回收消息 ID，晚到回复不能污染下一次读取。
+                        try:
+                            reply = await gateway.get_prop_async(did, param.siid, param.piid, timeout_ms=900)
+                        except Exception:
+                            misses[key] = param, None
+                            continue
+                        validate()
+                        code = reply.get("code") if isinstance(reply, dict) else None
+                        self.observe(gateway, did, code)
+                        if (type(code) is int and code in (0, 1) and reply.get("value") is not None
+                                and self.gateway(client, did) is gateway):
+                            completed[key] = {"code": 0, "value": reply["value"], "route": "local"}
+                        else:
+                            misses[key] = param, code if type(code) is int else None
+                finally:
+                    active[did] -= 1
+
+        async def backfill(keys):
+            async with self.cloud:
+                validate()
+                try:
+                    rows = await client._http_client.get_props_async([misses[key][0] for key in keys])
+                except Exception:
+                    rows = []
+                validate()
+            # 同次已核验请求内合并回退。只接受精确三元组，重排、漏回、重复均不能串值。
+            found = {}
+            for row in rows or []:
+                if (not isinstance(row, dict) or not isinstance(row.get("did"), str)
+                        or type(row.get("siid")) is not int or type(row.get("piid")) is not int):
+                    continue
+                key = row["did"], row["siid"], row["piid"]
+                if key in keys:
+                    found[key] = row if key not in found else {}
+            for key in keys:
+                row = found.get(key, {})
+                code = row.get("code")
+                if type(code) is not int or (code == 0 and row.get("value") is None):
+                    code = None
+                completed[key] = {"code": code, "value": row.get("value") if code == 0 else None,
+                                  "route": "cloud", "local_code": misses[key][1]}
+
+        async def cloud_batches():
+            pending = list(misses)
+            async with asyncio.TaskGroup() as group:
+                for start in range(0, len(pending), 100):
+                    group.create_task(backfill(pending[start:start + 100]))
+
+        try:
+            if sync:
+                # 只对整屋同步使用米家 SDK 原有的多设备批读。缺失、超时或无效值再由网关复核。
+                # 设备控制前置检查、写后回读及实时查询保持本地优先。
+                for did, params in queues.items():
+                    for param in reversed(params):
+                        misses[did, param.siid, param.piid] = param, None
+                queues.clear()
+                await cloud_batches()
+                for key, (param, _) in misses.items():
+                    if completed[key]["code"] in (None, -704083036, -704220043):
+                        queues.setdefault(param.did, []).append(param)
+                misses.clear()
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(16, sum(map(len, queues.values())))):
+                    group.create_task(worker())
+            if not sync:
+                await cloud_batches()
+        except ExceptionGroup as exc:
+            raise exc.exceptions[0] from None
+        validate()
+        output = {}
+        for did, iids in plan.items():
+            service._safe_lru_touch(did, iids)
+            properties = []
+            for iid in iids:
+                _, siid, piid = iid.split(".")
+                properties.append({"iid": iid, **completed[did, int(siid), int(piid)]})
+            output[did] = {"properties": properties}
+        return output
+
+
 def mount(router, get_manager, verify_token):
     from miloco.config import get_settings
     from miloco.miot.filter import denied_camera_dids, is_home_allowed, physical_camera_did
     from miloco.state.types import MISSING
 
     reports, local_events = PropertyReports(), LocalEventReports()
+    reader = PropertyReader()
 
     async def selected(request, home_id, scope, *, aligned=False):
         mgr = get_manager()
@@ -444,13 +603,13 @@ def mount(router, get_manager, verify_token):
             _stream(mgr, scope, home_id, permitted, lambda: authenticated(request), MISSING,
                     reports=reports, local_events=local_events, event_session=event_session,
                     device_allowed=lambda did: event_allowed(mgr, did)),
-            media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+            media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Friday-Property-Reads": "1"},
         )
 
     @router.get("/friday/device/features", dependencies=auth)
     async def features(request: Request, home_id: str, scope: str, rooms: bool = False):
         mgr, permitted = await selected(request, home_id, scope)
-        data = {"scope": scope, "query_ids": True}
+        data = {"scope": scope, "query_ids": True, "property_reads": 1}
         if rooms:
             # 官方列表只公开房间名。基于当前同一家庭的代理缓存补充事件所用的稳定标识。
             data["rooms"] = {
@@ -474,13 +633,21 @@ def mount(router, get_manager, verify_token):
     async def status(request: Request, home_id: str, scope: str, did: str, iid: str):
         mgr, permitted = await selected(request, home_id, scope)
         await member(mgr, permitted, home_id, did)
-        data = await mgr.miot_service.get_device_status(did, iid.split(","))
+        iids = iid.split(",")
+        if hasattr(mgr.miot_proxy, "get_readable_prop_iids"):
+            readable = await mgr.miot_proxy.get_readable_prop_iids(did)
+            if len(set(iids)) != len(iids) or not set(iids).issubset(readable):
+                raise HTTPException(409, "miloco_device_spec_changed")
+            data = await reader.read(mgr, permitted, did, iids)
+        else:
+            data = await mgr.miot_service.get_device_status(did, iids)
+        verify_token(request)
         await member(mgr, permitted, home_id, did)
         return {"code": 0, "data": data}
 
     @router.post("/friday/device/status-batch", dependencies=auth)
-    async def batch_status(request: Request, home_id: str, scope: str, body: dict[str, list[str]]):
-        """只读查询把设备清单放在请求体，沿用官方逐设备读取与相同的并发度。"""
+    async def batch_status(request: Request, home_id: str, scope: str, body: dict[str, list[str]], sync: bool = False):
+        """只接受本次已核验的家庭、设备和可读属性。"""
         mgr, permitted = await selected(request, home_id, scope)
 
         async def members():
@@ -499,9 +666,15 @@ def mount(router, get_manager, verify_token):
                 readable = await mgr.miot_proxy.get_readable_prop_iids(did)
                 if not iids or len(set(iids)) != len(iids) or not set(iids).issubset(readable):
                     raise HTTPException(409, "miloco_device_spec_changed")
-                return await mgr.miot_service.get_device_status(did, iids)
+                if not reader.supported(mgr.miot_proxy):
+                    return await mgr.miot_service.get_device_status(did, iids)
 
-        replies = await asyncio.gather(*(read(did, iids) for did, iids in body.items()), return_exceptions=True)
+        if reader.supported(mgr.miot_proxy):
+            await asyncio.gather(*(read(did, iids) for did, iids in body.items()))
+            combined = await reader.read_many(mgr, permitted, body, sync=sync)
+            replies = [combined[did] for did in body]
+        else:
+            replies = await asyncio.gather(*(read(did, iids) for did, iids in body.items()), return_exceptions=True)
         verify_token(request)
         await selected(request, home_id, scope)
         if initial != await members():

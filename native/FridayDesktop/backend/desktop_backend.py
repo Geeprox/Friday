@@ -494,7 +494,7 @@ class DesktopService:
             async with self.gate:
                 try:
                     async with asyncio.timeout(15):
-                        await self.adapter.snapshot()
+                        await self.adapter.display_snapshot(warm=False)
                 except (ValueError, OSError, httpx.HTTPError):
                     self.binding = previous
         elif explicit or self.inner is None and (state == 'bound' or not rejected):

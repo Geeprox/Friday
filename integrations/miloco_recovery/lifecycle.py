@@ -8,6 +8,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 if __package__:
@@ -91,7 +92,15 @@ def reconcile(cli, immediate=False):
         if record and record["pid"] and running_pid(cli) == record["pid"]:
             if not immediate and installing():
                 return "upgrading"
-            run([cli, "service", "restart"])
+            # 只重载由本次升级接管的旧进程。给中枢留出旧 MQTT 会话的释放窗口。
+            record["resume_after_stop"] = True
+            replace(pending, json.dumps(record).encode())
+            run([cli, "service", "stop"])
+            time.sleep(22)
+        if record.get("resume_after_stop") and not running_pid(cli):
+            run([cli, "service", "start"])
+            if not running_pid(cli):
+                raise RuntimeError("Miloco 服务尚未恢复")
         pending.unlink(missing_ok=True)
         return "ready"
 

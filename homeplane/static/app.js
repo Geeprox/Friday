@@ -54,7 +54,7 @@ const filesState = {tab:'Files',query:'',selected:new Set(),destinations:new Map
 let peopleView = null, peopleViewVersion = 0, peopleStylesheet = null;
 let experienceView=null, experiencePage=null, experienceVersion=0;
 let basicExperiencePage=null, overviewStatus=null;
-let snapshot = null, page = 'Home', lastTrace = null, loading = false, connected = false;
+let snapshot = null, page = 'Home', lastTrace = null, loading = false, connected = null;
 let pageRefresh = null;
 let lastRulePlan = null;
 let homeQueryDraft = {room:null,kind:'state'}, homeQueryResult = null, homeQueryRequest = null, homeQuerySource = null, homeQuerySequence = 0;
@@ -237,16 +237,44 @@ document.addEventListener('Friday.homeReadFailed',()=>{
  $('mode').setAttribute('data-state','offline');
 });
 function startsWithOverview(){
-  return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras'].includes(page);
+  return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras','Interaction','Activity'].includes(page);
+}
+function independentPage(){
+  return ['Mijia','Games','Safety','Care','People','Files'].includes(page);
+}
+let healthRead=null;
+async function refreshConnection(){
+  healthRead?.abort();
+  healthRead=null;
+  if(!independentPage()||document.hidden)return;
+  const controller=healthRead=new AbortController();
+  try{
+    const state=await api('/api/home/health',{signal:controller.signal,cache:'no-store'});
+    if(controller!==healthRead)return;
+    const mode=$('mode');
+    mode.textContent=state.simulated?'示例家庭 · simulated':state.connected?'家庭已连接':'连接中断';
+    mode.setAttribute('data-state',state.simulated?'simulated':state.connected?'connected':'offline');
+    if(!state.connected||overviewStatus?.simulated!==state.simulated){
+      overviewStatus=null;
+      $('snapshot-time').textContent='';
+    }
+  }catch(_){
+    if(controller!==healthRead)return;
+    overviewStatus=null;
+    $('mode').textContent='更新失败';
+    $('mode').setAttribute('data-state','offline');
+  }finally{
+    if(controller===healthRead)healthRead=null;
+  }
 }
 function renderSourceStatus() {
-  if(startsWithOverview()&&!snapshot&&!overviewStatus){
+  if(!snapshot&&!overviewStatus&&(connected===null||startsWithOverview()||independentPage())){
     $('mode').textContent='正在读取';
     $('mode').setAttribute('data-state','pending');
     $('snapshot-time').textContent='';
     return;
   }
-  if (overviewStatus && startsWithOverview() && (!snapshot || Date.parse(overviewStatus.generated_at)>=Date.parse(snapshot.generated_at))){
+  if (overviewStatus && (connected===null || startsWithOverview() || independentPage()) && (!snapshot || Date.parse(overviewStatus.generated_at)>=Date.parse(snapshot.generated_at))){
     showOverviewStatus(overviewStatus);return;
   }
   $('mode').textContent = !snapshot ? '未连接' : !connected ? '连接中断' : snapshot.mode === 'simulator' ? '示例家庭 · simulated' : snapshot.action_targets?.length ? '家庭已连接' : '家庭已连接 · 设备只读';
@@ -378,7 +406,7 @@ let gamesView = null, gamesViewVersion=0;
 function render() {
   if(basicExperiencePage!==page)basicExperiencePage=null;
   const handoff=experienceView?.navigationOverview?.(page);
-  if(experiencePage!==page&&!handoff)overviewStatus=null;
+  if(experiencePage!==page)void refreshConnection();
   if(experienceView&&experiencePage===page){renderSourceStatus();return;}
   experienceView?.dispose();experienceView=null;experiencePage=null;const experienceCurrent=++experienceVersion;
   if(page==='Games'&&gamesView)return;
@@ -2777,13 +2805,18 @@ async function refresh() {
     finally{if(pageRefresh===owned){pageRefresh=null;showRefresh(loading);}}
     return;
   }
+  if(independentPage()){
+    await refreshConnection();
+    if(page==='Games')await gamesView?.refresh?.();
+    return;
+  }
   if(loading)return;
   loading=true;showRefresh(true);
   $('notification').textContent='';
   try {
     if(page==='Settings'){await refreshMilocoStatus();await refreshGeekSession();await refreshCameraMedia();if(selectedConnection==='settings-nas')await nasConnectionRefresh?.();}
     try {snapshot=await api('/api/snapshot');loadedScenario=null;connected=true;}
-    catch(error){connected=false;$('notification').textContent=error.message;}
+    catch(error){connected=false;if(!startsWithOverview()&&!independentPage())overviewStatus=null;$('notification').textContent=error.message;}
     if(page!=='Settings')render();
     renderSourceStatus();
   } finally {
@@ -2823,14 +2856,16 @@ $('developer-mode').addEventListener('change',()=>{
 const initial=pageLocation();if(initial.name){page=initial.name;requestedSafetyEvent=initial.eventId;requestedSafetyReview=initial.review;requestedTaskAttention=initial.attentionId;requestedRecordingCamera=initial.recordingCamera;}
 globalThis.addEventListener?.('hashchange',()=>{const next=pageLocation();if(next.name&&(next.name!==page||next.eventId!==requestedSafetyEvent||next.review!==requestedSafetyReview||next.attentionId!==requestedTaskAttention||next.recordingCamera!==requestedRecordingCamera))go(next.name,{...next,fromLocation:true});});
 render();
-if(!startsWithOverview())void refresh();
+if(!startsWithOverview()&&!independentPage())void refresh();
 // 从 Miloco 控制台返回后重新读取授权状态。
 globalThis.addEventListener?.('pageshow', () => { if (page === 'Settings') void refreshMilocoStatus(); });
 globalThis.addEventListener?.('pagehide',clearHomeConversation);
+document.addEventListener('visibilitychange',refreshConnection);
 globalThis.addEventListener?.('focus', () => { if (page === 'Settings') void refreshMilocoStatus(); });
 
 // Age cached evidence locally; never extend timestamps, poll actions or replay plans.
 setInterval(() => {
+  if(!healthRead&&independentPage()&&!document.hidden)void refreshConnection();
   if(archivePlayerView&&Date.parse(archivePlayerView.plan.expires_at)<=Date.now())stopArchivePlayer('播放资格已过期，请重新查询。');
   if(page==='Automations'){
     if(ruleAnalysisReview&&Date.parse(ruleAnalysisReview.expires_at)<=Date.now()){

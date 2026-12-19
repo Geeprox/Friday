@@ -29,6 +29,7 @@ class LifecycleTests(unittest.TestCase):
         self.client.write_bytes(self.original)
         self.pid = 12
         self.restarts = 0
+        self.enter_patch(patch.object(lifecycle.time, "sleep"))
         self.fail_next = False
         for key, val in (
             ("BASE", self.base),
@@ -51,12 +52,15 @@ class LifecycleTests(unittest.TestCase):
 
     def run_command(self, command, **kwargs):
         if command[0] == self.cli:
-            self.assertEqual(command[1:], ["service", "restart"])
+            if command[1:] == ["service", "stop"]:
+                self.pid = None
+                return
+            self.assertEqual(command[1:], ["service", "start"])
             if self.fail_next:
                 self.fail_next = False
                 raise OSError("模拟重启失败")
             self.restarts += 1
-            self.pid += 1
+            self.pid = 13 + self.restarts
         else:
             install.install(self.directory)
 

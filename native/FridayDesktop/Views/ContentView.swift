@@ -24,11 +24,13 @@ struct ContentView: View {
                 FridayServiceState(title: "正在打开你的家", detail: "正在启动本机家庭服务。", busy: true)
                     .transition(.opacity)
             } else if service.phase == .running {
-                ConsoleView(url: service.status?.homeReadable == true
+                ConsoleView(url: service.status?.presentsHome == true
                     ? FridayPaths.endpoint
                     : FridayPaths.endpoint.appendingPathComponent("desktop/setup"))
                     .safeAreaInset(edge: .top) {
-                        if !service.statusReadAvailable, let message = service.message {
+                        if service.statusReadAvailable, let status = service.status, status.presentsHome && !status.homeReadable {
+                            Text("家庭服务正在恢复连接。").font(.callout).foregroundStyle(.secondary).padding(6)
+                        } else if !service.statusReadAvailable, let message = service.message {
                             Text(message).font(.callout).foregroundStyle(.secondary).padding(6)
                         }
                     }

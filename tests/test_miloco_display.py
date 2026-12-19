@@ -1,5 +1,6 @@
 """只用合成家庭验证总览增量读取、时序和撤权隔离。"""
 import asyncio
+import json
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import httpx
 import pytest
 
 from homeplane.home_experience import create_router
+from homeplane.miloco_protocol import MilocoError
 from tests.miloco_household_fixture import Household
 
 
@@ -179,3 +181,100 @@ async def test_only_revision_is_streamed_and_disconnect_invalidates_inflight(hou
     finally:
         await stream.aclose()
         await router.home_owner.close()
+
+
+@pytest.mark.asyncio
+async def test_navigation_cancelling_catalog_does_not_disconnect_active_home(household):
+    h = household
+    home = h.adapter
+    await home.display_snapshot(warm=False)
+    home._receive(dict(kind='open', stream_id=str(uuid4()), seq=0, scope=home.scope))
+    before = (home.scope, home.connection_id, home.health(), home.display.binding)
+    started = asyncio.Event()
+
+    async def pause(req):
+        started.set()
+        await asyncio.Event().wait()
+
+    h.settings.transport = httpx.MockTransport(pause)
+    task = asyncio.create_task(home.display_snapshot())
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert home.health()['transport'] == 'online'
+    assert before == (home.scope, home.connection_id, home.health(), home.display.binding)
+
+
+@pytest.mark.asyncio
+async def test_scoped_secondary_reads_check_scope_and_response_membership(household):
+    h, home = household, household.adapter
+    await home.display_snapshot(warm=False)
+    h.devices.property_channel = (h.devices._origin, home.scope)
+    plan = {did: ['prop.7.1'] for did in ('light', 'switch')}
+    mode = 'ok'
+
+    async def upstream(req):
+        assert req.url.path.endswith('/friday/device/status-batch')
+        assert req.url.params['sync'] == ('true' if mode == 'ok' else 'false')
+        assert json.loads(req.content) == plan
+        data = (await h.serve(req)).json()
+        if mode == 'wrong':
+            data['data']['scope'] = 'other'
+        if mode == 'missing':
+            del data['data']['devices']['light']
+        return httpx.Response(200, json=data)
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    async with h.devices.display_reader(*home.display.binding) as read:
+        result = await read.batch(plan, sync=True)
+        assert result['switch'][0]['value'] is False
+        for mode in ('wrong', 'missing'):
+            with pytest.raises(MilocoError, match='invalid_response'):
+                await read.batch(plan, sync=False)
+        with pytest.raises(MilocoError, match='not_readable'):
+            await read.batch({'light': ['prop.8.9']}, sync=False)
+
+
+@pytest.mark.asyncio
+async def test_slow_large_device_does_not_hold_other_backfill_or_overwrite_push():
+    from homeplane.miloco_display import DisplayReadings
+    from contextlib import asynccontextmanager
+
+    display = DisplayReadings()
+    plan = {did: [f'prop.2.{n}' for n in range(count)] for did, count in [('large', 102), ('small', 4)]}
+    devices = [dict(did=d, home_id='home', online=True, addressable=True,
+                    spec={iid: dict(readable=True) for iid in keys}) for d, keys in plan.items()]
+    display.bind(dict(scope='scope', devices=devices), 'credential')
+    slow, fast = asyncio.Event(), asyncio.Event()
+    calls = {}
+
+    @asynccontextmanager
+    async def reader(*args):
+        async def read(did, iids, *, home_id):
+            assert len(iids) == 1
+            return [dict(iid=iids[0], code=0, value=1)]
+
+        async def batch(parts, *, sync):
+            calls[sync] = parts
+            if sync:
+                fast.set()
+            else:
+                await slow.wait()
+            return {d: [dict(iid=i, code=0, value=1) for i in keys] for d, keys in parts.items()}
+
+        read.batch = batch
+        yield read
+
+    try:
+        display.refresh(SimpleNamespace(display_reader=reader), continuous=True, excluded=set())
+        await asyncio.wait_for(fast.wait(), 1)
+        assert display.samples['small']['prop.2.2'].row['value'] == 1
+        display.apply('large', dict(iid='prop.2.8', code=0, value=2), time.monotonic())
+        slow.set()
+        await display.task
+        assert calls == {False: {'large': plan['large'][1:]}, True: {'small': plan['small'][1:]}}
+        assert display.samples['large']['prop.2.8'].row['value'] == 2
+        assert len(display.samples['large']) == 102
+    finally:
+        await display.close()
