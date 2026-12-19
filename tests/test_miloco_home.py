@@ -330,3 +330,25 @@ async def test_push_only_property_has_provenance_and_no_replayed_trigger():
     finally:
         await home.close()
     assert service.unsubscribed
+
+
+@pytest.mark.asyncio
+async def test_cancel_confirmed_same_catalog_read_does_not_disconnect_live_events():
+    service = Household()
+    home = MilocoHome(service)
+    await home.snapshot()
+    home._receive({"kind": "open", "scope": service.scope, "stream_id": "stream", "seq": 1})
+    started = asyncio.Event()
+
+    async def stall(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    service.read = stall
+    pending = asyncio.create_task(home.snapshot())
+    await asyncio.wait_for(started.wait(), 2)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert home.health()["transport"] == "online" and home.health()["continuous_subscription"]
+    await home.close()

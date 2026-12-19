@@ -2,16 +2,16 @@
 // No camera, device, model, browser or household service is started.
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
 const source=fs.readFileSync('homeplane/static/home-experience.js','utf8');
-const loader=source.slice(source.indexOf(' function pollVisible('),source.indexOf('\n async function control('));
+const loader=source.slice(source.indexOf(' let receivedAt='),source.indexOf('\n async function control('));
 const ownerStart=source.lastIndexOf('\n return{');assert(ownerStart>=0);
 const ownerSource=source.slice(ownerStart,source.lastIndexOf('\n}'));
 const bootSource=source.slice(source.indexOf(' void load(true);'),ownerStart);
 const settle=()=>new Promise(setImmediate);
 function fixture(){
- const reads=[],events=[],toasts=[],draws=[],updates=[],attrs=new Map();let tick;
+ const reads=[],events=[],toasts=[],draws=[],updates=[],attrs=new Map();let tick,now=0;
  const view={children:[],setAttribute:(k,v)=>attrs.set(k,v),removeAttribute:k=>attrs.delete(k),replaceChildren(...nodes){this.children=nodes;}};
  const h=(tag,text,attrs={})=>({tag,text,attrs,children:[],append(node){this.children.push(node);}});
- const context=vm.createContext({alive:true,busy:false,page:'Home',loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
+ const context=vm.createContext({alive:true,busy:false,page:'Home',handoff:null,placementSaving:false,performance:{now:()=>now},loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
   entityLabel:d=>d.name==='Hall light'?'玄关灯':d.name,roomName:r=>r==='hall'?'玄关':r,
   requestedPositions:new Map(),view,h,add:(node,...children)=>{node.children.push(...children);return node;},
   homeStatus:null,connectionSetup:null,layoutDialog:null,speechOutput:null,timer:null,setInterval(fn){tick=fn;return 1;},clearInterval(){tick=null;},stopPreview(){},recordingsView:null,cameraPrivacy:null,cameraConnection:null,recognitionDebug:null,automationView:null,model:null,thumbnails:null,interactions:null,
@@ -28,7 +28,7 @@ function fixture(){
  vm.runInContext(loader,context);
  const owner=vm.runInContext('(function(){'+ownerSource+'})()',context);
  const overview=(value,time)=>({rooms:['hall'],devices:[{id:'lamp',name:'Hall light',room:'hall',controls:[{id:'lamp',value,attributes:{}}]}],generated_at:time,connected:true,simulated:true,control_count:1});
- return{context,reads,events,toasts,draws,updates,view,attrs,overview,load:initial=>context.load(initial),
+ return{navigation:owner.navigationOverview,advance:ms=>now+=ms,context,reads,events,toasts,draws,updates,view,attrs,overview,load:initial=>context.load(initial),
   startPolling(){vm.runInContext(bootSource,context);},tick(){tick();},
   async ready(){const job=this.load(true);reads.at(-1).resolve(overview('on',1));await job;},
   dispose(){owner.dispose();}};
@@ -73,7 +73,7 @@ test('stale and disposed failures cannot replace the page or announce a false ou
 
 test('an initial outage has a usable retry and a failed refresh retains the last state',async()=>{
  const f=fixture(),first=f.load(true);f.reads.at(-1).reject(Error('offline'));await first;
- assert.equal(f.view.children[0].children.find(n=>n.tag==='h2').text,'家庭连接暂不可用');
+ assert.equal(f.view.children[0].children.find(n=>n.tag==='h2').text,'未能读取家庭状态');
  const retry=f.view.children[0].children.find(n=>n.tag==='button'&&n.text==='重试').run();
  assert.equal(f.view.children[0].attrs.role,'status');f.reads.at(-1).resolve(f.overview('off',2));await retry;
  assert.equal(f.draws.length,1);assert.equal(f.attrs.has('aria-busy'),false);
@@ -138,4 +138,34 @@ test('总览请求实际发出展示标记，普通读取和控制没有该标�
  assert.deepEqual(sent.map(o=>o.headers['X-Friday-Refresh']),['passive',undefined,undefined]);
  assert.ok(sent.every(o=>o.headers['Content-Type']==='application/json'));
  assert.equal(sent[2].method,'POST');
+});
+
+test('切到设备页立即显示本窗口上次总览，并行读取新状态，失败后不能再次传递',async()=>{
+ const home=fixture();await home.ready();
+ const devices=fixture();devices.context.page='Devices';devices.context.handoff=home.navigation('Devices');
+ assert.equal(home.navigation('Cameras'),null);
+ assert.equal(home.navigation('Settings'),null);
+ home.dispose();
+ const reading=devices.load(true);
+ assert.equal(devices.draws.length,1);
+ assert.equal(devices.context.data.generated_at,1);
+ assert.equal(devices.reads[0].headers['X-Friday-Refresh'],'passive');
+ assert.equal(devices.events.length,0);
+ devices.reads[0].reject(Error('network'));await reading;
+ assert.equal(devices.events.at(-1).type,'Friday.homeReadFailed');
+ assert.equal(devices.navigation('Home'),null);
+ const refresh=devices.load();devices.reads.at(-1).resolve(devices.overview('off',2));await refresh;
+ assert.equal(devices.navigation('Home').data.generated_at,2);
+ devices.advance(30001);
+ assert.equal(devices.navigation('Home'),null);
+ devices.dispose();
+});
+
+test('写入中、未连接和已销毁的视图不交接旧状态',async()=>{
+ const home=fixture();await home.ready();
+ home.context.busy=true;assert.equal(home.navigation('Devices'),null);
+ home.context.busy=false;home.context.data.simulated=false;home.context.data.connected=false;
+ assert.equal(home.navigation('Devices'),null);
+ home.context.data.connected=true;home.dispose();
+ assert.equal(home.navigation('Devices'),null);
 });

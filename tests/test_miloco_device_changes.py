@@ -593,3 +593,38 @@ async def test_immediate_event_disconnect_after_open_keeps_backoff(monkeypatch):
             assert (await anext(frames))['kind'] == 'open'
             assert (await anext(frames))['reason'] == 'catalog_changed'
     assert attempts == [.5, 1, 2, 4, 8, 16, 30, 30]
+
+
+@pytest.mark.asyncio
+async def test_vendor_only_property_advances_sequence_without_leaking_or_losing_next_value(tmp_path):
+    from homeplane.miloco_home import MilocoHome
+
+    api = Upstream(tmp_path)
+
+    async def serve(req):
+        if req.url.path != "/api/miot/friday/changes":
+            return await api.serve(req)
+        header = {"scope": req.url.params["scope"], "stream_id": "example"}
+        opened = {"kind": "open", "seq": 1, **header, "delivery": "state_changes"}
+        unknown = {"kind": "property", "did": api.did, "iid": "prop.99.88", "value": "private", "seq": 2,
+                   **header, "source": "iot_push", "received_at_ms": 100}
+        known = {**unknown, "iid": "prop.7.1", "value": 1, "seq": 3}
+        invalid = {**unknown, "seq": 4, "did": "outside"}
+        content = "".join(bridge._data(f) for f in (opened, unknown, known, invalid))
+        return httpx.Response(200, content=content, headers={"Content-Type": "text/event-stream"})
+
+    api.settings.transport = httpx.MockTransport(serve)
+    home = MilocoHome(api.devices)
+    async with aclosing(api.devices.changes()) as frames:
+        start = await anext(frames)
+        home.scope = start["scope"]
+        home._receive(start)
+        placeholder = await anext(frames)
+        assert placeholder == {"kind": "unmapped_property", "seq": 2, "stream_id": "example", "scope": home.scope}
+        home._receive(placeholder)
+        assert not home._reports and not home._events
+        following = await anext(frames)
+        assert following["kind"] == "property" and following["value"] == 1
+        home._receive(following)
+        assert home.health()["continuous_subscription"] and home._sequence == 3
+        assert (await anext(frames))["reason"] == "catalog_changed"

@@ -102,10 +102,17 @@ async def _frames(service, catalog):
                 if type(frame.get("received_at_ms")) is not int:
                     raise MilocoError("invalid_frame")
                 if kind == "property":
-                    entry = device["spec"].get(frame.get("iid"), {})
-                    if (not entry.get("notify") and not entry.get("readable")
-                            or frame.get("source") not in {"iot_push", "iot_align", "iot_reconcile"}
-                            or "value" not in frame):
+                    iid = frame.get("iid")
+                    if (frame.get("source") not in {"iot_push", "iot_align", "iot_reconcile"}
+                            or "value" not in frame or not isinstance(iid, str)
+                            or not re.fullmatch(r"prop\.[1-9][0-9]*\.[1-9][0-9]*", iid)):
+                        raise MilocoError("catalog_changed")
+                    entry = device["spec"].get(iid)
+                    if entry is None:
+                        # 中枢也会推送目录未公开的扩展属性。只交付序号，值和标识均不进入家庭状态。
+                        yield {"kind": "unmapped_property", "stream_id": stream_id, "scope": scope, "seq": seq}
+                        continue
+                    if not entry.get("notify") and not entry.get("readable"):
                         raise MilocoError("catalog_changed")
                 elif kind == "device_event":
                     spec = raw_events.get(device["did"], {}).get(frame.get("iid"))

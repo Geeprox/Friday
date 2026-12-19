@@ -38,11 +38,11 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/friday-camera-status-mobile.png':
         '8b77abc7e0abf92512cb28a497f4e956da127dc6c4d8c624f331bfb3ea1bce5c',
     'docs/screenshots/friday-home-dark.png':
-        'aa03539932db0a8ce03a36fc8995c0ad5d8167cfac278774de537d4521079ab5',
+        '62f12e85f113fa50ac7f4e4528c4ae9cf806691fc85cc8391629bbb4f0860868',
     'docs/screenshots/friday-home-rooms.png':
-        'b293d1c825e997f835ae81062709692f11856eeebf5ff2e1f2ab2b7864dec113',
+        'ce9a4b7d9a28e1feae0686eddfd5a4c220ad6e9b5b931092e74b1345b9e801fb',
     'docs/screenshots/friday-home-mobile.png':
-        '1cc10042397690edcffeba0f71ea930abedef298841e7adbb23fbfda08c7c1e0',
+        '918e1ecfe571db16beaf97c0fdb421dd47b34c74819616441c778f05df25b5eb',
     'docs/screenshots/miloco-reauthorize.png':
         'a682e643bac58856836006f1c3e4ad132f8aa38b0e9e0889632f016a2a879b18',
     'docs/screenshots/ktv-stage-preview.png':

@@ -24,7 +24,7 @@ class Element{
  const overview={devices:[lamp,panel],rooms:['客厅'],presentation:{revision:0,climate_style:'auto',overrides:{}},preferences:{}};
  const layout={rooms:[{id:'room',name:'客厅',polygon:[[0,0],[1,0],[1,1],[0,1]]}],devices:[]};
  const writes=[];let hooks,latest=null;
- const context=vm.createContext({document:doc,console,Map,Set,Promise,structuredClone,AbortController,CustomEvent:class{constructor(type,options){this.type=type;Object.assign(this,options);}},crypto:require('node:crypto'),setInterval:()=>0,clearInterval:()=>{},setTimeout:()=>0,clearTimeout:()=>{},...appearance,
+ const context=vm.createContext({document:doc,performance,console,Map,Set,Promise,structuredClone,AbortController,CustomEvent:class{constructor(type,options){this.type=type;Object.assign(this,options);}},crypto:require('node:crypto'),setInterval:()=>0,clearInterval:()=>{},setTimeout:()=>0,clearTimeout:()=>{},...appearance,
   mountHomeStatus:()=>({update(){},refresh(){},dispose(){}}),
   mountHouse:(container,opts)=>{hooks=opts;return{focus(){},updateDevices(ds){latest=ds;},setBusy(){},dispose(){},place(){}};},
   fetch:async(url,options)=>({ok:true,json:async()=>{

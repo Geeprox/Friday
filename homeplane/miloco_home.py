@@ -374,6 +374,8 @@ class MilocoHome(SourceContextProvider):
             self._disconnect_stream()
             return
         self._sequence = seq
+        if kind == "unmapped_property":
+            return
         if kind == "event_catalog":
             self._register_events(frame)
             return
@@ -600,7 +602,8 @@ class MilocoHome(SourceContextProvider):
                                   devices=products, entities=entities, observations=observations, states=states,
                                   rules=[], events=list(self._events), limitations=[])
             except BaseException as exc:
-                if selection is not None and isinstance(exc, asyncio.CancelledError) and not registry_changed:
+                # 已核验同一家庭和同一目录时，页面结束等待读取不代表上游断线。
+                if isinstance(exc, asyncio.CancelledError) and not registry_changed:
                     raise
                 if self.scope is not None:
                     self.query_generation += 1

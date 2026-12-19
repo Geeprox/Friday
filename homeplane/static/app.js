@@ -230,10 +230,22 @@ function showOverviewStatus(status){
  $('mode').setAttribute('data-state',status.simulated?'simulated':status.connected?'connected':'offline');
  $('snapshot-time').textContent='更新于'+shortTime(status.generated_at);
 }
+document.addEventListener('Friday.homeReadFailed',()=>{
+ if(!startsWithOverview())return;
+ overviewStatus=null;
+ $('mode').textContent='更新失败';
+ $('mode').setAttribute('data-state','offline');
+});
 function startsWithOverview(){
   return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras'].includes(page);
 }
 function renderSourceStatus() {
+  if(startsWithOverview()&&!snapshot&&!overviewStatus){
+    $('mode').textContent='正在读取';
+    $('mode').setAttribute('data-state','pending');
+    $('snapshot-time').textContent='';
+    return;
+  }
   if (overviewStatus && startsWithOverview() && (!snapshot || Date.parse(overviewStatus.generated_at)>=Date.parse(snapshot.generated_at))){
     showOverviewStatus(overviewStatus);return;
   }
@@ -365,7 +377,8 @@ function mountHomeConversation(content) {
 let gamesView = null, gamesViewVersion=0;
 function render() {
   if(basicExperiencePage!==page)basicExperiencePage=null;
-  if(experiencePage!==page)overviewStatus=null;
+  const handoff=experienceView?.navigationOverview?.(page);
+  if(experiencePage!==page&&!handoff)overviewStatus=null;
   if(experienceView&&experiencePage===page){renderSourceStatus();return;}
   experienceView?.dispose();experienceView=null;experiencePage=null;const experienceCurrent=++experienceVersion;
   if(page==='Games'&&gamesView)return;
@@ -444,7 +457,7 @@ function render() {
   if(page==='Settings'&&!snapshot&&!loading)void refresh();
   if(document.body.dataset.consoleSurface!=='legacy'&&basicExperiencePage!==page&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings'||startsWithOverview())){
     experiencePage=page;
-    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:renderCoreRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
+    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:renderCoreRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
       if(experienceCurrent!==experienceVersion||experiencePage!==page)return;
       experiencePage=null;
       const fallback={Home:renderHome,Devices:renderDevices,Activity:renderActivity,Automations:renderAutomations,Settings:renderSettings}[page];
