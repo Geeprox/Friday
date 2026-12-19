@@ -385,12 +385,20 @@ class IdentityStore:
                 current = rows[current].merged_into
             if current in rows and current not in visited and current != pid:
                 aliases[pid] = current
+        labels = {p.person_id: p.name for p in rows.values() if p.name and not p.merged_into}
         with self.lock, self.db:
+            # 同一条查询取一致快照。每轮对照真实库，外部重建或修改后下一轮自动修复。
+            current = ({}, {})
+            for table, person, value in self.db.execute(
+                "SELECT 0,person,canonical FROM identity_aliases UNION ALL SELECT 1,person,name FROM identity_labels"
+            ):
+                current[table][person] = value
+            if current == (aliases, labels):
+                return
             self.db.execute("DELETE FROM identity_aliases")
             self.db.executemany("INSERT INTO identity_aliases VALUES (?,?)", aliases.items())
             self.db.execute('DELETE FROM identity_labels')
-            self.db.executemany('INSERT INTO identity_labels VALUES (?,?)',
-                [(p.person_id,p.name) for p in people if p.name and not p.merged_into])
+            self.db.executemany('INSERT INTO identity_labels VALUES (?,?)', labels.items())
 
     def match(self, embedding):
         if (not isinstance(embedding, Embedding) or embedding.modality != "face"

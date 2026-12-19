@@ -18,6 +18,7 @@ import pytest
 from homeplane.embodied.scene_process import SceneProcess
 from homeplane.embodied.scene_protocol import MAX_JPEG, scene_result
 from homeplane.embodied.scene_worker import serve
+from homeplane.embodied.media_packet import media_bytes, media_text
 from tests.embodied.test_camera_audio import actual
 
 
@@ -55,7 +56,7 @@ async def test_actual_scene_producer_never_publishes_a_reply_after_source_change
 
     item = dict(type='frame', received_at=1000., jpeg=base64.b64encode(b'SYNTHETIC').decode(),
                 _motion_generation=4, capture_session='a' * 32, camera_source_context='b' * 64)
-    scope = dict(SceneDetector=Detector, SceneProcess=Process, MODELS=tmp_path,
+    scope = dict(media_bytes=media_bytes, SceneDetector=Detector, SceneProcess=Process, MODELS=tmp_path,
                  asyncio=SimpleNamespace(to_thread=asyncio.to_thread, sleep=pause),
                  time=SimpleNamespace(time=lambda: 1000., monotonic=lambda: 10.), base64=base64,
                  latest_item=item, my_generation=1, generation=1, wall_epoch=2, primary_wall_epoch=2,
@@ -345,7 +346,7 @@ async def test_original_vision_request_only_uses_current_scene_rois(change):
                   capture_session='a' * 32, camera_source_context='b' * 64)
     item = dict(source, received_at=1000, jpeg='SYNTHETIC')
     scene = dict(RESULT, observed_at=999.5, _source=source)
-    scope = dict(motion_generation=4, my_generation=1, generation=1, primary_wall_epoch=2,
+    scope = dict(media_text=media_text, motion_generation=4, my_generation=1, generation=1, primary_wall_epoch=2,
         wall_epoch=2, time=SimpleNamespace(time=lambda: 1000, monotonic=lambda: 10),
         state=dict(status='live'), item=item, scene_data=scene, room=None,
         camera_planner=None, games=SimpleNamespace(mode='home'), vision=SimpleNamespace(detect=request),

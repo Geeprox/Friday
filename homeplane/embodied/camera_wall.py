@@ -81,7 +81,7 @@ class CameraWall:
         at = packet.get('preview_at')
         if type(at) not in (int, float) or not math.isfinite(at) or not 0 <= self.clock()-at <= 1.5:return
         value = packet.get('preview')
-        if not isinstance(value, str) or len(value) > 350000:return
+        if not isinstance(value, (str, bytes)) or len(value) > (262500 if isinstance(value, bytes) else 350000):return
         try:jpeg = media_bytes(packet, 'preview')
         except (ValueError, TypeError):return
         if not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):return
@@ -95,7 +95,7 @@ class CameraWall:
         # no extra encoder, source connection or recognition delay.
         full=packet.get('jpeg');captured=packet.get('received_at')
         if (type(captured) not in (int,float) or not math.isfinite(captured)
-                or captured!=at or not 0<=self.clock()-captured<=1.5 or not isinstance(full,str)
+                or captured!=at or not 0<=self.clock()-captured<=1.5 or not isinstance(full,(str,bytes))
                 or len(full)>2796208):return
         try:full=media_bytes(packet, 'jpeg')
         except (ValueError,TypeError):return

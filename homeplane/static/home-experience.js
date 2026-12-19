@@ -16,7 +16,7 @@ const h=(tag,text,attrs={})=>{const n=document.createElement(tag);if(text!=null)
 const add=(n,...children)=>{children.forEach(c=>c&&n.append(c));return n;};
 const ico=name=>h('span',null,{class:'icon icon-'+name,'aria-hidden':'true'});
 const btn=(text,run,attrs={})=>{const n=h('button',text,{type:'button',...attrs});n.addEventListener('click',run);return n;};
-const api=async(path,body,options={})=>{const r=await fetch(path,{...options,...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)}),headers:{'Content-Type':'application/json'}});const d=await r.json();if(!r.ok)throw Error(d.detail||d.code||'连接暂时不可用');return d;};
+const api=async(path,body,options={})=>{const r=await fetch(path,{...options,...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)}),headers:{...options.headers,'Content-Type':'application/json'}});const d=await r.json();if(!r.ok)throw Error(d.detail||d.code||'连接暂时不可用');return d;};
 const names={humidifier:'除湿与加湿',water_heater:'热水',trigger:'动作按键',light:'灯光',switch:'开关',cover:'窗帘',climate:'空调',camera:'摄像头',fan:'风扇',vacuum:'清洁',sensor:'环境',binary_sensor:'传感器',media_player:'影音',lock:'门锁'};
 const marks={humidifier:'temperature',water_heater:'temperature',trigger:'adjustments-horizontal',light:'bulb',switch:'plug',cover:'adjustments-horizontal',climate:'air-conditioning',camera:'video',fan:'devices',vacuum:'devices',sensor:'temperature',binary_sensor:'devices',media_player:'player-play',lock:'door'};
 const visualMark=d=>({ceiling_vent:'ceiling-vent',power_supply:'plug',led_strip:'light-strip',pendant:'pendant',downlight:'downlight',spotlight:'spotlight'}[d.presentation?.fixture]||(d.kind==='binary_sensor'&&d.readings?.some(r=>r.device_class==='door')?'door':marks[d.kind])||'devices');
@@ -74,7 +74,10 @@ export function mountExperience(root,{page,go,entityLabel,roomName,legacyConnect
   advanced.addEventListener('toggle',()=>{if(advanced.open&&!recognitionDebug)recognitionDebug=mountRecognitionDebug(advanced,{go});else if(!advanced.open){recognitionDebug?.dispose();recognitionDebug=null;}});view.append(advanced);
   try{const id=sessionStorage.getItem('Friday.cameraFocus');sessionStorage.removeItem('Friday.cameraFocus');const d=data.devices.find(d=>d.kind==='camera'&&d.id===id);if(d)inspect(d);}catch(_){}
  }
- async function load(initial=false){
+ function pollVisible(){
+  if(alive&&!document.hidden&&!loadAbort&&!busy)void load(false,true);
+ }
+ async function load(initial=false,passive=false){
   if(!alive)return;
   if(initial&&page==='Settings'){void drawConnections();return;}
   const version=++loadVersion;
@@ -84,7 +87,7 @@ export function mountExperience(root,{page,go,entityLabel,roomName,legacyConnect
   try{
    const options={signal:controller.signal};
    const [next,layout]=await Promise.all([
-    api('/api/home/overview',undefined,options),
+    api('/api/home/overview',undefined,passive?{...options,headers:{'X-Friday-Refresh':'passive'}}:options),
     page==='Home'?api('/api/home/layout',undefined,options).catch(()=>null):null,
    ]);
    if(!alive||version!==loadVersion)return;
@@ -993,6 +996,9 @@ export function mountExperience(root,{page,go,entityLabel,roomName,legacyConnect
  async function drawInteraction(){const {mountInteractions}=await import('./interactions.js');if(alive){interactions?.dispose();view.replaceChildren();interactions=mountInteractions(view,{data,go,toast});}}
  function draw(){if(['Home','Devices'].includes(page))drawHome();else if(page==='Cameras')drawCameras();else if(page==='Activity')void drawRecordings();else if(page==='Settings')void drawConnections();else if(page==='Automations')void drawAutomations();else if(page==='Interaction')void drawInteraction();}
  function update(){if(page==='Home')updateRoomList();homeStatus?.update(data.devices);if(page==='Cameras')updateTiles();if(['Home','Devices'].includes(page)){model?.updateDevices(data.devices);updateTiles();if(spatialRoom&&!busy&&data.devices.find(d=>d.id===spatialDevice)?.kind!=='camera'&&!spacePanel?.contains(document.activeElement))drawSpatialPanel();if(selected&&!busy&&inspectorSlot?.isConnected){const d=data.devices.find(x=>x.id===selected);if(d&&d.kind!=='camera'&&!inspectorSlot.contains(document.activeElement))inspect(d);}}}
- void load(true);if(['Home','Devices','Cameras'].includes(page))timer=setInterval(()=>{if(!loadAbort)void load();},10000);
- return{selectTaskAttention(id){attentionId=id;automationView?.selectAttention(id);},refresh:()=>{if(homeStatus)void homeStatus.refresh();return recordingsView?recordingsView.refresh():page==='Settings'?drawConnections():load();},dispose(){alive=false;layoutDialog?.close();++loadVersion;loadAbort?.abort();loadAbort=null;homeStatus?.dispose();connectionSetup?.dispose();clearInterval(timer);stopPreview();recordingsView?.dispose();cameraPrivacy?.dispose();cameraConnection?.dispose();recognitionDebug?.dispose();automationView?.dispose();model?.dispose();thumbnails?.dispose();interactions?.dispose();view.replaceChildren();}};
+ void load(true);if(['Home','Devices','Cameras'].includes(page)){
+  document.addEventListener('visibilitychange',pollVisible);
+  timer=setInterval(pollVisible,10000);
+ }
+ return{selectTaskAttention(id){attentionId=id;automationView?.selectAttention(id);},refresh:()=>{if(homeStatus)void homeStatus.refresh();return recordingsView?recordingsView.refresh():page==='Settings'?drawConnections():load();},dispose(){alive=false;document.removeEventListener('visibilitychange',pollVisible);layoutDialog?.close();++loadVersion;loadAbort?.abort();loadAbort=null;homeStatus?.dispose();connectionSetup?.dispose();clearInterval(timer);stopPreview();recordingsView?.dispose();cameraPrivacy?.dispose();cameraConnection?.dispose();recognitionDebug?.dispose();automationView?.dispose();model?.dispose();thumbnails?.dispose();interactions?.dispose();view.replaceChildren();}};
 }

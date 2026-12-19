@@ -246,3 +246,21 @@ def test_pipeline_diagnostics_distinguish_skipped_observation_stages(tmp_path):
         counts['moving']=999
         assert pipeline.diagnostics()['moving']==1
     finally:store.close()
+
+
+def test_identity_reconcile_avoids_idle_writes_and_repairs_drift(local):
+    store, _, folder = local
+    people = [SimpleNamespace(person_id="a", name="示例", merged_into=None),
+              SimpleNamespace(person_id="b", name=None, merged_into="a")]
+    store.sync_people(people)
+    baseline = store.db.total_changes
+    for _ in range(12):
+        store.sync_people(people)
+    assert store.db.total_changes == baseline
+    with sqlite3.connect(folder/"identities.sqlite") as other:
+        other.execute("DELETE FROM identity_labels")
+    store.sync_people(people)
+    assert store.db.execute("SELECT * FROM identity_labels").fetchall() == [("a", "示例")]
+    store.sync_people([])
+    assert not store.db.execute("SELECT * FROM identity_aliases").fetchall()
+    assert not store.db.execute("SELECT * FROM identity_labels").fetchall()

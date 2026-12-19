@@ -784,7 +784,7 @@ async def reap(process):
 
 
 async def run_source(my_generation):
-    from homeplane.embodied.media_packet import media_bytes
+    from homeplane.embodied.media_packet import media_bytes, media_text
     global capture, latest, last_frame, tracks, pet_tracks, last_jpeg, room, primary_wall_epoch
     global last_preview, last_preview_at
     primary_wall_epoch = wall.begin(SELECTED['id'])
@@ -898,7 +898,6 @@ async def run_source(my_generation):
         scene_data = {"objects": [], "observed_at": 0}
 
         async def observe_scene():
-            from homeplane.embodied.media_packet import media_bytes
             nonlocal scene_data
             detector = SceneProcess(MODELS / "yolov8n.onnx")
             processed_at = None
@@ -939,13 +938,12 @@ async def run_source(my_generation):
 
         last_video_lease=0.0
         async def receive():
-            from homeplane.embodied.capture_output import decode_packet
+            from homeplane.embodied.capture_output import read_packet
             nonlocal latest_item,last_video_lease
             reason, error_class = None, None
             try:
-                while raw := await capture.stdout.readline():
+                while (item := await read_packet(capture.stdout)) is not None:
                     if my_generation != generation:return
-                    item = decode_packet(raw)
                     if item.get("type") == "diagnostic":
                         state["capture_diagnostic"] = dict(
                             stage=item.get("stage"),
@@ -1067,8 +1065,8 @@ async def run_source(my_generation):
                 pet_revision = pet_owner.intent_revision if pet_owner and pet_owner.mode in PET_MODES else None
                 stage = "vision_request"
                 detection = await vision.detect({
-                    "jpeg": item["jpeg"],
-                    "face_jpeg": item.get("face_jpeg"),
+                    "jpeg": media_text(item, "jpeg"),
+                    "face_jpeg": media_text(item, "face_jpeg"),
                     "person_rois": rois,
                     "hand_interval_ms": 140 if games.mode not in ("off", "home") else 80,
                     "attention_enabled": True,

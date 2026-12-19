@@ -103,11 +103,14 @@ class EmbodiedService:
     async def sync_people(self, people):
         # Names stay in PeopleCatalog; workers only need canonical stable IDs.
         from homeplane.people.live import IdentityStore
-        db = IdentityStore(PRIVATE / "identities.sqlite")
-        try:
-            await asyncio.to_thread(db.sync_people, people)
-        finally:
-            db.close()
+        def reconcile():
+            db = IdentityStore(PRIVATE / "identities.sqlite")
+            try:
+                db.sync_people(people)
+            finally:
+                db.close()
+
+        await asyncio.to_thread(reconcile)
 
     def configured(self):
         try:

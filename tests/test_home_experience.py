@@ -319,3 +319,42 @@ async def test_demo_device_states_are_read_only_and_follow_transport(tmp_path):
     finally:
         await source.close()
         core.store.close()
+
+
+@pytest.mark.asyncio
+async def test_display_refresh_joins_only_live_passive_reads(tmp_path):
+    owner = HomeExperience(None, SimpleNamespace(path=tmp_path/'settings.json'), None, None, Runtime())
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def view():
+        n = owner.overview.await_count
+        if n == 1:
+            started.set()
+            await finish.wait()
+        return dict(preferences={}, presentation={}, generation=n)
+
+    owner.overview = AsyncMock(side_effect=view)
+    async def read(passive=True):
+        return json.loads(await owner.display_bytes(passive=passive))['generation']
+
+    first = asyncio.create_task(read())
+    await started.wait()
+    second = asyncio.create_task(read())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await read(False) == 2
+    finish.set()
+    assert await second == 1
+    assert await read() == 3
+    assert owner._display_read is None
+    owner.overview.reset_mock()
+    finish.clear()
+    started.clear()
+    waiting = asyncio.create_task(read())
+    await started.wait()
+    await owner.close()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert owner._display_read is None

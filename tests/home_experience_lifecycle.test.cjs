@@ -2,7 +2,7 @@
 // No camera, device, model, browser or household service is started.
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
 const source=fs.readFileSync('homeplane/static/home-experience.js','utf8');
-const loader=source.slice(source.indexOf(' async function load('),source.indexOf('\n async function control('));
+const loader=source.slice(source.indexOf(' function pollVisible('),source.indexOf('\n async function control('));
 const ownerStart=source.lastIndexOf('\n return{');assert(ownerStart>=0);
 const ownerSource=source.slice(ownerStart,source.lastIndexOf('\n}'));
 const bootSource=source.slice(source.indexOf(' void load(true);'),ownerStart);
@@ -11,19 +11,19 @@ function fixture(){
  const reads=[],events=[],toasts=[],draws=[],updates=[],attrs=new Map();let tick;
  const view={children:[],setAttribute:(k,v)=>attrs.set(k,v),removeAttribute:k=>attrs.delete(k),replaceChildren(...nodes){this.children=nodes;}};
  const h=(tag,text,attrs={})=>({tag,text,attrs,children:[],append(node){this.children.push(node);}});
- const context=vm.createContext({alive:true,page:'Home',loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
+ const context=vm.createContext({alive:true,busy:false,page:'Home',loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
   entityLabel:d=>d.name==='Hall light'?'玄关灯':d.name,roomName:r=>r==='hall'?'玄关':r,
   requestedPositions:new Map(),view,h,add:(node,...children)=>{node.children.push(...children);return node;},
   homeStatus:null,connectionSetup:null,layoutDialog:null,speechOutput:null,timer:null,setInterval(fn){tick=fn;return 1;},clearInterval(){tick=null;},stopPreview(){},recordingsView:null,cameraPrivacy:null,cameraConnection:null,recognitionDebug:null,automationView:null,model:null,thumbnails:null,interactions:null,
   ico:name=>h('i',name),btn:(text,run)=>({...h('button',text),run}),go(){},
-  document:{dispatchEvent:event=>events.push(event)},CustomEvent:class{constructor(type,opts){this.type=type;Object.assign(this,opts);}},
+  document:{addEventListener(k,f){this[k]=f;},removeEventListener(k,f){if(this[k]===f)delete this[k];},dispatchEvent:event=>events.push(event)},CustomEvent:class{constructor(type,opts){this.type=type;Object.assign(this,opts);}},
   draw(){draws.push(context.data);view.replaceChildren(h('section','家庭空间'));},update(){updates.push(context.data);},toast:(...args)=>toasts.push(args),
   api(path,body,options={}){
    if(path==='/api/home/layout')return Promise.resolve({rooms:[]});
    assert.equal(path,'/api/home/overview');
    // Deliberately allow an already-delivered response after abort: generation
    // fencing must protect UI state even when cancellation arrives too late.
-   return new Promise((resolve,reject)=>reads.push({resolve,reject,signal:options.signal}));
+   return new Promise((resolve,reject)=>reads.push({resolve,reject,headers:options.headers,signal:options.signal}));
   }});
  vm.runInContext(loader,context);
  const owner=vm.runInContext('(function(){'+ownerSource+'})()',context);
@@ -111,4 +111,31 @@ test('仅示例概览使用本地化名称，真实家庭保留用户的原始�
   assert.equal(f.context.data.rooms[0],device.room);
   assert.equal(device.controls[0].id,'lamp');
  }
+});
+
+test('隐藏期间不重扫家庭，前台补读一次，手动读回独立，退出后取消订阅',async()=>{
+ const f=fixture();f.startPolling();f.reads[0].resolve(f.overview('on',1));await settle();
+ const doc=f.context.document;doc.hidden=true;doc.visibilitychange();
+ for(let i=0;i<360;i++)f.tick();
+ assert.equal(f.reads.length,1);
+ doc.hidden=false;doc.visibilitychange();f.tick();
+ assert.equal(f.reads.length,2);assert.equal(f.reads[1].headers['X-Friday-Refresh'],'passive');
+ const manual=f.load();assert.equal(f.reads[2].headers,undefined);
+ f.reads[2].resolve(f.overview('off',3));await manual;
+ f.reads[1].resolve(f.overview('on',2));await settle();
+ assert.equal(f.context.data.generated_at,3);
+ f.dispose();assert.equal(doc.visibilitychange,undefined);
+});
+
+test('总览请求实际发出展示标记，普通读取和控制没有该标记',async()=>{
+ const sent=[];
+ const api=vm.runInNewContext(source.slice(source.indexOf('const api='),source.indexOf('const names='))+'\napi',{
+  fetch:async(path,options)=>{sent.push(options);return {ok:true,json:async()=>({})};}
+ });
+ await api('/api/home/overview',undefined,{headers:{'X-Friday-Refresh':'passive'}});
+ await api('/api/home/overview');
+ await api('/api/home/control',{simulated:true});
+ assert.deepEqual(sent.map(o=>o.headers['X-Friday-Refresh']),['passive',undefined,undefined]);
+ assert.ok(sent.every(o=>o.headers['Content-Type']==='application/json'));
+ assert.equal(sent[2].method,'POST');
 });

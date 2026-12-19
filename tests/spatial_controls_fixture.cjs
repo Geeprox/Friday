@@ -17,7 +17,7 @@ class Element{
 (async()=>{
  const appearance=await import('data:text/javascript;base64,'+fs.readFileSync('homeplane/static/house-appearance.js').toString('base64'));
  const body=new Element('body'),root=new Element('main');body.append(root);
- const doc={body,activeElement:null,createElement:t=>new Element(t),getElementById:id=>body.querySelectorAll('*').find(n=>n.getAttribute('id')===id),dispatchEvent(){}};
+ const doc=Object.assign(new EventTarget(),{body,activeElement:null,createElement:t=>new Element(t),getElementById:id=>body.querySelectorAll('*').find(n=>n.getAttribute('id')===id),dispatchEvent(){}});
  const channel=(id,name)=>({id,name,kind:'light',available:true,value:'off',state_version:'version-1',attributes:{},capabilities:[{name:'light.set'}],presentation:{emits_light:true,lighting_role:'main',fixture:'main_light'}});
  const lamp={id:'lamp-owner',name:'客厅主灯',room:'客厅',kind:'light',controls:[channel('lamp','客厅主灯')],readings:[]};
  const panel={id:'panel-owner',name:'两路灯',room:'客厅',kind:'light',controls:[channel('left','左灯'),channel('right','右灯')],readings:[]};

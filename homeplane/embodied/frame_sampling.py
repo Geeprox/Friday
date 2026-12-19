@@ -28,7 +28,10 @@ def offer_frame(queue, packet, *, now=None):
     queue.put_nowait(packet)
 
 
-def encode_frame(packet, *, face, quality):
+def encode_frame(packet, *, face, quality, binary=False):
+    def image(data):
+        return data.tobytes() if binary else base64.b64encode(data).decode()
+
     frame, received_at, decoded_at = packet
     began = time.time()
     height, width = frame.shape[:2]
@@ -36,7 +39,7 @@ def encode_frame(packet, *, face, quality):
     result = {}
     if face:
         ok, data = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        if ok:result['face_jpeg'] = base64.b64encode(data).decode()
+        if ok:result['face_jpeg'] = image(data)
     if width > 1920 or height > 1080:
         scale = min(1920/width, 1080/height)
         frame = cv2.resize(frame, (round(width*scale), round(height*scale)))
@@ -44,8 +47,8 @@ def encode_frame(packet, *, face, quality):
     if not ok:return None
     height, width = frame.shape[:2]
     ok, preview = cv2.imencode('.jpg', cv2.resize(frame, (480,270)), [cv2.IMWRITE_JPEG_QUALITY,65])
-    if ok:result.update(preview=base64.b64encode(preview).decode(),preview_at=received_at)
-    result.update(type='frame',jpeg=base64.b64encode(data).decode(),stream_quality=quality,
+    if ok:result.update(preview=image(preview),preview_at=received_at)
+    result.update(type='frame',jpeg=image(data),stream_quality=quality,
                   width=width,height=height,native_size=native_size,received_at=received_at,
                   capture_encode_ms=round((time.time()-began)*1000,1),
                   host_decode_ms=round(decoded_at-received_at*1000))

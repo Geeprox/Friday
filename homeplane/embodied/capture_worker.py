@@ -2,6 +2,7 @@
 
 import asyncio
 import collections
+from functools import partial
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ from miot.camera import MIoTCamera
 from miot.types import MIoTCameraCodec, MIoTCameraInfo, MIoTCameraStatus
 
 from homeplane.embodied.local_motor import LocalMotor, check_motor_deadline
-from homeplane.embodied.frame_sampling import LatestFrameEncoder
+from homeplane.embodied.frame_sampling import LatestFrameEncoder, encode_frame
 from homeplane.embodied.capture_health import CaptureHealth
 from homeplane.embodied.capture_output import CaptureOutput
 from homeplane.embodied.capture_decoder import install_decoder
@@ -116,7 +117,7 @@ async def main(output, health):
             packet.update(decoders[0].friday_status())
         emit(bind_capture_packet(packet, selected))
 
-    sampler = LatestFrameEncoder(encoded, quality=quality,
+    sampler = LatestFrameEncoder(encoded, quality=quality, encode=partial(encode_frame, binary=True),
         face_enabled=lambda: time.monotonic()<attention_until or request.get('identity') is True)
     sampler_task = asyncio.create_task(sampler.run())
 

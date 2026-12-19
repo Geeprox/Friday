@@ -369,3 +369,18 @@ def test_action_receipt_distinguishes_sdk_source_and_measured_request_route(sour
     assert control_result({"result": payload}, did="synthetic", action="action.7.2", iids=[]) == {
         "status": "unknown"
     }
+
+
+@pytest.mark.parametrize("limits,value,ok", [
+    ([0, 2**64-1, 3], 2**64-1, True), ([0, 2**64-1, 3], 2**64-2, False),
+    ([-60, 60, 5], -55, True), ([0, 60, 0], 20, False), ([0, 60, True], 20, False),
+    ([0, 100, 1], True, False), ([0, 1, .1], .3, True), ([0, 1, .1], .30000000000000004, False),
+])
+def test_exact_integer_and_decimal_steps(limits, value, ok):
+    from homeplane.miloco_devices import _check_value
+    spec = dict(format="float", value_range=limits)
+    if ok:
+        _check_value(spec, value)
+    else:
+        with pytest.raises(MilocoError, match="miloco_invalid_value"):
+            _check_value(spec, value)

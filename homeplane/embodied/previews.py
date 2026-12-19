@@ -379,12 +379,11 @@ class PreviewPool:
             queue = asyncio.Queue(maxsize=1)
             last_video_lease=0.0
             async def receive():
-                from homeplane.embodied.capture_output import decode_packet
+                from homeplane.embodied.capture_output import read_packet
                 nonlocal last_video_lease
                 reason, error_class = 'source_closed', None
                 try:
-                    while line := await process.stdout.readline():
-                        packet = decode_packet(line)
+                    while (packet := await read_packet(process.stdout)) is not None:
                         if packet.get('type') == 'motor_result':
                             future = waiters.get(packet.get('request_id'))
                             if future is not None and not future.done():future.set_result(packet)

@@ -15,6 +15,7 @@ import httpx
 from .miloco_protocol import MilocoError, index_rows, miloco_digest, service_token, valid_miot_value
 from .miloco_scope import active_home
 from .settings import SettingsService
+from .runtime_log import observe, stage_span
 
 IID = re.compile(r"(prop|action)\.([1-9]\d*)\.([1-9]\d*)", re.ASCII)
 FIELDS = ("description", "format", "readable", "writeable", "notify", "type_name", "service_type_name",
@@ -50,7 +51,11 @@ def _check_value(spec, value):
             raise MilocoError("miloco_invalid_value")
         if any(type(n) is float and not math.isfinite(n) for n in limits):
             raise MilocoError("miloco_invalid_value")
-        actual, low, high, step = (Fraction(str(n)) for n in (value, *limits))
+        # 整数规格直接做精确整数运算。小数步长仍按协议的十进制表示核验。
+        if type(value) is int and all(type(n) is int for n in limits):
+            actual, (low, high, step) = value, limits
+        else:
+            actual, low, high, step = (Fraction(str(n)) for n in (value, *limits))
         if not low <= actual <= high or step <= 0 or (actual - low) % step:
             raise MilocoError("miloco_invalid_value")
 
@@ -144,6 +149,7 @@ class MilocoDevices:
         # 外部调用者可以自由排序、修改目录。授权检查只访问服务内部的独立规格。
         return deepcopy(await self.snapshot_catalog())
 
+    @observe('miloco.catalog', upstream='miloco')
     async def snapshot_catalog(self):
         """重新读取上游家庭、账号和设备目录，字节相同的响应复用已验证的规格。"""
         async with self._catalog_lock:
@@ -313,8 +319,9 @@ class MilocoDevices:
             if len(plan) > 1:
                 home_id = devices[next(iter(plan))]["home_id"]
                 try:
-                    reply = await self._request(client, "POST", "friday/device/status-batch", json=plan,
-                                                params={"home_id": home_id, "scope": scope})
+                    with stage_span("miloco.batch", upstream="miloco"):
+                        reply = await self._request(client, "POST", "friday/device/status-batch", json=plan,
+                                                    params={"home_id": home_id, "scope": scope})
                 except MilocoError as exc:
                     # 老版本没有批读接口；传输失败也可独立重读这种幂等的状态查询。
                     if str(exc) not in {"miloco_batch_unavailable", "miloco_unavailable"}:

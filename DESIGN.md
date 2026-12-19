@@ -17,7 +17,7 @@ colors:
   bad-bg: "#fff0f1"
   good: "#23684d"
   good-bg: "#e9f5ee"
-  focus: "#252a2e"
+  focus: "#424449"
   game-ink: "#2d2e30"
   game-muted: "#686962"
   game-paper: "#f7f6f1"

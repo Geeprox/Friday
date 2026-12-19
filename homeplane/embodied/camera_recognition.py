@@ -7,7 +7,7 @@ frames are recorded, and no home floor-plan coordinates are invented here.
 import secrets
 import time
 
-from .media_packet import media_bytes
+from .media_packet import media_bytes, media_text
 from .paths import MODELS, VISION, camera_storage
 from .room_session import RoomSession
 from .room_protocol import unavailable_layout
@@ -81,7 +81,7 @@ class CameraRecognition:
             if on_vision_failure is not None and (source_current is None or source_current()):
                 on_vision_failure(error)
 
-        detection = await self.vision.detect(dict(jpeg=packet['jpeg'], face_jpeg=packet.get('face_jpeg'),
+        detection = await self.vision.detect(dict(jpeg=media_text(packet, 'jpeg'), face_jpeg=media_text(packet, 'face_jpeg'),
             hand_interval_ms=100, attention_enabled=True, animals_enabled=animal_intent is not None),
             on_failure=vision_failed)
         if detection is None:

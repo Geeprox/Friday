@@ -156,6 +156,13 @@ def camera_ports(monkeypatch, fault):
     capture, failed, replacement = owned_port(), owned_port(), owned_port()
     queue = asyncio.Queue()
     capture.stdout.readline.side_effect = queue.get
+
+    async def readexactly(size):
+        data = await queue.get()
+        assert len(data) == size
+        return data
+
+    capture.stdout.readexactly = readexactly
     clock = [20.]
     monkeypatch.setattr(vision_pipe, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(vision_pipe, 'WARM_TIMEOUT', .03)
@@ -179,11 +186,13 @@ def camera_ports(monkeypatch, fault):
     def frame(marker):
         at = time.time()
         jpeg = b'\xff\xd8' + marker + b'\xff\xd9'
-        encoded = base64.b64encode(jpeg).decode()
+        from homeplane.embodied.capture_output import packet_parts
+        encoded = jpeg if fault == 'bad_reply' else base64.b64encode(jpeg).decode()
         scope = json.loads(capture.stdin.write.call_args_list[0].args[0])
-        queue.put_nowait(json.dumps(dict(type='frame', received_at=at, preview_at=at, jpeg=encoded,
-            preview=encoded, capture_session=scope['capture_session'], camera_source_context='a'*64,
-            width=640, height=360)).encode())
+        for part in packet_parts(dict(type='frame', received_at=at, preview_at=at, jpeg=encoded,
+                preview=encoded, capture_session=scope['capture_session'], camera_source_context='a'*64,
+                width=640, height=360)):
+            queue.put_nowait(part)
         return jpeg
 
     return capture, failed, replacement, clock, queue, frame, spawn

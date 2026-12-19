@@ -22,6 +22,49 @@ def decode_packet(data):
     return MediaPacket(packet) if packet.get('type') == 'frame' else packet
 
 
+_IMAGES = ("jpeg", "preview", "face_jpeg")
+_HEADER_LIMIT = 65536
+_PACKET_LIMIT = 6_000_000
+
+
+def _check_sizes(sizes, header):
+    if (type(sizes) is not list or len(sizes) != len(_IMAGES)
+            or any(type(n) is not int or n < 0 for n in sizes)
+            or not sizes[0] or header > _HEADER_LIMIT or sum(sizes) + header > _PACKET_LIMIT):
+        raise ValueError("invalid_capture_lengths")
+
+
+def packet_parts(packet):
+    """帧用短 JSON 头和定长原图，其它消息仍为单行。仅在出队后创建头部。"""
+    if packet.get("type") != "frame" or type(packet.get("jpeg")) is not bytes:
+        return (to_json(packet, inf_nan_mode="constants") + b"\n",)
+    fields = packet.copy()
+    images = tuple(fields.pop(key, b"") for key in _IMAGES)
+    if any(type(image) is not bytes for image in images):
+        raise ValueError("invalid_capture_image")
+    sizes = fields["image_bytes"] = list(map(len, images))
+    header = to_json(fields, inf_nan_mode="constants") + b"\n"
+    _check_sizes(sizes, len(header))
+    return (header, *(image for image in images if image))
+
+
+async def read_packet(reader):
+    """校验整包预算后再收图。截断或非法头使该路重连，绝不把图像当作后续控制行。"""
+    line = await reader.readline()
+    if not line:
+        return None
+    packet = decode_packet(line)
+    if "image_bytes" in packet:
+        if not isinstance(packet, MediaPacket) or any(key in packet for key in _IMAGES) or not line.endswith(b"\n"):
+            raise ValueError("invalid_capture_header")
+        sizes = packet.pop("image_bytes")
+        _check_sizes(sizes, len(line))
+        for key, size in zip(_IMAGES, sizes):
+            if size:
+                packet[key] = await reader.readexactly(size)
+    return packet
+
+
 class CaptureOutput:
     def __init__(self, fd, *, on_sent):
         self.fd = fd
@@ -128,7 +171,6 @@ class CaptureOutput:
                 self.ready.clear()
                 await self.ready.wait()
                 continue
-            # 直接生成 UTF-8 字节，避免整帧字符串拼接及重复转码。
-            data = to_json(packet, inf_nan_mode="constants") + b"\n"
-            await self._write(memoryview(data))
+            for part in packet_parts(packet):
+                await self._write(memoryview(part))
             self.on_sent(packet["type"])

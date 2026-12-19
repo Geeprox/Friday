@@ -21,6 +21,7 @@ from .query_contracts import state_entity_id
 from .recordings import Recordings
 from .preview_request import prepare_for_viewer
 from . import home_presentation
+from .runtime_log import stage_span
 
 HOME_NAME = '我的家'
 
@@ -92,6 +93,8 @@ class HomeExperience:
         self.runtime=runtime
         self.household_mode=household_mode
         self.preference_lock=asyncio.Lock()
+        self._display_read = None
+        self._viewers = 0
         self.task=None
         self.closed=False
         self.path = settings.path.with_name('home-experience.json')
@@ -116,6 +119,9 @@ class HomeExperience:
 
     async def close(self):
         self.closed=True
+        if self._display_read:
+            self._display_read.cancel()
+            await asyncio.gather(self._display_read, return_exceptions=True)
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
@@ -195,6 +201,37 @@ class HomeExperience:
         await self.update_preferences(Preferences(expected_revision=self.preferences['revision'],automatic_running=False),guard=guard)
         return {'status':'paused','simulated':False,'governed_only':True,
                 'external_rules_intercepted':False,'real_write_attempted':False}
+
+    async def display_bytes(self, *, passive):
+        """只共用同一实例正在进行的后台展示读取。主动刷新和写后核验始终独立。"""
+        if not passive:
+            return await self._encode_overview()
+        if self.closed:
+            raise HTTPException(503, detail='home_not_connected')
+        with stage_span('home.passive'):
+            task = self._display_read
+            if task is None or task.done() or task.cancelling():
+                task = self._display_read = asyncio.create_task(self._encode_overview())
+                self._viewers = 0
+            self._viewers += 1
+            try:
+                return await asyncio.shield(task)
+            finally:
+                if task is self._display_read:
+                    self._viewers -= 1
+                    if not self._viewers:
+                        self._display_read = None
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+
+    async def _encode_overview(self):
+        with stage_span('home.overview'):
+            result = await self.overview()
+            for key in ('preferences', 'presentation'):
+                result[key] = jsonable_encoder(result[key])
+            return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
+                              default=jsonable_encoder).encode()
 
     async def overview(self):
         snapshot = await self.core.snapshot()
@@ -415,7 +452,10 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
 
     @router.get('/layout')
     async def layout_read():
-        try:return layout_store.current()
+        try:
+            with stage_span('home.layout'):
+                layout = layout_store.current()
+                return Response(layout.model_dump_json() if layout else 'null', media_type='application/json')
         except (OSError,ValueError):raise HTTPException(409,detail='layout_unavailable')from None
 
     def selected_scope():
@@ -512,13 +552,9 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
             raise HTTPException(409,detail=str(exc))from None
 
     @router.get('/overview')
-    async def overview():
-        result = await owner.overview()
-        # 设备卡是有固定字段的 JSON 数据。让编码器直接写出这些行，只转换日期和自定义设置。
-        for key in ('preferences', 'presentation'):
-            result[key] = jsonable_encoder(result[key])
-        return Response(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
-                                   default=jsonable_encoder), media_type='application/json')
+    async def overview(request: Request):
+        passive = request.headers.get('x-friday-refresh') == 'passive'
+        return Response(await owner.display_bytes(passive=passive), media_type='application/json')
 
     @router.post('/preferences')
     async def preferences(edit:Preferences):
