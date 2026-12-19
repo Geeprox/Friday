@@ -54,6 +54,8 @@ async def test_slow_device_does_not_hold_page_or_rewind_a_new_push(household):
     try:
         page = await asyncio.wait_for(owner.overview(live=True, automation=True), 2)
         assert page['automation_catalog']['mode'] == 'miloco' and page['automation_catalog']['entities']
+        assert not {'devices', 'events', 'action_targets'}.intersection(page['automation_catalog'])
+        assert all('bindings' not in entry for entry in page['automation_catalog']['entities'])
         assert len(page['paused_cameras']) == 1
         assert set(page['paused_cameras'][0]) == {'name', 'room'}
         assert not any(b['external_id'] == 'fan' for d in page['devices'] for b in d['bindings'])

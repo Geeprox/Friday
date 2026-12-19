@@ -19,6 +19,7 @@ function fixture(){
   document:{addEventListener(k,f){this[k]=f;},removeEventListener(k,f){if(this[k]===f)delete this[k];},dispatchEvent:event=>events.push(event)},CustomEvent:class{constructor(type,opts){this.type=type;Object.assign(this,opts);}},
   draw(){draws.push(context.data);view.replaceChildren(h('section','家庭空间'));},update(){updates.push(context.data);},toast:(...args)=>toasts.push(args),
   api(path,body,options={}){
+   if(path==='/api/home/health')return Promise.resolve({connected:true,simulated:false});
    if(path==='/api/home/layout')return Promise.resolve({rooms:[]});
    assert.equal(path,'/api/home/overview');
    // Deliberately allow an already-delivered response after abort: generation
@@ -216,4 +217,15 @@ test('独立页面读取家庭连接时不启动整屋快照，过期的失败�
  const offline=context.refreshConnection();
  reads[2].resolve({connected:false,simulated:false});await offline;
  assert.equal(mode.state,'offline');assert.equal(context.overviewStatus,null);
+});
+
+
+test('自动化首屏只识别家庭来源，不依赖概览回包',async()=>{
+ const f=fixture();
+ let mode;
+ Object.assign(f.context,{page:'Automations',showConnection:state=>assert.equal(state.connected,true),drawAutomations:source=>{mode=source;}});
+ await f.load(true);
+ assert.equal(mode,'miloco');
+ assert.equal(f.reads.length,0);
+ f.dispose();
 });

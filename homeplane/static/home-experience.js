@@ -23,7 +23,7 @@ const visualMark=d=>({ceiling_vent:'ceiling-vent',power_supply:'plug',led_strip:
 const modeNames={off:'关闭',cool:'制冷',heat:'制热',auto:'自动',heat_cool:'自动冷暖',dry:'除湿',fan_only:'送风',on:'开启',open:'打开',closed:'关闭',opening:'正在打开',closing:'正在关闭',locked:'已上锁',unlocked:'未上锁',playing:'正在播放',paused:'已暂停',idle:'待机',buffering:'正在缓冲'};
 const messageNames={reported_match:'已更新',accepted:'已发送，正在等待设备返回',unknown_outcome:'已发送，设备尚未回报结果',unauthorized:'设备连接状态已变化，请刷新后重试',stale_input:'正在更新设备状态，请稍后再试',source_conflict:'设备状态刚刚变化，请重试',unsupported:'设备不支持这项操作',offline_dependency:'家庭连接已中断',expired_request:'操作已过期'};
 const stateText=c=>c.pending?'待更新':!c.available?'设备离线':modeNames[c.value]??String(c.value??'未返回状态');
-export function mountExperience(root,{page,go,handoff=null,entityLabel,roomName,legacyConnections,legacyRules,snapshot,openEvidenceRecording,archiveSettings=()=>{},requestArchiveSettings=false,onArchiveSettingsOpened=()=>{},developerMode=false,setDeveloperMode=()=>{},attentionId=null,recordingCamera=null,onOpenArchiveSettings}){
+export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null,entityLabel,roomName,legacyConnections,legacyRules,openEvidenceRecording,archiveSettings=()=>{},requestArchiveSettings=false,onArchiveSettingsOpened=()=>{},developerMode=false,setDeveloperMode=()=>{},attentionId=null,recordingCamera=null,onOpenArchiveSettings}){
  let recognitionDebug=null;
  let automationView=null;
  let cameraPrivacy=null;
@@ -148,10 +148,18 @@ export function mountExperience(root,{page,go,handoff=null,entityLabel,roomName,
   }
   if(!hasDrawn){view.setAttribute('aria-busy','true');view.replaceChildren(h('p','正在读取家庭状态…',{class:'loading-state',role:'status'}));}
   try{
-   if(initial&&['Home','Devices','Cameras','Interaction','Activity','Automations'].includes(page))passive=true;
    const options={signal:controller.signal};
+   if(page==='Automations'){
+    const state=await api('/api/home/health',undefined,options);
+    if(!alive||version!==loadVersion)return;
+    showConnection(state);
+    drawAutomations(state.simulated?'simulator':'miloco');
+    hasDrawn=true;
+    return;
+   }
+   if(initial&&['Home','Devices','Cameras','Interaction','Activity'].includes(page))passive=true;
    const [next,layout]=await Promise.all([
-    api('/api/home/overview',undefined,passive?{...options,headers:{'X-Friday-Refresh':'passive',...(page==='Automations'?{'X-Friday-View':'automations'}:{})}}:options),
+    api('/api/home/overview',undefined,passive?{...options,headers:{'X-Friday-Refresh':'passive'}}:options),
     page==='Home'?api('/api/home/layout',undefined,options).catch(()=>null):null,
    ]);
    if(!alive||version!==loadVersion)return;
@@ -1056,9 +1064,17 @@ export function mountExperience(root,{page,go,handoff=null,entityLabel,roomName,
   const advanced=add(h('details',null,{class:'advanced-connections'}),h('summary','连接与权限详情'));advanced.addEventListener('toggle',()=>{if(advanced.open&&!advanced.loaded){advanced.loaded=true;legacyConnections(advanced);}});view.append(advanced);const nasSetup=btn('设置家庭资料连接',()=>{if(!advanced.loaded){advanced.loaded=true;legacyConnections(advanced,'settings-nas');}advanced.open=true;advanced.scrollIntoView?.({block:'start',behavior:'instant'});},{class:'text-button'});list.append(nasSetup);
   const experiments=add(h('details',null,{class:'advanced-connections'}),h('summary','实验功能与调试'));if(document.body.dataset.fileStewardEnabled==='true')experiments.append(h('p','家庭资料索引与整理预览仍在完善中。',{class:'caption'}),btn('打开资料索引预览',()=>go('Files')));const debug=h('input',null,{type:'checkbox'});debug.checked=developerMode;debug.addEventListener('change',()=>setDeveloperMode(debug.checked));experiments.append(add(h('label',null,{class:'settings-debug-toggle'}),debug,h('span','在导航中显示系统状态与调试工具')),btn('文字指令调试',()=>go('Ask Home')));view.append(experiments);
  }
- async function drawAutomations(){automationView?.dispose();view.replaceChildren();automationView=mountAutomations(view,{api,data,snapshot:data.automation_catalog||snapshot,go,toast,legacyRules:slot=>legacyRules(slot,data.automation_catalog),attentionId});}
+ function drawAutomations(mode){
+  automationView?.dispose();
+  view.replaceChildren();
+  automationView=mountAutomations(view,{api,go,toast,legacyRules,attentionId,snapshot:{mode},
+   loadCatalog:signal=>api('/api/home/overview',undefined,{signal,headers:{
+    'X-Friday-Refresh':'passive','X-Friday-View':'automations',
+   }}),
+  });
+ }
  async function drawInteraction(){const {mountInteractions}=await import('./interactions.js');if(alive){interactions?.dispose();view.replaceChildren();interactions=mountInteractions(view,{data,go,toast});}}
- function draw(){if(['Home','Devices'].includes(page))drawHome();else if(page==='Cameras')drawCameras();else if(page==='Activity')void drawRecordings();else if(page==='Settings')void drawConnections();else if(page==='Automations')void drawAutomations();else if(page==='Interaction')void drawInteraction();}
+ function draw(){if(['Home','Devices'].includes(page))drawHome();else if(page==='Cameras')drawCameras();else if(page==='Activity')void drawRecordings();else if(page==='Settings')void drawConnections();else if(page==='Interaction')void drawInteraction();}
  function update(){if(page==='Home')updateRoomList();homeStatus?.update(data.devices);if(page==='Cameras')updateTiles();if(['Home','Devices'].includes(page)){model?.updateDevices(data.devices);updateTiles();if(spatialRoom&&!busy&&data.devices.find(d=>d.id===spatialDevice)?.kind!=='camera'&&!spacePanel?.contains(document.activeElement))drawSpatialPanel();if(selected&&!busy&&inspectorSlot?.isConnected){const d=data.devices.find(x=>x.id===selected);if(d&&d.kind!=='camera'&&(document.activeElement===inspectorSlot||!inspectorSlot.contains(document.activeElement))){
     const open=[...inspectorSlot.querySelectorAll('details')].map(item=>item.open);
     inspect(d);

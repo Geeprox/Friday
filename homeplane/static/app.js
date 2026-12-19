@@ -251,6 +251,15 @@ function startsWithOverview(){
 function independentPage(){
   return ['Mijia','Games','Safety','Care','People','Files'].includes(page);
 }
+function showConnection(state){
+    const mode=$('mode');
+    mode.textContent=state.simulated?'示例家庭 · simulated':state.connected?'家庭已连接':'连接中断';
+    mode.setAttribute('data-state',state.simulated?'simulated':state.connected?'connected':'offline');
+    if(!state.connected||overviewStatus?.simulated!==state.simulated){
+      overviewStatus=null;
+      $('snapshot-time').textContent='';
+    }
+}
 let healthRead=null;
 async function refreshConnection(){
   healthRead?.abort();
@@ -260,13 +269,7 @@ async function refreshConnection(){
   try{
     const state=await api('/api/home/health',{signal:controller.signal,cache:'no-store'});
     if(controller!==healthRead)return;
-    const mode=$('mode');
-    mode.textContent=state.simulated?'示例家庭 · simulated':state.connected?'家庭已连接':'连接中断';
-    mode.setAttribute('data-state',state.simulated?'simulated':state.connected?'connected':'offline');
-    if(!state.connected||overviewStatus?.simulated!==state.simulated){
-      overviewStatus=null;
-      $('snapshot-time').textContent='';
-    }
+    showConnection(state);
   }catch(_){
     if(controller!==healthRead)return;
     overviewStatus=null;
@@ -494,7 +497,7 @@ function render() {
   if(page==='Settings'&&!snapshot&&!loading)void refresh();
   if(document.body.dataset.consoleSurface!=='legacy'&&basicExperiencePage!==page&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings'||startsWithOverview())){
     experiencePage=page;
-    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:(slot,catalog)=>{if(page!=='Automations'||!slot.isConnected)return;if(catalog){snapshot=catalog;connected=overviewStatus?.connected===true||catalog.mode==='simulator';}renderCoreRules(slot);},openEvidenceRecording:openEventRecording});}).catch(()=>{
+    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,showConnection,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:loadAdvancedRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
       if(experienceCurrent!==experienceVersion||experiencePage!==page)return;
       experiencePage=null;
       const fallback={Home:renderHome,Devices:renderDevices,Activity:renderActivity,Automations:renderAutomations,Settings:renderSettings}[page];
@@ -1147,6 +1150,21 @@ function renderGeekInventory(content) {
 async function refreshGeekInventory() {
   if(page!=='Automations'||document.hidden===true)return;
   await $('geek-rule-inventory')?.readInventory?.();
+}
+async function loadAdvancedRules(slot,catalog) {
+  if(page!=='Automations'||!slot.isConnected)return;
+  const status=el('p','正在读取设备与授权…',{role:'status'});
+  slot.append(status);
+  try{
+    const next=await api('/api/home/catalog',{cache:'no-store'});
+    if(page!=='Automations'||!slot.isConnected)return;
+    if(next.mode!==catalog.mode)throw Error('source_changed');
+    snapshot=next;connected=true;status.remove();renderCoreRules(slot);
+  }catch(_){
+    if(page!=='Automations'||!slot.isConnected)return;
+    status.textContent='设备与授权暂时无法读取。';
+    status.append(button('重新读取',()=>{status.remove();void loadAdvancedRules(slot,catalog);}));
+  }
 }
 function renderCoreRules(content) {
   const session=++coreRuleSession,block=el('section',null,{class:'surface',id:'core-rules'});

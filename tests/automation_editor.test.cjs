@@ -129,3 +129,35 @@ test('场景慢时可以直接编辑已加载的规则，晚到的回复不覆�
  assert.equal(field.value,'仅用于测试');
  f.owner.dispose();
 });
+
+
+test('场景页不请求设备目录，查看规则后复用这一份授权目录',async()=>{
+ let calls=0;
+ const f=fixture({loadCatalog:async({data,snapshot})=>{calls++;return {...data,simulated:true,automation_catalog:snapshot};}});
+ await settle();
+ assert.equal(calls,0);
+ f.by('button','自动运行').fire('click');
+ await settle();
+ assert.equal(calls,1);
+ f.by('button','编辑').fire('click');
+ await settle();
+ assert.ok(f.label('自动化名称'));
+ assert.equal(calls,1);
+ f.owner.dispose();
+});
+
+test('退出时取消未完成的设备目录，迟到的回答不会再打开编辑器',async()=>{
+ let signal;
+ const gate=deferred();
+ const f=fixture({loadCatalog:async value=>{
+  signal=value.signal;
+  await gate.promise;
+  return {...value.data,simulated:true,automation_catalog:value.snapshot};
+ }});
+ await settle();
+ f.by('button','新建自动化').fire('click');
+ f.owner.dispose();
+ assert.equal(signal.aborted,true);
+ gate.resolve();await settle();
+ assert.equal(form(f),undefined);
+});

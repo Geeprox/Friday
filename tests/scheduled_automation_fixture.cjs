@@ -1,7 +1,7 @@
 // Original automation workspace with inert DOM/API. No browser or device I/O.
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const all=n=>[n,...n.children.flatMap(all)],settle=()=>new Promise(setImmediate);
-function fixture({zone='America/New_York',existing=true,rule={},capabilities=null,beforeRequest=null,controlId='light',sensorId='sensor',triggerCapability='binary_sensor.state',recordOverride=null,trialTrigger=null,modeReport=null,planReceipt=null,trialReceipt=null,attentionId=null,acknowledge=null,extraControls=[]}={}){
+function fixture({loadCatalog=null,zone='America/New_York',existing=true,rule={},capabilities=null,beforeRequest=null,controlId='light',sensorId='sensor',triggerCapability='binary_sensor.state',recordOverride=null,trialTrigger=null,modeReport=null,planReceipt=null,trialReceipt=null,attentionId=null,acknowledge=null,extraControls=[]}={}){
  let focused,planned=null,applied=0,sequence=0,statusSink=null;
  class Element{
   constructor(tag){this.tagName=tag;this.children=[];this.attrs={};this.dataset={};this.listeners={};this._text='';this._value=null;this.disabled=false;this.hidden=false;this.checked=false;}
@@ -54,12 +54,12 @@ function fixture({zone='America/New_York',existing=true,rule={},capabilities=nul
  const documentEvents=new EventTarget();
  const context=vm.createContext({document:{body,createElement:t=>new Element(t),get activeElement(){return focused;},
   addEventListener:documentEvents.addEventListener.bind(documentEvents),removeEventListener:documentEvents.removeEventListener.bind(documentEvents),dispatchEvent:documentEvents.dispatchEvent.bind(documentEvents)},
-  Intl,Date,JSON,structuredClone,crypto:{randomUUID:()=> 'SYNTHETIC-uuid-'+(++sequence)},
+  Intl,Date,JSON,structuredClone,AbortController,crypto:{randomUUID:()=> 'SYNTHETIC-uuid-'+(++sequence)},
   catalogSourceName:source=>({mijia:'米家',geek:'极客版'})[source],
   mountAutomationCatalog(){},mountAutomationMode(root,options){const sink=options.onStatus;statusSink=sink;if(modeReport)sink?.(modeReport);return{dispose(){if(statusSink===sink)statusSink=null;}};}});
  const source=fs.readFileSync('homeplane/static/automations.js','utf8').replace(/^import .*;$/gm,'').replace(/export /g,'');
  context.mountTaskAttention=vm.runInContext('(function(){'+fs.readFileSync('homeplane/static/task-attention.js','utf8').replace(/export /g,'')+';return mountTaskAttention;})()',context);
- const goCalls=[],toasts=[];vm.runInContext(source,context);const owner=context.mountAutomations(root,{api,data,snapshot,go(...args){goCalls.push(args);},toast(...args){toasts.push(args);},legacyRules(){},attentionId});
+ const goCalls=[],toasts=[];vm.runInContext(source,context);const owner=context.mountAutomations(root,{api,data,snapshot,loadCatalog:loadCatalog&&((signal)=>loadCatalog({data,snapshot,signal})),go(...args){goCalls.push(args);},toast(...args){toasts.push(args);},legacyRules(){},attentionId});
  const by=(tag,text)=>all(body).find(n=>n.tagName===tag&&n.textContent===text);
  const label=text=>all(body).find(n=>n.attrs['aria-label']===text);
  return{body,root,owner,by,label,calls,record,context,goCalls,toasts,get focused(){return focused;},description:context.scheduleDescription,

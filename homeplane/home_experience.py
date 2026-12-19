@@ -256,11 +256,18 @@ class HomeExperience:
                 snapshot = snapshot.model_copy(update={"derived_entities": self.core.measurements.display_groups(
                     self.core.adapter.scope, snapshot)})
                 numeric_entities.extend(e.id for e in snapshot.derived_entities)
-            live_fields["automation_catalog"] = snapshot.model_dump(mode="json", include={
-                "mode", "devices", "entities", "observations", "states", "derived_entities",
-                "action_targets", "generated_at", "version",
-            })
-            live_fields["automation_catalog"]["numeric_entities"] = numeric_entities
+            # 编辑器只需事件能力、可用测量的类型和单位。完整目录由高级设置单独读取。
+            entity_fields = {"id": True, "name": True, "kind": True, "room": True,
+                             "capabilities": {"__all__": {"name", "access", "support", "unit"}}}
+            live_fields["automation_catalog"] = dict(
+                mode=snapshot.mode, numeric_entities=numeric_entities,
+                entities=[e.model_dump(mode="json", include=entity_fields) for e in snapshot.entities],
+                derived_entities=[e.model_dump(mode="json", include=entity_fields) for e in snapshot.derived_entities],
+                observations=[dict(entity_id=o.entity_id, capability=o.capability, unit=o.unit, value=o.value)
+                              for o in snapshot.observations if type(o.value) in (int, float)],
+                states=[dict(id=s.id, unit=s.unit, value=s.value)
+                        for s in snapshot.states if type(s.value) in (int, float)],
+            )
         scope = getattr(self.core.adapter, "scope", None) if snapshot.mode == "miloco" else None
         entities = {e.id:e for e in snapshot.entities}
         observations = {(o.entity_id,o.capability):o for o in snapshot.observations}

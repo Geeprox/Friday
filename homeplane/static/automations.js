@@ -53,13 +53,7 @@ export function scheduleDescription(trigger){
  const period=days.length===7?'每天':days.join(',')==='1,2,3,4,5'?'周一至周五':days.join(',')==='6,7'?'周末':'每周'+days.map(n=>'一二三四五六日'[n-1]).join('、');
  return `${period} ${trigger.at}（${scheduleTimezoneName(trigger.timezone)}）`;
 }
-export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,attentionId=null}){
- let alive=true,tab='scenes',listing=null,scenes=null,editor=null,dialog=null,query='',modeView=null;
- let focusRecord=null;
- let clockReport=null,taskAttentionView=null,requestedAttention=attentionId;const clockViews=new Map();
- if(attentionId)tab='owned';
- function updateClock(report){clockReport=report?.clock?.one_off_tasks||{};for(const[id,show]of clockViews)show(clockReport[id]);taskAttentionView?.update(report?.task_attention||null);}
- const view=h('div',null,{class:'automation-workspace'});root.append(view);
+function editorInputs(data,snapshot){
  const controls=data.devices.flatMap(d=>d.controls.map(c=>({...c,room:d.room}))),byControl=new Map(controls.map(c=>[c.id,c]));
  const readings=new Map(data.devices.flatMap(d=>d.readings.map(r=>[r.id,r])));
  const names=new Map(data.devices.flatMap(d=>[...d.controls,...d.readings].map(c=>[c.id,d.room+' · '+c.name])));
@@ -80,6 +74,37 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
     measurements.set(key,{entity:entity.id,capability:cap.name,unit:cap.unit??null});
    }
   }
+ }
+ return {controls,byControl,readings,names,triggerEntities,measurementNames,measurements};
+}
+export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,attentionId=null,loadCatalog=null}){
+ let alive=true,tab='scenes',listing=null,scenes=null,editor=null,dialog=null,query='',modeView=null;
+ let focusRecord=null;
+ let clockReport=null,taskAttentionView=null,requestedAttention=attentionId;const clockViews=new Map();
+ if(attentionId)tab='owned';
+ function updateClock(report){clockReport=report?.clock?.one_off_tasks||{};for(const[id,show]of clockViews)show(clockReport[id]);taskAttentionView?.update(report?.task_attention||null);}
+ const view=h('div',null,{class:'automation-workspace'});root.append(view);
+ let catalogInputs=loadCatalog?null:editorInputs(data,snapshot);
+ let catalogRead=null,loadFailed=false,editRequest=0;
+ let {controls,byControl,readings,names,triggerEntities,measurementNames,measurements}=catalogInputs||{};
+ function prepareEditor(){
+  if(catalogRead)return catalogRead.promise;
+  const controller=new AbortController();
+  loadFailed=false;
+  const promise=loadCatalog(controller.signal).then(next=>{
+   if(!alive)return false;
+   const catalog=next.automation_catalog;
+   if(!catalog||catalog.mode!==snapshot.mode||!next.connected&&!next.simulated)throw Error('source_changed');
+   catalogInputs=editorInputs(next,catalog);
+   ({controls,byControl,readings,names,triggerEntities,measurementNames,measurements}=catalogInputs);
+   snapshot=catalog;
+   return true;
+  }).catch(()=>{loadFailed=true;return false;}).finally(()=>{
+   catalogRead=null;
+   if(alive&&tab==='owned')draw();
+  });
+  catalogRead={controller,promise};
+  return promise;
  }
  function triggerValue(entity,value){
   if(entity?.kind==='binary_sensor')return (binaryStates[readings.get(entity.id)?.device_class]||['未触发','已触发'])[value==='on'?1:0];
@@ -127,12 +152,12 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
  const pending=new Map();
  function readTab(key,path){
   if(pending.has(key))return pending.get(key).promise;
-  const controller=globalThis.AbortController?new AbortController():null;
+  const controller=new AbortController();
   const entry={controller};
   pending.set(key,entry);
   entry.promise=(async()=>{
    try{
-    const value=await api(path,undefined,{signal:controller?.signal,cache:'no-store'});
+    const value=await api(path,undefined,{signal:controller.signal,cache:'no-store'});
     if(key==='scenes')scenes=value;else listing=value;
    }catch{
     if(key==='scenes')scenes=null;else listing=null;
@@ -153,7 +178,7 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
  function newest(){const grouped=new Map();for(const record of listing?.records||[]){const old=grouped.get(record.rule.id);if(!old||old.rule.revision<record.rule.revision)grouped.set(record.rule.id,record);}return [...grouped.values()];}
  function draw(){if(!alive)return;modeView?.dispose();modeView=null;taskAttentionView?.dispose();taskAttentionView=null;clockViews.clear();clockReport=null;view.replaceChildren();const head=h('div',null,{class:'automation-toolbar'});
   view.append(head);
-  const tabs=h('div',null,{class:'category-tabs','aria-label':'自动化分类'});for(const[key,label]of [['scenes','一键场景'],['owned','自动运行'],['sources','其他平台的规则'],...(snapshot?.mode==='miloco'?[['miloco','Miloco 规则与任务']]:[])])tabs.append(button(label,()=>{tab=key;query='';draw();},{'aria-pressed':String(tab===key)}));head.append(tabs,button('新建自动化',()=>openEditor(),{class:'primary'}));
+  const tabs=h('div',null,{class:'category-tabs','aria-label':'自动化分类'});for(const[key,label]of [['scenes','一键场景'],['owned','自动运行'],['sources','其他平台的规则'],...(snapshot?.mode==='miloco'?[['miloco','Miloco 规则与任务']]:[])])tabs.append(button(label,()=>{editRequest++;tab=key;query='';draw();},{'aria-pressed':String(tab===key)}));head.append(tabs,button('新建自动化',()=>openEditor(),{class:'primary'}));
   const content=h('section',null,{class:'automation-content'});view.append(content);
   if(tab==='miloco'){import('./miloco-automations.js').then(({mountNativeAutomations})=>{if(alive&&content.isConnected)mountNativeAutomations(content,{api});}).catch(()=>{if(content.isConnected)content.append(h('p','Miloco 规则与任务暂时无法加载。'));});return;}
   if(tab==='sources'){mountAutomationCatalog(content,{api,isAlive:()=>alive,externalOnly:true,onUseEntry:source=>openEditor(null,source)});return;}
@@ -164,6 +189,15 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
     return;
    }
    const search=h('input',null,{type:'search',placeholder:'搜索场景','aria-label':'搜索一键场景'});search.value=query;const list=h('div',null,{class:'manual-scenes'});search.oninput=()=>{query=search.value;renderScenes(list);};if(scenes.scenes?.length)content.append(search);content.append(list);renderScenes(list);return;
+  }
+  if(!catalogInputs){
+   if(loadFailed){
+    content.append(h('p','自动化设备目录暂时无法读取。'),button('重新读取',()=>{void prepareEditor();draw();}));
+   }else{
+    content.append(h('p','正在读取自动化设备…',{role:'status'}));
+    if(!catalogRead)void prepareEditor();
+   }
+   return;
   }
   if(!listing&&pending.has(tab)){content.append(h('p','正在读取自动化…',{role:'status'}));return;}
   const attentionSlot=h('div');content.append(attentionSlot);taskAttentionView=mountTaskAttention(attentionSlot,{api,go,toast,getRecord:id=>newest().find(record=>record.id===id),onEdit:openEditor,onReload:refresh,onEmpty:()=>{const title=view.querySelector('h2');title?.setAttribute('tabindex','-1');title?.focus();},attentionId:requestedAttention});
@@ -217,7 +251,7 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
    row.append(add(h('div',null,{class:'product-actions'}),state,edit,run));if(!supported)row.append(h('p','这条自动化按设定条件运行。',{class:'caption'}));list.append(row);
    if(focusRecord===record.id){focusRecord=null;title.focus();}
   }
-  const advanced=add(h('details',null,{class:'automation-advanced'}),h('summary','运行记录与高级设置'));advanced.addEventListener('toggle',()=>{if(advanced.open&&!advanced.loaded){advanced.loaded=true;legacyRules(advanced);}});content.append(advanced);
+  const advanced=add(h('details',null,{class:'automation-advanced'}),h('summary','运行记录与高级设置'));advanced.addEventListener('toggle',()=>{if(advanced.open&&!advanced.loaded){advanced.loaded=true;legacyRules(advanced,snapshot);}});content.append(advanced);
  }
  function renderScenes(list) {
   list.replaceChildren();
@@ -271,6 +305,18 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
   }
  }
  function openEditor(record=null,source=null){
+  const id=++editRequest;
+  if(!catalogInputs){
+   const button=document.activeElement;
+   button?.setAttribute('aria-busy','true');
+   void prepareEditor().then(ok=>{
+    button?.removeAttribute('aria-busy');
+    if(!alive||id!==editRequest)return;
+    if(ok)openEditor(record,source);
+    else toast('设备目录暂时无法读取，请重试。',true);
+   });
+   return;
+  }
   closeDialog();editor?.remove();
   const trigger=document.activeElement,entry=source?.entry;
   const startPaused=Boolean(entry||record?.enabled===false);
@@ -534,5 +580,5 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
   };
  }
  void refresh();draw();
- return{refresh,selectAttention(id){requestedAttention=id;if(id&&tab!=='owned'){tab='owned';draw();}else taskAttentionView?.select(id);},dispose(){alive=false;for(const entry of pending.values())entry.controller?.abort();modeView?.dispose();taskAttentionView?.dispose();closeDialog();editor?.close();editor?.remove();view.remove();}};
+ return{refresh,selectAttention(id){editRequest++;requestedAttention=id;if(id&&tab!=='owned'){tab='owned';draw();}else taskAttentionView?.select(id);},dispose(){alive=false;catalogRead?.controller.abort();for(const entry of pending.values())entry.controller.abort();modeView?.dispose();taskAttentionView?.dispose();closeDialog();editor?.close();editor?.remove();view.remove();}};
 }
