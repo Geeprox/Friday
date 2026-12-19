@@ -361,3 +361,97 @@ async def test_display_refresh_joins_only_live_passive_reads(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await waiting
     assert owner._display_read is None
+
+
+@pytest.mark.asyncio
+async def test_passive_overview_rechecks_config_and_never_shares_with_children(tmp_path, monkeypatch):
+    import os
+    from homeplane.embodied import paths
+
+    monkeypatch.setattr(paths, "PRIVATE", tmp_path)
+    config = tmp_path / "config.json"
+
+    def write(name):
+        config.write_text(json.dumps({"version": 1, "cameras": [{"id": name}]}))
+        config.chmod(0o600)
+
+    write("simulated-1")
+    before = config.stat()
+    with paths.reading_overview():
+        old = paths.configuration()
+        assert paths.configuration() is old
+
+        async def child():
+            return paths.configuration()
+
+        assert await asyncio.create_task(child()) is not old
+        assert await asyncio.to_thread(paths.configuration) is not old
+        write("simulated-2")
+        os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns))
+        current = paths.configuration()
+        assert current["cameras"][0]["id"] == "simulated-2"
+        config.chmod(0o644)
+        with pytest.raises(ValueError, match="invalid_config"):
+            paths.configuration()
+        config.chmod(0o600)
+        copy = config.rename(tmp_path / "copy")
+        config.symlink_to(copy)
+        with pytest.raises(ValueError, match="invalid_config"):
+            paths.configuration()
+        config.unlink()
+        copy.rename(config)
+    assert paths.configuration() is not current
+
+    ready = asyncio.Event()
+    contexts = []
+
+    async def interrupted():
+        with paths.reading_overview():
+            paths.configuration()
+            contexts.append(paths._overview.get())
+            ready.set()
+            await asyncio.Future()
+
+    pending = asyncio.create_task(interrupted())
+    await asyncio.wait_for(ready.wait(), 2)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert contexts == [{}] and paths._overview.get() is None
+
+
+@pytest.mark.asyncio
+async def test_passive_overview_parses_unchanged_configuration_once_per_request(tmp_path, monkeypatch):
+    from homeplane.embodied import paths
+    from tests.miloco_household_fixture import Household
+
+    house = Household(tmp_path, ["light"])
+    private = tmp_path / "private"
+    private.mkdir()
+    monkeypatch.setattr(paths, "PRIVATE", private)
+    body = json.dumps({"version": 1, "cameras": [{"id": "synthetic", "device": {"did": "synthetic"}}]})
+    config = private / "config.json"
+    config.write_text(body)
+    config.chmod(0o600)
+    loads = json.loads
+    parses = []
+
+    def decode(text, *args, **kwargs):
+        if text == body:
+            parses.append(True)
+        return loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    monkeypatch.setattr(house.adapter.display, "refresh", lambda *args, **kwargs: None)
+    owner = HomeExperience(house.core, house.settings, SimpleNamespace(cameras=lambda: []), None, Runtime())
+    try:
+        for count in (1, 2):
+            assert loads(await owner.display_bytes(passive=True))["connected"]
+            assert len(parses) == count
+        paths.configuration()
+        assert len(parses) == 3
+    finally:
+        await owner.close()
+        await house.adapter.close()
+        house.core.actions.close()
+        house.core.store.close()

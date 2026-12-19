@@ -278,8 +278,12 @@ class HomeExperience:
             live = passive and hasattr(adapter, 'display_snapshot') and hasattr(adapter.service, 'display_reader')
             if automation:
                 result = await self.overview(live=live, automation=True)
+            elif live:
+                from .embodied.paths import reading_overview
+                with reading_overview():
+                    result = await self.overview(live=True)
             else:
-                result = await self.overview(live=True) if live else await self.overview()
+                result = await self.overview()
             for key in ('preferences', 'presentation'):
                 result[key] = jsonable_encoder(result[key])
             if frames and live:

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent
@@ -16,13 +20,38 @@ VISION = DATA / "bin/friday-vision"
 SOCKETS = DATA / "bin/camera-sockets.dylib"
 
 
+_overview = ContextVar("overview_configuration", default=None)
+
+
+@contextmanager
+def reading_overview():
+    """仅在生成被动总览的当前协程中复用解析结果，子任务及其他请求独立读取。"""
+    state = {"owner": asyncio.current_task(), "thread": threading.get_ident()}
+    token = _overview.set(state)
+    try:
+        yield
+    finally:
+        # 已启动的补读任务会继承上下文，不得随它们保留配置或原任务。
+        state.clear()
+        _overview.reset(token)
+
+
 def configuration():
     path = PRIVATE / "config.json"
     if path.is_symlink() or path.stat().st_mode & 0o077:
         raise ValueError("invalid_config")
-    value = json.loads(path.read_text())
+    # 每次都核对路径、权限和当前文件内容。即使原地等长改写，也不能复用旧状态。
+    raw = path.read_text()
+    state = _overview.get()
+    same_reader = (state is not None and state.get("thread") == threading.get_ident()
+                   and state.get("owner") is asyncio.current_task())
+    if same_reader and state.get("raw") == raw:
+        return state["value"]
+    value = json.loads(raw)
     if value.get("version") != 1 or not 1 <= len(value.get("cameras", [])) <= 8:
         raise ValueError("invalid_config")
+    if same_reader:
+        state.update(raw=raw, value=value)
     return value
 
 
