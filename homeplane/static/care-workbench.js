@@ -107,7 +107,7 @@ export function mountCareWorkbench(container, {api, go, readOnly = false}) {
   const coverage = group('section', {class: 'care-coverage', 'aria-labelledby': 'care-coverage-title'},
     group('div', {class: 'care-heading'},
       el('h2', '镜头状态', {id: 'care-coverage-title'}),
-      button('打开摄像头', () => go('Cameras'), {class: 'care-link'})),
+      button('查看摄像头', () => go('Cameras'), {class: 'care-link'})),
     coverageMessage, cameraList);
 
   const historyMessage = el('p', '正在读取记录…', {class: 'care-feed-status', role: 'status'});
@@ -339,19 +339,17 @@ export function mountCareWorkbench(container, {api, go, readOnly = false}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6500);
     const options = {signal: controller.signal, cache: 'no-store'};
+    const readFeed = path => api(path, options).then(
+      value => ({status: 'fulfilled', value}), reason => ({status: 'rejected', reason}),
+    );
+    const render = callback => result => { if (active) callback(result); };
     const promise = Promise.allSettled([
-      api('/api/embodied/cameras', options),
-      api('/api/embodied/status', options),
-      api('/api/embodied/safety/events', options),
-      api('/api/archive/care', options),
-      api('/api/archive/care/delivery', options),
-    ]).then(([inventory, status, history, originals, delivery]) => {
-      if (!active) return;
-      renderCameras(inventory, status);
-      renderEvents(history);
-      renderArchive(originals);
-      renderDelivery(delivery);
-    }).finally(() => {
+      Promise.all([readFeed('/api/embodied/cameras'), readFeed('/api/embodied/status')])
+        .then(render(([inventory, status]) => renderCameras(inventory, status))),
+      readFeed('/api/embodied/safety/events').then(render(renderEvents)),
+      readFeed('/api/archive/care').then(render(renderArchive)),
+      readFeed('/api/archive/care/delivery').then(render(renderDelivery)),
+    ]).finally(() => {
       clearTimeout(timer);
       read = null;
     });
@@ -359,12 +357,15 @@ export function mountCareWorkbench(container, {api, go, readOnly = false}) {
     return promise;
   }
 
-  const interval = setInterval(() => { if (!document.hidden) void refresh(); }, 8000);
+  const resume = () => { if (!document.hidden) void refresh(); };
+  document.addEventListener?.('visibilitychange', resume);
+  const interval = setInterval(resume, 8000);
   void refresh();
   return {
     refresh,
     dispose() {
       active = false;
+      document.removeEventListener?.('visibilitychange', resume);
       clearInterval(interval);
       read?.controller.abort();
       disposeDaily();

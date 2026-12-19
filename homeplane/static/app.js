@@ -134,12 +134,21 @@ function pageLocation(){
     recordingCamera:name==='Activity'?recordingCameraId(params.get('camera')):null};
 }
 function rememberSafetyEvent(id){if(page!=='Safety')return;requestedSafetyReview=null;requestedSafetyEvent=safetyEventId(id);history.replaceState(null,'','#safety'+(requestedSafetyEvent?'?event='+requestedSafetyEvent:''));}
+let snapshotRead=null;
+function cancelSnapshotRead(){
+  if(!snapshotRead)return;
+  snapshotRead.abort();snapshotRead=null;
+  loading=false;showRefresh(false);
+}
 function go(name,{eventId=null,review=null,attentionId=null,recordingCamera=null,fromLocation=false}={}){
   const changed=page!==name;
   const safetySelection=page==='Safety'&&Boolean(requestedSafetyEvent||requestedSafetyReview);
   const camera=name==='Activity'?recordingCameraId(recordingCamera):null;
   const recordingScopeChanged=name==='Activity'&&requestedRecordingCamera!==camera;
   if(changed||recordingScopeChanged){
+    cancelSnapshotRead();
+    const notice=$('notification');
+    if(notice)notice.textContent='';
     archiveVersion++;archiveSetupVersion++;stopArchivePlayer();
     if(pageRefresh){pageRefresh=null;showRefresh(loading);}
   }
@@ -237,7 +246,7 @@ document.addEventListener('Friday.homeReadFailed',()=>{
  $('mode').setAttribute('data-state','offline');
 });
 function startsWithOverview(){
-  return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras','Interaction','Activity'].includes(page);
+  return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras','Interaction','Activity','Automations'].includes(page);
 }
 function independentPage(){
   return ['Mijia','Games','Safety','Care','People','Files'].includes(page);
@@ -485,7 +494,7 @@ function render() {
   if(page==='Settings'&&!snapshot&&!loading)void refresh();
   if(document.body.dataset.consoleSurface!=='legacy'&&basicExperiencePage!==page&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings'||startsWithOverview())){
     experiencePage=page;
-    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:renderCoreRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
+    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,snapshot,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:(slot,catalog)=>{if(page!=='Automations'||!slot.isConnected)return;if(catalog){snapshot=catalog;connected=overviewStatus?.connected===true||catalog.mode==='simulator';}renderCoreRules(slot);},openEvidenceRecording:openEventRecording});}).catch(()=>{
       if(experienceCurrent!==experienceVersion||experiencePage!==page)return;
       experiencePage=null;
       const fallback={Home:renderHome,Devices:renderDevices,Activity:renderActivity,Automations:renderAutomations,Settings:renderSettings}[page];
@@ -2811,17 +2820,28 @@ async function refresh() {
     return;
   }
   if(loading)return;
+  const owner=snapshotRead=new AbortController();
   loading=true;showRefresh(true);
   $('notification').textContent='';
   try {
     if(page==='Settings'){await refreshMilocoStatus();await refreshGeekSession();await refreshCameraMedia();if(selectedConnection==='settings-nas')await nasConnectionRefresh?.();}
-    try {snapshot=await api('/api/snapshot');loadedScenario=null;connected=true;}
-    catch(error){connected=false;if(!startsWithOverview()&&!independentPage())overviewStatus=null;$('notification').textContent=error.message;}
+    if(owner!==snapshotRead)return;
+    try {
+      const settings=page==='Settings'&&document.body.dataset.consoleSurface!=='legacy';
+      const next=await api(settings?'/api/home/catalog':'/api/snapshot',{signal:owner.signal,cache:'no-store'});
+      if(owner!==snapshotRead)return;
+      snapshot=next;loadedScenario=null;connected=true;
+    }catch(error){
+      if(owner!==snapshotRead)return;
+      connected=false;overviewStatus=null;$('notification').textContent=error.message;
+    }
     if(page!=='Settings')render();
     renderSourceStatus();
   } finally {
-    loading=false;
-    if(!pageRefresh)showRefresh(false);
+    if(owner===snapshotRead){
+      snapshotRead=null;loading=false;
+      if(!pageRefresh)showRefresh(false);
+    }
   }
 }
 let passiveLoading = false;

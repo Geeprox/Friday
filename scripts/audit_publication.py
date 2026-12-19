@@ -33,6 +33,10 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/miloco-panel-speech.png': '31d1baf8b04f44d0559411a740ed7a1c6e6b495d9e6c852e7c98448880f6c3da',
     'docs/screenshots/miloco-planner-connection.png': 'd9f1b9fb568b7bba05d33bed641aa5fa6d4778f08f6d85774c912dc6a8a36bc6',
     # 从隔离浏览器的模拟家庭与房间截取，按本次确认的字节放行。
+    'docs/screenshots/automation-overview.png':
+        '5ff816a3d507fe618217e1d11724bfa83f19a1e916c9cc2e77408c5da61d7e98',
+    'docs/screenshots/camera-suspended.png':
+        'cccbceb64af98d299853ea26382b883ceb75bcf7c1c87615059ec95692fa92ca',
     'docs/screenshots/friday-camera-status.png':
         '690d949cd3c7a73ca0690f89fdb20d9becdacffb55fb33c5904c205595d00809',
     'docs/screenshots/friday-camera-status-mobile.png':

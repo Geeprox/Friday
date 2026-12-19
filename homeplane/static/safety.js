@@ -321,6 +321,8 @@ export function mountSafety(container,{go=()=>{},onOpenRecording=()=>{},onArchiv
   title.focus();
  }
  if(initialReview&&!requested)focusReview(initialReview);
- availability();refresh();timer=setInterval(()=>{if(!busy)refresh();},5000);
- return{selectEvent,focusReview,refresh,clearSelection(){settings.open=false;backToList({fromLocation:true});},dispose(){alive=false;retireRead(statusFeed);retireRead(historyFeed);selectionVersion++;clearInterval(timer);clearTimeout(retryTimer);retryController?.abort();stopRecording();root.remove();}};
+ const resume=()=>{if(!busy&&!document.hidden)void refresh();};
+ document.addEventListener?.('visibilitychange',resume);
+ availability();refresh();timer=setInterval(resume,5000);
+ return{selectEvent,focusReview,refresh,clearSelection(){settings.open=false;backToList({fromLocation:true});},dispose(){alive=false;document.removeEventListener?.('visibilitychange',resume);retireRead(statusFeed);retireRead(historyFeed);selectionVersion++;clearInterval(timer);clearTimeout(retryTimer);retryController?.abort();stopRecording();root.remove();}};
 }

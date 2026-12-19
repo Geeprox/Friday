@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import httpx
 
+from .miloco_household import control_input
 from .miloco_protocol import MilocoError, valid_miot_value
 from .runtime_log import observe
 
@@ -23,10 +24,40 @@ class Sample:
     notice: tuple | None = None
 
 
+# 一个设备可以按区域重复上报几十组状态和持续时间。总览按语义选择，
+# 所有分区仍接收事件，原始属性页按需查看完整读数。
+SUMMARY_NAMES = (
+    "occupancy-status", "contact-state", "motion-state", "submersion-state",
+    "smoke-concentration", "gas-concentration", "water-leakage", "door-state",
+    "lock-state", "temperature", "relative-humidity", "humidity", "pm2.5-density",
+    "illumination", "on", "power", "status", "battery-level",
+)
+
+
+def summary_keys(device):
+    readable = {key: p for key, p in device["spec"].items() if p.get("readable") is True}
+    if not readable:
+        return ()
+    controls = [key for key, p in readable.items() if control_input(key, p)]
+    # 总体服务通常同时提供照度、温湿度等信息。分区读数不合并为总体状态。
+    services = {}
+    for key, prop in readable.items():
+        services.setdefault(key.rpartition(".")[0], set()).add(prop.get("type_name"))
+    chosen = {}
+    for key, prop in readable.items():
+        name = prop.get("type_name")
+        if name in SUMMARY_NAMES:
+            previous = chosen.get(name)
+            if previous is None or len(services[key.rpartition(".")[0]]) > len(services[previous.rpartition(".")[0]]):
+                chosen[name] = key
+    selected = dict.fromkeys(controls + [chosen[name] for name in SUMMARY_NAMES if name in chosen])
+    return tuple(selected) or (next(iter(readable)),)
+
+
 def _batches(devices, plan):
     # 先覆盖更多房间，避免几十个诊断属性排在另一台设备的电源状态之前。
-    primary = ('on', 'power', 'current-position', 'temperature', 'relative-humidity',
-               'contact-state', 'motion-state', 'occupancy-status', 'status', 'mode')
+    primary = ('occupancy-status', 'motion-state', 'contact-state', 'on', 'power',
+               'current-position', 'temperature', 'relative-humidity', 'status', 'mode')
     tail = []
     for did, iids in plan.items():
         if len(iids) <= 2:
@@ -45,6 +76,8 @@ class DisplayReadings:
 
     def __init__(self):
         self.devices = {}
+        self.summary = {}
+        self.failures = {}
         self.binding = None
         self.samples = {}
         self.blocked = set()
@@ -64,6 +97,8 @@ class DisplayReadings:
         self.retry_after = 0
         self.samples = {}
         self.devices = {}
+        self.summary.clear()
+        self.failures.clear()
         self.blocked.clear()
         if self.task and not self.task.done() and not self.task.cancelling():
             self.task.cancel()
@@ -83,6 +118,7 @@ class DisplayReadings:
         else:
             self.blocked.add(did)
         self.samples.pop(did, None)
+        self.failures.pop(did, None)
         self.signal()
 
     def push(self, did, iid, notice, spec):
@@ -100,7 +136,14 @@ class DisplayReadings:
         if prior and prior.received > received:
             return
         now = time.monotonic()
-        values[row["iid"]] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
+        key = row["iid"]
+        if row.get("code") in {-704010000, -704002000}:
+            # 属性级拒绝不等于账号失效。只退避该属性，通知、换家庭、规格变化和成功均可立即恢复。
+            attempts = min(6, self.failures.get(did, {}).get(key, (0, 0))[0] + 1)
+            self.failures.setdefault(did, {})[key] = (attempts, now + min(900, 30 * 2 ** attempts))
+        else:
+            self.failures.get(did, {}).pop(key, None)
+        values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
         if (prior is None or now - prior.received >= 30 or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
                 or (prior.notice is None) != (notice is None)):
             self.signal()
@@ -127,6 +170,11 @@ class DisplayReadings:
             if old != devices.get(did):
                 self.samples.pop(did, None)
                 self.blocked.discard(did)
+                self.summary.pop(did, None)
+                self.failures.pop(did, None)
+        for did, device in devices.items():
+            if did not in self.summary:
+                self.summary[did] = summary_keys(device)
         self.devices = devices
 
     def pending(self, did):
@@ -135,8 +183,9 @@ class DisplayReadings:
             return False
         values = self.samples.get(did, {})
         now = time.monotonic()
-        return any(spec.get("readable") and (key not in values or now - values[key].received >= 30)
-                   for key, spec in device["spec"].items())
+        failures = self.failures.get(did, {})
+        return any((key not in values or now - values[key].received >= 30)
+                   and failures.get(key, (0, 0))[1] <= now for key in self.summary.get(did, ()))
 
     def read(self, device):
         did = device["did"]
@@ -166,11 +215,11 @@ class DisplayReadings:
                     or device.get("addressable") is False):
                 continue
             values = self.samples.setdefault(did, {})
-            for iid, spec in device["spec"].items():
-                if spec.get("readable") is not True:
-                    continue
+            for iid in self.summary[did]:
                 sample = values.get(iid)
-                interval = 20 if continuous and spec.get("notify") else 10
+                if self.failures.get(did, {}).get(iid, (0, 0))[1] > now:
+                    continue
+                interval = 20 if continuous and device["spec"][iid].get("notify") else 10
                 if not sample or now - sample.received >= interval:
                     due.setdefault(did, []).append(iid)
         if due:
@@ -188,8 +237,8 @@ class DisplayReadings:
         secondary = asyncio.Semaphore(4)
         locks = {did: asyncio.Lock() for did in plan}
 
-        async def worker(read):
-            for did, iids, deferred in pending:
+        async def worker(read, jobs):
+            for did, iids, deferred in jobs:
                 async with locks[did], secondary if deferred else nullcontext():
                     # 大设备分段交付，避免上百个串行属性共用一次 HTTP 超时。
                     for offset in range(0, len(iids), 16):
@@ -218,14 +267,16 @@ class DisplayReadings:
             self.accept(device, rows, started, time.monotonic())
             return True
 
-        async def backfill(batch, deferred, *, sync):
-            before = {did: session.get(did) for did in deferred}
+        async def backfill(read, part, *, sync):
+            before = {did: session.get(did) for did in part}
             try:
-                results = await batch(deferred, sync=sync)
+                results = await read.batch(part, sync=sync)
             except MilocoError as exc:
-                if str(exc) not in {"miloco_batch_unavailable", "miloco_unavailable"}:
+                if str(exc) == "miloco_batch_unavailable":
+                    # 组件切换期间旧端点可能消失。只有明确不支持批读才转为逐台只读。
+                    await worker(read, ((d, keys, True) for d, keys in part.items()))
+                elif str(exc) != "miloco_unavailable":
                     raise
-                # 不把服务短时不可用解释为已有属性或家庭失效。下一轮重新核对。
                 return
             received = time.monotonic()
             for did, rows in results.items():
@@ -234,20 +285,30 @@ class DisplayReadings:
 
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:
-                # 主要状态逐台交付。大设备留在网关，避免它的云端超时拖住其他家庭成员。
-                if hasattr(read, "batch"):
+                if hasattr(read, "batch") and len({devices[d]["home_id"] for d in plan}) == 1:
                     parts = list(pending)
-                    deferred = {did: iids for did, iids, later in parts if later}
+                    deferred = {did: keys for did, keys, later in parts if later}
                     if len(deferred) > 1 and sum(map(len, deferred.values())) >= 32:
                         for sync in (True, False):
-                            part = {did: iids for did, iids in deferred.items() if (len(iids) < 32) == sync}
+                            part = {did: keys for did, keys in deferred.items() if (len(keys) < 32) == sync}
                             if part:
-                                group.create_task(backfill(read.batch, part, sync=sync))
-                        pending = iter(item for item in parts if not item[2])
-                    else:
-                        pending = iter(parts)
+                                group.create_task(backfill(read, part, sync=sync))
+                        parts = [item for item in parts if not item[2]]
+                    # 全屋进入时按网关的 16 个读槽分组交付。少量增量直接读。
+                    if len(plan) >= 16:
+                        primary = [(did, keys) for did, keys, later in parts if not later]
+                        slots = asyncio.Semaphore(4)
+
+                        async def local(chunk):
+                            async with slots:
+                                await backfill(read, dict(chunk), sync=False)
+
+                        for start in range(0, len(primary), 16):
+                            group.create_task(local(primary[start:start + 16]))
+                        parts = [item for item in parts if item[2]]
+                    pending = iter(parts)
                 for _ in range(min(8, len(plan))):
-                    group.create_task(worker(read))
+                    group.create_task(worker(read, pending))
         except* (ValueError, OSError, httpx.HTTPError):
             if self.samples is session and self.binding == (scope, credential):
                 self.samples = {}

@@ -27,10 +27,10 @@ class HomeCore:
         self._diagnostic_snapshot = (self.adapter, snapshot)
         return snapshot
 
-    async def display_snapshot(self):
+    async def display_snapshot(self, *, warm=True):
         """读模型只服务界面，不向查询、诊断或执行路径发布缓存。"""
         adapter = self.adapter
-        snapshot, controls = await adapter.display_snapshot()
+        snapshot, controls = await adapter.display_snapshot(warm=warm)
         if self.adapter is not adapter:
             raise ValueError("miloco_scope_changed")
         # 展示缓存不能作为新的温度采样进入质量历史。

@@ -52,7 +52,13 @@ async def test_slow_device_does_not_hold_page_or_rewind_a_new_push(household):
     router = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []), None, SimpleNamespace())
     owner = router.home_owner
     try:
-        page = await asyncio.wait_for(owner.overview(live=True), 2)
+        page = await asyncio.wait_for(owner.overview(live=True, automation=True), 2)
+        assert page['automation_catalog']['mode'] == 'miloco' and page['automation_catalog']['entities']
+        assert len(page['paused_cameras']) == 1
+        assert set(page['paused_cameras'][0]) == {'name', 'room'}
+        assert not any(b['external_id'] == 'fan' for d in page['devices'] for b in d['bindings'])
+        assert not reads and not home.display.task
+        page = await owner.overview(live=True)
         assert page['connected'] and page['display_revision']
         assert any(d['available'] is None for d in page['devices'])
         await asyncio.wait_for(asyncio.gather(started.wait(), fast.wait()), 2)
@@ -244,7 +250,8 @@ async def test_slow_large_device_does_not_hold_other_backfill_or_overwrite_push(
     display = DisplayReadings()
     plan = {did: [f'prop.2.{n}' for n in range(count)] for did, count in [('large', 102), ('small', 4)]}
     devices = [dict(did=d, home_id='home', online=True, addressable=True,
-                    spec={iid: dict(readable=True) for iid in keys}) for d, keys in plan.items()]
+                    spec={iid: dict(readable=True, service_type_name='switch',
+                                    type_name='on', format='bool') for iid in keys}) for d, keys in plan.items()]
     display.bind(dict(scope='scope', devices=devices), 'credential')
     slow, fast = asyncio.Event(), asyncio.Event()
     calls = {}
@@ -305,3 +312,135 @@ async def test_interaction_inventory_uses_current_grants_without_strict_snapshot
     await h.grants(False)
     assert not any(i['controllable'] for i in await commands.inventory(display=True))
     assert strict_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_zone_summary_preserves_detail_push_and_reconciles_only_stale_readings():
+    from contextlib import asynccontextmanager
+    from datetime import UTC, datetime
+
+    from homeplane.miloco_display import DisplayReadings
+
+    model = DisplayReadings()
+    spec = {f'prop.{zone}.{i}': dict(type_name=name, readable=True, notify=True)
+            for zone in range(2, 35) for i, name in enumerate(
+                ['occupancy-status', 'has-someone-duration', 'no-one-duration'], 1)}
+    for i, name in enumerate(['illumination', 'on', 'enable-switch'], 4):
+        spec[f'prop.2.{i}'] = dict(type_name=name, readable=True, notify=True)
+    sensor = dict(did='sensor', home_id='home', online=True, addressable=True, spec=spec)
+    model.bind(dict(scope='scope', devices=[sensor]), 'credential')
+    assert len(spec) == 102 and set(model.summary['sensor']) == {'prop.2.1', 'prop.2.4', 'prop.2.5'}
+    calls = []
+
+    @asynccontextmanager
+    async def reader(*args):
+        async def read(did, keys, **kwargs):
+            calls.extend(keys)
+            return [dict(iid=i, code=0, value=1) for i in keys]
+        yield read
+
+    def refresh():
+        model.refresh(SimpleNamespace(display_reader=reader), continuous=True, excluded=set())
+
+    try:
+        refresh()
+        await model.task
+        assert calls == ['prop.2.1', 'prop.2.4', 'prop.2.5']
+        calls.clear()
+        now = datetime.now(UTC)
+        for iid in ['prop.34.1', 'prop.2.1']:
+            model.push('sensor', iid, (2, now, 'iot_push', 2, now), spec[iid])
+        assert len(model.read(sensor)[0]) == 4
+        sample = model.samples['sensor']['prop.2.4']
+        model.samples['sensor']['prop.2.4'] = replace(sample, received=time.monotonic()-21)
+        refresh()
+        await model.task
+        assert calls == ['prop.2.4']
+        assert model.samples['sensor']['prop.34.1'].row['value'] == 2
+        model.availability('sensor', False)
+        assert not model.read(sensor)[0]
+    finally:
+        await model.close()
+
+
+@pytest.mark.parametrize("code", [-704010000, -704002000])
+def test_denied_property_does_not_penalize_other_properties_or_follow_a_new_scope(code):
+    from datetime import UTC, datetime
+
+    from homeplane.miloco_display import DisplayReadings
+
+    model = DisplayReadings()
+    key = 'prop.2.1'
+    spec = dict(readable=True, type_name='temperature')
+    sensor = dict(did='sensor', online=True, addressable=True, spec={key: spec})
+    catalog = dict(scope='scope', devices=[sensor])
+    model.bind(catalog, 'credential')
+    for _ in range(10):
+        model.apply('sensor', dict(iid=key, code=code), time.monotonic()-31)
+    assert 895 < model.failures['sensor'][key][1] - time.monotonic() <= 900
+    assert not model.read(sensor)[0] and not model.pending('sensor')
+    now = datetime.now(UTC)
+    model.push('sensor', key, (18, now, 'iot_push', 1, now), spec)
+    assert not model.failures['sensor'] and model.read(sensor)[0][0]['value'] == 18
+    model.apply('sensor', dict(iid=key, code=code), time.monotonic())
+    model.bind(catalog, 'different')
+    assert not model.failures and model.pending('sensor')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+async def test_gateway_groups_and_an_older_bridge_fall_back_without_losing_sensors(supported):
+    from contextlib import asynccontextmanager
+
+    from homeplane.miloco_display import DisplayReadings
+
+    model = DisplayReadings()
+    spec = {'prop.2.1': dict(readable=True, type_name='temperature')}
+    devices = [dict(did=str(n), online=True, addressable=True, home_id='home', spec=spec) for n in range(33)]
+    model.bind(dict(scope='scope', devices=devices), 'credential')
+    batches, calls = [], []
+
+    @asynccontextmanager
+    async def reader(*args):
+        async def read(did, keys, **kwargs):
+            calls.append(did)
+            return [dict(iid=i, code=0, value=20) for i in keys]
+
+        async def batch(plan, *, sync):
+            assert not sync
+            batches.append(len(plan))
+            if not supported:
+                raise MilocoError('miloco_batch_unavailable')
+            return {did: [dict(iid=i, code=0, value=20) for i in keys] for did, keys in plan.items()}
+
+        read.batch = batch
+        yield read
+
+    try:
+        model.refresh(SimpleNamespace(display_reader=reader), continuous=True, excluded=set())
+        await model.task
+        assert sorted(batches) == [1, 16, 16]
+        assert len(calls) == (0 if supported else 33)
+        assert all(model.read(d)[0][0]['value'] == 20 for d in devices)
+    finally:
+        await model.close()
+
+
+@pytest.mark.asyncio
+async def test_control_version_preserves_power_changes_without_unrelated_diagnostics(household):
+    h = household
+    lamp = h.row('light')
+    key = 'prop.7.90'
+    lamp['spec'][key] = dict(lamp['spec']['prop.7.2'], type_name='usage-duration', writeable=False)
+    lamp['values'][key] = 8
+
+    async def version():
+        await h.adapter.snapshot()
+        return next(target.entity.state_version for target in h.adapter.household_controls.values()
+                    if target.did == 'light')
+
+    before = await version()
+    lamp['values'][key] = 14
+    assert before == await version()
+    lamp['values']['prop.7.1'] = not lamp['values']['prop.7.1']
+    assert before != await version()

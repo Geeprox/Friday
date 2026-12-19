@@ -195,6 +195,24 @@ class MeasurementSettings:
                     needed.update(group.sources)
         return config.revision, {key: profiles[key] for key in needed if key in profiles}
 
+    def display_groups(self, realm, snapshot):
+        """只投影已登记的组合测量，不使用展示值训练、校准或驱动规则。"""
+        try:
+            return list(self._group_entities(realm, self._config(realm), snapshot).values())
+        except (ValueError, sqlite3.DatabaseError):
+            return snapshot.derived_entities
+
+    @staticmethod
+    def _group_entities(realm, config, snapshot):
+        derived = {e.id:e for e in snapshot.derived_entities}
+        for saved in config.groups:
+            g = saved.group
+            derived[g.entity] = Entity(id=g.entity, name=g.name, kind="sensor", room=g.location,
+                physical_source_id="derived:"+digest([realm, g.entity])[:32], simulated=snapshot.mode == "simulator",
+                capabilities=[Capability(name="temperature", access="read", support="supported", unit="°C",
+                    verification="simulated" if snapshot.mode == "simulator" else "unknown", wan_dependency="unknown")])
+        return derived
+
     def registered_state_ids(self, realm):
         """保留已登记的规范测量标识，包括原绑定改变后仍报告未知的来源。"""
         try:
@@ -325,13 +343,7 @@ class MeasurementSettings:
                 self.event_signatures[key] = current
         if len(self.event_signatures) > 512:
             self.event_signatures = {k:v for k,v in self.event_signatures.items() if k[0] == realm}
-        derived = {e.id:e for e in snapshot.derived_entities}
-        for saved in config.groups:
-            g = saved.group
-            derived[g.entity] = Entity(id=g.entity, name=g.name, kind="sensor", room=g.location,
-                physical_source_id="derived:"+digest([realm, g.entity])[:32], simulated=snapshot.mode == "simulator",
-                capabilities=[Capability(name="temperature", access="read", support="supported", unit="°C",
-                    verification="simulated" if snapshot.mode == "simulator" else "unknown", wan_dependency="unknown")])
+        derived = self._group_entities(realm, config, snapshot)
         return snapshot.model_copy(update={"states":states, "quality_sources":quality_sources, "events":events[-200:],
             "derived_entities":list(derived.values()),
             "version":snapshot.version+":quality:"+config.revision+":"+str(self.epoch)})

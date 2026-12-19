@@ -243,7 +243,7 @@ export function mountMilocoDevices(root, {go, readOnly = false, send = request} 
           for (const iid of batch) {
             const row = values.get(iid);
             readings.get(iid).textContent = row?.code === 0 ? '原始值 ' + display(row.value) :
-              row?.code == null ? '未收到读数' : '读取失败 · 返回码 ' + row.code;
+              row?.code == null ? '未收到读数' : ({ '-704010000':'米家未授权读取此属性', '-704002000':'设备未返回此属性' }[row.code] || '读取失败') + ' · 返回码 ' + row.code;
           }
         } catch (error) {
           if (!live(id)) return;

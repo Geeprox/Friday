@@ -113,3 +113,19 @@ test('an already retired form cannot begin another context read',async()=>{
  const f=await editing();const retired=form(f);f.owner.dispose();const count=f.calls.length;
  await retired.fire('submit');assert.equal(f.calls.length,count);
 });
+
+
+test('场景慢时可以直接编辑已加载的规则，晚到的回复不覆盖编辑器',async()=>{
+ const gate=deferred();
+ const f=fixture({beforeRequest:path=>path==='/api/embodied/scenes'?gate.promise:null});
+ await settle();
+ f.by('button','自动运行').fire('click');
+ f.by('button','编辑').fire('click');
+ await settle();
+ const field=f.label('自动化名称');
+ field.value='仅用于测试';
+ gate.resolve();await settle();
+ assert.equal(f.label('自动化名称'),field);
+ assert.equal(field.value,'仅用于测试');
+ f.owner.dispose();
+});

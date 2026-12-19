@@ -206,6 +206,17 @@ def _field(kind, iid, spec):
     return None
 
 
+def control_input(iid, spec):
+    """用于计算控制状态和写前版本的属性，排除同服务内无关的统计量。"""
+    kind = SERVICE.get(spec.get("service_type_name"))
+    name = spec.get("type_name")
+    if kind and _field(kind, iid, spec):
+        return True
+    if kind == "cover":
+        return name in {"current-position", "current-angle", "fault", "status"}
+    return kind == "switch" and name in {"mode", "switch-mode"}
+
+
 @dataclass
 class Target:
     id: str
@@ -383,7 +394,8 @@ def targets_for_device(device, scope, product, rows, calibration=None):
                 scope,
                 device["did"],
                 sid,
-                [(i, s.get("revision"), raw.get(i)) for i, s in sorted(props)],
+                [(i, s.get("revision"), raw.get(i) if control_input(i, s) else None)
+                 for i, s in sorted(props)],
                 device.get("online"),
                 *([semantics, quality] if (semantics, quality) != ("travel", "reported") else []),
             ]

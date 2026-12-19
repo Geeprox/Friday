@@ -175,6 +175,12 @@ body :is(.caption,.muted,.meta,.tile-room,.tile-state,.device-time,.model-hint) 
 .reading-line { display: flex; justify-content: space-between; align-items: start; gap: 16px; padding-block: 12px; font-size: .8125rem; }
 .reading-line span { min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
 .reading-line strong { max-width: 52%; text-align: end; }
+.paused-cameras { margin-block: 24px; border-top: 1px solid var(--line); padding-top: 20px; }
+.paused-cameras h2 { font-size: 1rem; margin: 0 0 8px; }
+.paused-camera { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding-block: 12px; color: var(--ink); }
+.paused-camera strong { flex: 1 1 12rem; font-weight: 550; overflow-wrap: anywhere; }
+.paused-camera span { font-size: .875rem; color: var(--muted); }
+.all-properties { display: inline-flex; min-height: 40px; align-items: center; color: var(--ink); text-underline-offset: 4px; }
 .device-readings { margin-block: 20px; font-size: .875rem; }
 .device-readings summary, .device-diagnostics summary { min-height: 40px; padding-block: 8px; cursor: pointer; color: var(--muted); }
 .device-diagnostics { padding-block-start: 16px; margin-block-start: 20px; border-block-start: 1px solid var(--line); font-size: .8125rem; color: var(--muted); }
@@ -242,13 +248,21 @@ body :is(.caption,.muted,.meta,.tile-room,.tile-state,.device-time,.model-hint) 
 .settings-section { border-radius: var(--radius); padding: 24px; }
 .settings-section h2 { font-size: 1.125rem; }
 .settings-section > p, .settings-result { font-size: .875rem; }
-.automation-workspace .product-section-head { margin-block: 0 24px; }
-.automation-workspace .product-section-head h2 { font-size: 1.125rem; }
-.automation-workspace .category-tabs { margin-block: 20px; }
+.automation-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; border-bottom: 1px solid var(--line); padding-block-end: 16px; margin-bottom: 20px; }
+.automation-toolbar .category-tabs { border: 0; margin: 0; padding: 0; }
+.automation-toolbar > button { flex-shrink: 0; }
+.manual-scene h3 { overflow-wrap: anywhere; }
+.manual-scene .product-actions { justify-content: flex-end; flex: 0 1 auto; }
+.manual-scene .product-actions button[hidden] { display: none; }
+.manual-scene .product-actions button + button { color: var(--muted); }
+@media (max-width: 550px) {
+  .automation-toolbar .category-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); width: 100%; }
+  .automation-toolbar > button { width: 100%; }
+}
 .automation-content > input[type='search'] { max-width: 24rem; width: 100%; margin-block-end: 20px; }
 .manual-scenes { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); gap: 0 28px; }
 .manual-scene, .owned-automation { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding-block: 20px; border-block-end: 1px solid var(--line); }
-.manual-scene > div, .owned-automation > div:first-child { flex: 1; min-width: min(100%,180px); }
+.manual-scene > div:first-child, .owned-automation > div:first-child { flex: 1; min-width: min(100%,180px); }
 .manual-scene p, .owned-automation p { margin-block: 6px 0; font-size: .8125rem; color: var(--muted); }
 .automation-empty { padding-block: 36px; font-size: .875rem; color: var(--muted); }
 .automation-empty h3 { margin-block-end: 8px; }
@@ -349,7 +363,8 @@ body :is(.caption,.muted,.meta,.tile-room,.tile-state,.device-time,.model-hint) 
 .safety-limits > summary { min-height: 44px; padding-block: 10px; cursor: pointer; }
 .safety-page .safety-capabilities { grid-template-columns: repeat(auto-fit,minmax(min(100%,220px),1fr)); }
 .safety-history { min-width: 0; }
-.safety-events .product-empty { align-items: flex-start; text-align: start; min-height: 140px; padding-inline: 0; }
+.safety-events .product-empty { align-items: flex-start; text-align: start; min-height: 0; padding: 18px 0; }
+.safety-page .safety-history[data-empty=true] { border-block-start: 1px solid var(--line); padding-block-start: 16px; margin-block-start: 16px; }
 .safety-event span, .safety-frames figcaption { font-size: .8125rem; }
 .camera-frame { background: var(--subtle); border-radius: var(--radius); }
 .camera-frame img { background: #26282b; }

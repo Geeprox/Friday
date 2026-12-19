@@ -229,23 +229,38 @@ class HomeExperience:
                             task.cancel()
                             await asyncio.gather(task, return_exceptions=True)
 
-    async def _encode_overview(self, *, passive=False):
+    async def _encode_overview(self, *, passive=False, automation=False):
         with stage_span('home.overview'):
             adapter = getattr(self.core, 'adapter', None)
             live = passive and hasattr(adapter, 'display_snapshot') and hasattr(adapter.service, 'display_reader')
-            result = await self.overview(live=True) if live else await self.overview()
+            if automation:
+                result = await self.overview(live=live, automation=True)
+            else:
+                result = await self.overview(live=True) if live else await self.overview()
             for key in ('preferences', 'presentation'):
                 result[key] = jsonable_encoder(result[key])
             return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
                               default=jsonable_encoder).encode()
 
-    async def overview(self, *, live=False):
+    async def overview(self, *, live=False, automation=False):
         if live:
-            snapshot, native_targets = await self.core.display_snapshot()
+            snapshot, native_targets = await self.core.display_snapshot(warm=False) if automation else await self.core.display_snapshot()
         else:
             snapshot = await self.core.snapshot()
             native_targets = getattr(self.core.adapter, 'household_controls', {})
         live_fields = {"display_revision": self.core.adapter.display.revision} if live else {}
+        numeric_entities = []
+        if automation:
+            # 自动化编辑器和总览使用同一目录、同一授权。页面展示不进入执行路径。
+            if live and self.core.measurements:
+                snapshot = snapshot.model_copy(update={"derived_entities": self.core.measurements.display_groups(
+                    self.core.adapter.scope, snapshot)})
+                numeric_entities.extend(e.id for e in snapshot.derived_entities)
+            live_fields["automation_catalog"] = snapshot.model_dump(mode="json", include={
+                "mode", "devices", "entities", "observations", "states", "derived_entities",
+                "action_targets", "generated_at", "version",
+            })
+            live_fields["automation_catalog"]["numeric_entities"] = numeric_entities
         scope = getattr(self.core.adapter, "scope", None) if snapshot.mode == "miloco" else None
         entities = {e.id:e for e in snapshot.entities}
         observations = {(o.entity_id,o.capability):o for o in snapshot.observations}
@@ -270,9 +285,21 @@ class HomeExperience:
                     aliases = {key: value for key, value in saved.items() if key and isinstance(value, dict)}
             except (OSError, ValueError):
                 pass
-        try:camera_ids={c['id']:str(c['device']['did']) for c in configuration()['cameras']}
-        except (OSError,ValueError,KeyError):camera_ids={}
-        camera_dids=set(camera_ids.values())
+        camera_ids, paused = {}, []
+        try:
+            cfg = configuration()
+            camera_ids = {c['id']: str(c['device']['did']) for c in cfg['cameras']}
+            if snapshot.mode == 'miloco':
+                paused = cfg.get('suspended_cameras', [])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        camera_dids = set(camera_ids.values())
+        # 暂停项单列。只能看到同一家庭内的登记名称和房间，不发设备标识或操作入口。
+        paused_dids = {str(item['device']['did']) for item in paused
+                       if isinstance(item, dict) and isinstance(item.get('device'), dict)
+                       and item['device'].get('did')} if isinstance(paused, list) else set()
+        paused_dids.difference_update(camera_dids)
+        camera_dids.update(paused_dids)
         camera_catalog={}
         devices=[]
         native_buttons = getattr(self.core.adapter, 'button_channels', None)
@@ -309,6 +336,10 @@ class HomeExperience:
                         attributes={k:attrs[k]for k in ('brightness','color_temp_kelvin','color_temp','temperature','current_temperature','current_position','current_tilt_position','position_semantics','feedback_quality','requested_position','percentage','hvac_modes','fan_modes','fan_mode','hvac_action','unit_of_measurement','volume_level','is_volume_muted','media_title','source','humidity','current_humidity','mode','operation_mode','operation_list')if k in attrs}))
                 native_iid = next((b.external_id for b in e.bindings if b.source == 'miloco-iid'), '') if scope else ''
                 native_reading = native_iid and e.kind == 'sensor'
+                if automation and live and native_reading:
+                    spec = self.core.adapter.display.devices.get(native_did, {}).get("spec", {}).get(native_iid, {})
+                    if spec.get("format") in {"float", "int8", "uint8", "int16", "uint16", "int32", "uint32", "uint64"}:
+                        numeric_entities.append(e.id)
                 push_only = native_iid.startswith('prop.') and all(c.access != 'read' for c in e.capabilities)
                 for cap in e.capabilities:
                     passive = push_only and cap.access == 'event'
@@ -337,7 +368,9 @@ class HomeExperience:
                             basis = o.ingest_source.removeprefix('miloco:') if o.source_reported_at else 'awaiting_report'
                         readings.append(dict(id=e.id,name=label,value=value if available else None,available=available,
                             unit=o.unit,device_class=device_class,reported_at=o.source_reported_at or o.integration_written_at,
-                            measured_at=o.measured_at,basis=basis,transport=o.transport_health))
+                            measured_at=o.measured_at,basis=basis,transport=o.transport_health,
+                            on_demand=bool(live and native_did and native_iid and not passive
+                                           and native_iid not in self.core.adapter.display.summary.get(native_did, ()))))
             kind=controls[0]['kind'] if controls else ('lock' if '门锁' in device.name else primary[0].kind if primary else device.kind)
             if triggers and not controls:
                 kind = next((f.kind for f in primary if f.id in native_targets and f.kind != 'switch'), 'trigger')
@@ -386,6 +419,11 @@ class HomeExperience:
                 readings=readings,triggers=triggers,available=available,bindings=[b.model_dump(mode='json')for b in device.bindings]))
         devices.sort(key=lambda d: ({'light':0,'cover':1,'climate':2,'camera':3,'sensor':4,'binary_sensor':5,'media_player':6}.get(d['kind'],9),d['room'],d['name']))
         cameras=self.embodied.cameras()
+        for did, native in camera_catalog.items():
+            if did in paused_dids:
+                live_fields.setdefault("paused_cameras", []).append({
+                    "name": native.name, "room": room_name(native.room),
+                })
         camera_sessions={}
         if cameras and callable(getattr(self.embodied,'status',None)):
             try:
@@ -601,7 +639,11 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
     @router.get('/overview')
     async def overview(request: Request):
         passive = request.headers.get('x-friday-refresh') == 'passive'
-        return Response(await owner.display_bytes(passive=passive), media_type='application/json')
+        if passive and request.headers.get('x-friday-view') == 'automations':
+            payload = await owner._encode_overview(passive=True, automation=True)
+        else:
+            payload = await owner.display_bytes(passive=passive)
+        return Response(payload, media_type='application/json', headers={'Cache-Control': 'no-store'})
 
     @router.post('/preferences')
     async def preferences(edit:Preferences):

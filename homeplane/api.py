@@ -643,6 +643,18 @@ def create_app(
             else 400,
         )
 
+    @app.get("/api/home/catalog", response_model=Snapshot)
+    async def home_catalog():
+        # 设置只需目录与授权，无须发起设备读取，也不排队等待操作锁。
+        if not hasattr(core.adapter, "display_snapshot"):
+            return await snapshot()
+        try:
+            async with asyncio.timeout(SNAPSHOT_TIMEOUT_SECONDS):
+                catalog, _ = await core.display_snapshot(warm=False)
+                return catalog
+        except (TimeoutError, ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(503, detail="home_not_connected") from exc
+
     @app.get("/api/snapshot", response_model=Snapshot)
     async def snapshot():
         try:

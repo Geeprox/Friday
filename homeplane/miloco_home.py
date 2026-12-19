@@ -158,6 +158,7 @@ class MilocoHome(SourceContextProvider):
         self._refresh_waiters = {}
         self._boot = str(uuid4())
         self.connection_id = None
+        self._property_stream = False
         self._task = self._event_sink = None
         self._journal_ready = False
         self._events = deque(maxlen=128)
@@ -213,6 +214,7 @@ class MilocoHome(SourceContextProvider):
                                                                  entity.room, entity_binding(entity)]))
         self._event_devices.clear()
         self.connection_id, self._sequence = None, 0
+        self._property_stream = False
         self._reports.clear()
         self.display.clear()
 
@@ -372,6 +374,8 @@ class MilocoHome(SourceContextProvider):
                 self._disconnect_stream()
             if isinstance(stream, str) and stream and type(seq) is int:
                 self.connection_id, self._sequence = stream, seq
+                self._property_stream = (frame.get('property_reports') == 'miot_proxy'
+                                         and frame.get('cloud_connected') is True)
                 self._last_gap = None
                 self.display.signal()
             return
@@ -560,7 +564,7 @@ class MilocoHome(SourceContextProvider):
                         except (KeyError, OSError, ValueError, TypeError):
                             cameras = set(self.display.devices)
                         cameras.update(d["did"] for d in devices if d.get("category") == "camera")
-                        self.display.refresh(self.service, continuous=bool(self.connection_id), excluded=cameras)
+                        self.display.refresh(self.service, continuous=self._property_stream, excluded=cameras)
                 # 每台在线设备一次请求读一组属性，限制并发，防止全屋刷新占满中枢。
                 slots = asyncio.Semaphore(8)
                 from .embodied.miot_spec import cover_calibration
