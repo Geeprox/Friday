@@ -12,6 +12,7 @@ import time
 from collections import deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from enum import IntEnum
 from pathlib import Path
 
 from .camera_event_focus import CAMERA_REVIEW_HOLD_SECONDS, CARE_MODEL_URGENT, EVENT_FOCUS_TAIL_SECONDS
@@ -36,6 +37,13 @@ CRY_LEAD_FRAMES = int(CRY_LOOKBACK_SECONDS / SAMPLE_SECONDS)
 MAX_CRY_FRAMES = MAX_FRAMES - LEAD_FRAMES + CRY_LEAD_FRAMES
 FEEDBACK_SECONDS = .35
 VIEW_FRESH_SECONDS = 1.5
+
+
+class WindowKind(IntEnum):
+    # 每路每类只保留一个待写窗口，补帧替换同类快照。普通写入慢时也要立即保留哭声前画面。
+    ROUTINE = 0
+    CRY = 1
+    CRITICAL = 2
 
 
 def review_switches(path):
@@ -439,7 +447,7 @@ class CareActivity:
             for kind in critical_regions
         )
         current.last_priority_motion.update(dict.fromkeys(critical_regions, captured))
-        priority_start = priority_due and True not in self.pending.get(camera, {})
+        priority_start = priority_due and WindowKind.CRITICAL not in self.pending.get(camera, {})
         if priority_start and current.frames:
             self._queue_window(camera, current, final=True)
 
@@ -453,7 +461,8 @@ class CareActivity:
             current.cry_request = None
         if not current.frames:
             wake_on_cry = bool(not priority_start and current.cry_request
-                               and captured >= current.cry_request.heard and False not in self.pending.get(camera, {}))
+                               and captured >= current.cry_request.heard
+                               and WindowKind.CRY not in self.pending.get(camera, {}))
             wake_on_motion = changed and captured >= current.routine_ready and camera not in self.pending
             if not priority_start and (priority_due or not (wake_on_cry or wake_on_motion)):
                 return
@@ -507,7 +516,8 @@ class CareActivity:
         # 超过正常取样期和允许的单帧间隔后，可直接复核已落盘的故障前画面。
         duration = CRITICAL_WINDOW_SECONDS if view.critical else WINDOW_SECONDS
         ready_at = 0. if final else view.triggered + view.wall_offset + duration + MAX_TIMESTAMP_GAP
-        self.pending.setdefault(camera, {})[view.critical] = candidate, frames, ready_at
+        kind = WindowKind.CRITICAL if view.critical else WindowKind.CRY if view.cry_followup else WindowKind.ROUTINE
+        self.pending.setdefault(camera, {})[kind] = candidate, frames, ready_at
         if final:
             view.frames.clear()
             if view.critical:
@@ -630,7 +640,7 @@ class CareActivity:
     async def _save(self, camera):
         try:
             while snapshots := self.pending.get(camera):
-                priority = True in snapshots
+                priority = max(snapshots)
                 snapshot = snapshots[priority]
                 candidate, frames, ready_at = snapshot
                 try:

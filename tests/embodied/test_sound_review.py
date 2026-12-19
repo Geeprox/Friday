@@ -128,10 +128,12 @@ async def test_one_strong_window_reaches_the_timeline_without_a_sustained_event(
     j.runtime.speaker.say.assert_not_awaited()
 
 
-@pytest.mark.parametrize("brief, positive_until", [(True, 11.5), (False, 13.5), (False, 21.5)])
+@pytest.mark.parametrize("brief, positive_until, slow_write", [
+    (True, 11.5, False), (False, 13.5, False), (False, 21.5, False), (False, 21.5, True),
+])
 @pytest.mark.asyncio
 async def test_confirmed_infant_cry_starts_same_camera_evidence_during_routine_cooldown(
-        tmp_path, monkeypatch, brief, positive_until):
+        tmp_path, monkeypatch, brief, positive_until, slow_write):
     activity = CareActivity(tmp_path, clock=lambda: 1000 + j.clock, steady=lambda: j.clock)
     activity.enabled = True
     activity.reload_at = float("inf")
@@ -151,9 +153,27 @@ async def test_confirmed_infant_cry_starts_same_camera_evidence_during_routine_c
     )
     people = [dict(id=1, box=dict(x=.2, y=.3, w=.3, h=.4))]
     camera, session = CAMERA["id"], "a" * 32
+    writing, release = asyncio.Event(), asyncio.Event()
+    if slow_write:
+        call = activity.io.call
+
+        async def delayed_save(operation, *args, **kwargs):
+            if operation == activity.inbox.save and not args[0].get("cry_followup"):
+                writing.set()
+                await release.wait()
+            return await call(operation, *args, **kwargs)
+
+        monkeypatch.setattr(activity.io, "call", delayed_save)
     try:
         for index in range(130):
             j.clock = index / 5
+            if slow_write and index == 90:
+                # 普通片段仍在写入，让虚拟时间推进到哭声前片段即将被环形缓存淘汰之后。
+                assert writing.is_set() and cue_times
+                queued = [candidate for candidate, _, _ in activity.pending[camera].values()]
+                assert len(queued) == 2 and sum(bool(item.get("cry_followup")) for item in queued) == 1
+                release.set()
+                await asyncio.gather(*activity.writes.values())
             await j.runtime.sync_policy()
             j.runtime.capture_frame(camera, session, CONTEXT, j.clock)
             jpeg = f"\xff\xd8{index}\xff\xd9".encode("latin1")
@@ -176,6 +196,7 @@ async def test_confirmed_infant_cry_starts_same_camera_evidence_during_routine_c
         assert not activity.confirmed_focus(camera, "visual-session")
         assert len(activity.inbox.frames(followup["id"])) >= 8
     finally:
+        release.set()
         await j.runtime.close()
     heard, = j.store.cry_timeline.report(1000, 1030)["episodes"]
     confirmed, = cue_times
