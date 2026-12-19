@@ -11,6 +11,7 @@ from hashlib import sha256
 from urllib.parse import quote
 
 import httpx
+from pydantic_core import to_json
 
 from .miloco_protocol import MilocoError, index_rows, miloco_digest, service_token, valid_miot_value
 from .miloco_scope import active_home
@@ -81,12 +82,8 @@ class MilocoDevices:
 
     def __init__(self, settings: SettingsService):
         self.settings = settings
-        self._devices = {}
-        self._origin = self._scope = None
-        self._catalog_view = self._catalog_grants = None
-        self._catalog_credential = self._catalog_revision = None
+        self._clear_catalog()
         self._catalog_lock = asyncio.Lock()
-        self.property_channel = None
 
     @asynccontextmanager
     async def _client(self, *, expected_origin=None):
@@ -145,21 +142,40 @@ class MilocoDevices:
         self._origin = self._scope = None
         self._devices = {}
         self._catalog_view = self._catalog_grants = None
-        self._catalog_revision = self._catalog_credential = None
+        self._catalog_revision = self._catalog_credential = self._catalog_check = None
 
     async def catalog(self):
         # 外部调用者可以自由排序、修改目录。授权检查只访问服务内部的独立规格。
         return deepcopy(await self.snapshot_catalog())
 
+    async def display_catalog(self):
+        return await self.snapshot_catalog(passive=True)
+
+    async def _unchanged(self, client):
+        params, digest = self._catalog_check
+        try:
+            proof = await self._request(client, "GET", "friday/device/catalog", params=params, timeout=1)
+        except MilocoError as exc:
+            if str(exc) == "miloco_authorization_required":
+                raise
+            proof = None
+        if (self._origin != self.settings.miloco_origin or
+                client.headers["Authorization"] != "Bearer " + service_token(self.settings.miloco_config_path)):
+            raise MilocoError("miloco_scope_changed")
+        return isinstance(proof, dict) and proof.get("scope") == self._scope and proof.get("revision") == digest
+
     @observe('miloco.catalog', upstream='miloco')
-    async def snapshot_catalog(self):
-        """重新读取上游家庭、账号和设备目录，字节相同的响应复用已验证的规格。"""
+    async def snapshot_catalog(self, *, passive=False):
+        """仅被动展示允许用当前授权目录指纹复核，未命中时重新读取官方目录。"""
         async with self._catalog_lock:
             origin = self.settings.miloco_origin
             try:
                 fingerprints = {}
                 async with self._client() as client:
                     credential = sha256(client.headers["Authorization"].encode()).digest()
+                    if (passive and self._catalog_check and self._origin == origin
+                            and credential == self._catalog_credential and await self._unchanged(client)):
+                        return self._view_with_grants(self._catalog_view)
                     home, roster, user = await asyncio.gather(*(
                         self._request(client, "GET", route, fingerprints=fingerprints)
                         for route in ("home", "device_list", "user_info")
@@ -185,6 +201,7 @@ class MilocoDevices:
                 needs_bridge = any(not _path_addressable(did) for did in devices)
                 missing_rooms = any("room_id" not in row for row in registered.values())
                 rooms = {}
+                supports_revision = False
                 if needs_bridge or missing_rooms:
                     channel = None
                     params = {"scope": scope, "home_id": home_id}
@@ -204,6 +221,7 @@ class MilocoDevices:
                         raise MilocoError("miloco_scope_changed")
                     if isinstance(features, dict) and features.get("scope") == scope:
                         query_addressable = features.get("query_ids") is True
+                        supports_revision = features.get("catalog_revision") == 1
                         if features.get("property_reads") == 1:
                             channel = (origin, scope)
                         if missing_rooms and isinstance(features.get("rooms"), dict):
@@ -213,6 +231,7 @@ class MilocoDevices:
                 revision = (origin, credential, fingerprints, empty_home, query_addressable)
                 if revision == self._catalog_revision and self._catalog_view is not None:
                     return self._view_with_grants(self._catalog_view)
+                check = (params, sha256(to_json([home, roster, features])).hexdigest()) if supports_revision else None
                 result = {}
                 for did, row in devices.items():
                     detail = registered[did]
@@ -247,6 +266,7 @@ class MilocoDevices:
             self._devices, self._scope, self._origin = result, scope, origin
             self._catalog_credential = credential
             self._catalog_revision = revision
+            self._catalog_check = check
             self._catalog_grants = None
             self._catalog_view = {"home_id": home_id, "home_name": home.get("home_name"), "scope": scope,
                                   "devices": [], "scenes": scenes}

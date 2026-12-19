@@ -1,7 +1,7 @@
 {
   "schema": 2,
-  "version": "0.6.98",
-  "build": "197",
+  "version": "0.6.99",
+  "build": "198",
   "bundle_identifier": "com.friday.home.desktop",
   "artifact_root": ".artifacts",
   "signing_identity": "-",

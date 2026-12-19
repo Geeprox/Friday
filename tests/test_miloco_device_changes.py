@@ -5,7 +5,7 @@ import asyncio
 import sys
 from contextlib import aclosing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -48,8 +48,9 @@ def _install_fixture(api, monkeypatch):
     manager.config = SimpleNamespace(server=SimpleNamespace(token="synthetic-token"))
     monkeypatch.setitem(sys.modules, "miloco.config", SimpleNamespace(get_settings=lambda: manager.config))
     manager.denied = set()
+    manager.check_denied = Mock(return_value=manager.denied)
     monkeypatch.setitem(sys.modules, "miloco.miot.filter", SimpleNamespace(
-        is_home_allowed=lambda repo, h: h == api.home, denied_camera_dids=lambda repo: manager.denied,
+        is_home_allowed=lambda repo, h: h == api.home, denied_camera_dids=manager.check_denied,
         physical_camera_did=lambda did: did.split(":ch")[0]))
     monkeypatch.setitem(sys.modules, "miloco.state.types", SimpleNamespace(MISSING=missing))
 
@@ -62,6 +63,113 @@ def _install_fixture(api, monkeypatch):
     bridge.mount(router, lambda: manager, verify)
     upstream.include_router(router, prefix="/api")
     return manager, missing, httpx.ASGITransport(app=upstream)
+
+
+@pytest.mark.asyncio
+async def test_passive_catalog_rechecks_live_membership_capabilities_and_grants(tmp_path, monkeypatch):
+    from homeplane.miloco_devices import MilocoError
+
+    api = Upstream(tmp_path)
+    manager, _, asgi = _install_fixture(api, monkeypatch)
+    manager.miot_proxy.cached_devices[api.did] = SimpleNamespace(home_id=api.home, room_id="room", model=api.model)
+    routes = []
+    mode = "live"
+
+    async def metadata(route):
+        request = httpx.Request("GET", api.settings.miloco_origin + "/api/miot/" + route,
+                                headers={"Authorization": "Bearer synthetic-token"})
+        data = (await api.serve(request)).json()["data"]
+        if route == "device_list":
+            del data[0]["room_id"]
+        return data
+
+    async def home(*, refresh):
+        assert refresh is False
+        return await metadata("home")
+
+    manager.miot_service.get_home_info = home
+    manager.miot_service.get_miot_device_list = lambda: metadata("device_list")
+
+    async def serve(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        routes.append(route)
+        if route == "catalog":
+            if mode == "removed":
+                return httpx.Response(404)
+            if mode == "rotate":
+                api.settings.miloco_config_path.write_text('{"server":{"token":"rotated"}}')
+            response = await asgi.handle_async_request(request)
+            if response.status_code == 200:
+                await response.aread()
+                assert response.headers["Cache-Control"] == "no-store"
+                assert set(response.json()["data"]) == {"scope", "revision"}
+            return response
+        if route == "features":
+            return await asgi.handle_async_request(request)
+        return httpx.Response(200, json={"code": 0, "data": await metadata(route)})
+
+    api.settings.transport = httpx.MockTransport(serve)
+    read = api.devices.display_catalog
+    first = await read()
+    assert first["devices"][0]["room_id"] == "room"
+    routes.clear()
+    assert await read() is first and routes == ["catalog"]
+    routes.clear()
+    assert await api.devices.snapshot_catalog() is first
+    assert sorted(routes) == ["device_list", "features", "home", "user_info"]
+    await api.grant(first, "prop.7.1")
+    routes.clear()
+    assert (await read())["devices"][0]["spec"]["prop.7.1"]["authorized"]
+    await api.grant(first, "prop.7.1", False)
+    assert not (await read())["devices"][0]["spec"]["prop.7.1"]["authorized"]
+    assert routes == ["catalog", "catalog"]
+
+    api.online = False
+    assert not (await read())["devices"][0]["online"]
+    manager.miot_proxy.cached_devices[api.did].room_id = "new"
+    assert (await read())["devices"][0]["room_id"] == "new"
+    manager.denied.add(api.did + ":ch2")
+    assert (await read())["devices"][0]["room_id"] is None
+    api.spec["prop.7.1"]["readable"] = False
+    assert not (await read())["devices"][0]["spec"]["prop.7.1"]["readable"]
+    api.uid = manager.miot_service.get_miot_user_info.return_value.uid = "other"
+    assert (await read())["scope"] != first["scope"]
+    mode = "removed"
+    api.online = True
+    assert (await read())["devices"][0]["online"]
+    mode = "rotate"
+    with pytest.raises(MilocoError, match="miloco_scope_changed"):
+        await read()
+    assert api.devices.display_credential is None
+
+
+@pytest.mark.asyncio
+async def test_catalog_rejects_revocation_in_flight_and_limits_room_checks(tmp_path, monkeypatch):
+    api = Upstream(tmp_path)
+    manager, _, asgi = _install_fixture(api, monkeypatch)
+    manager.miot_proxy.cached_devices = {
+        str(i): SimpleNamespace(home_id=api.home, room_id="room", model=api.model) for i in range(120)}
+    params = {"home_id": api.home, "scope": (await api.devices.catalog())["scope"], "rooms": True}
+    headers = {"Authorization": "Bearer synthetic-token"}
+
+    async def revoke():
+        manager.generation += 1
+        return []
+
+    manager.miot_service.get_home_info = AsyncMock(return_value={})
+    manager.miot_service.get_miot_device_list = revoke
+    denied = manager.check_denied
+    manager.denied.add("9:ch1")
+    async with httpx.AsyncClient(base_url=api.settings.miloco_origin, transport=asgi) as client:
+        features = "/api/miot/friday/device/features"
+        rooms = (await client.get(features, params=params, headers=headers)).json()["data"]["rooms"]
+        assert len(rooms) == 119 and "9" not in rooms and denied.call_count == 2
+        denied.side_effect = [set(), {"5"}]
+        assert (await client.get(features, params=params, headers=headers)).status_code == 409
+        denied.side_effect = None
+        route = "/api/miot/friday/device/catalog"
+        assert (await client.get(route, params=params)).status_code == 401
+        assert (await client.get(route, headers=headers, params=params)).status_code == 409
 
 
 @pytest.mark.asyncio

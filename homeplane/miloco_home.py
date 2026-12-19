@@ -527,7 +527,10 @@ class MilocoHome(SourceContextProvider):
             try:
                 if self.url != self.service.settings.miloco_origin:
                     raise ValueError("miloco_scope_changed")
-                catalog = await getattr(self.service, "snapshot_catalog", self.service.catalog)()
+                read = getattr(self.service, "snapshot_catalog", self.service.catalog)
+                if display and warm and reuse:
+                    read = getattr(self.service, "display_catalog", read)
+                catalog = await read()
                 home_id, realm = catalog.get("home_id"), catalog.get("scope")
                 devices = catalog["devices"]
                 if devices and (not home_id or not realm):

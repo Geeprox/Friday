@@ -15,6 +15,7 @@ from uuid import uuid4
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
+from pydantic_core import to_json
 
 _packet = ContextVar("friday_local_event_packet", default=None)
 
@@ -627,9 +628,8 @@ def mount(router, get_manager, verify_token):
 
     auth = [Depends(authenticated)]
 
-    def event_allowed(mgr, did):
+    def event_allowed(denied, did):
         # 原始设备事件只有 DID。多镜头相机整机上报时无法证明事件来自哪路镜头。
-        denied = denied_camera_dids(mgr.kv_repo)
         return (did not in denied and physical_camera_did(did) not in denied and
                 not any(physical_camera_did(item) == did for item in denied))
 
@@ -639,26 +639,45 @@ def mount(router, get_manager, verify_token):
         return StreamingResponse(
             _stream(mgr, scope, home_id, permitted, lambda: authenticated(request), MISSING,
                     reports=reports, local_events=local_events, event_session=event_session,
-                    device_allowed=lambda did: event_allowed(mgr, did)),
+                    device_allowed=lambda did: event_allowed(denied_camera_dids(mgr.kv_repo), did)),
             media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Friday-Property-Reads": "1"},
         )
 
-    @router.get("/friday/device/features", dependencies=auth)
-    async def features(request: Request, home_id: str, scope: str, rooms: bool = False):
-        mgr, permitted = await selected(request, home_id, scope)
-        data = {"scope": scope, "query_ids": True, "property_reads": 1}
+    def capabilities(mgr, permitted, home_id, scope, rooms):
+        data = {"scope": scope, "query_ids": True, "property_reads": 1, "catalog_revision": 1}
         if rooms:
+            # 同一次同步遍历共用停用清单，结束前复核。不跨请求或事件保留。
+            denied = set(denied_camera_dids(mgr.kv_repo))
             # 官方列表只公开房间名。基于当前同一家庭的代理缓存补充事件所用的稳定标识。
             data["rooms"] = {
                 did: {"model": device.model, "room_id": device.room_id}
                 for did, device in mgr.miot_proxy.cached_devices.items()
-                if device.home_id == home_id and event_allowed(mgr, did)
+                if device.home_id == home_id and event_allowed(denied, did)
                 and isinstance(getattr(device, "room_id", None), str) and device.room_id
                 and isinstance(getattr(device, "model", None), str)
             }
-            if not permitted():
+            if denied != denied_camera_dids(mgr.kv_repo):
                 raise HTTPException(409, "miloco_scope_changed")
-        return {"code": 0, "data": data}
+        if not permitted():
+            raise HTTPException(409, "miloco_scope_changed")
+        return data
+
+    @router.get("/friday/device/features", dependencies=auth)
+    async def features(request: Request, home_id: str, scope: str, rooms: bool = False):
+        mgr, permitted = await selected(request, home_id, scope)
+        return {"code": 0, "data": capabilities(mgr, permitted, home_id, scope, rooms)}
+
+    @router.get("/friday/device/catalog", dependencies=auth)
+    async def catalog(request: Request, home_id: str, scope: str, rooms: bool = False):
+        """只返回当前授权目录的内容指纹。使用与官方只读接口相同的过滤和序列化。"""
+        mgr, permitted = await selected(request, home_id, scope)
+        home = await mgr.miot_service.get_home_info(refresh=False)
+        roster = await mgr.miot_service.get_miot_device_list()
+        features = capabilities(mgr, permitted, home_id, scope, rooms)
+        revision = hashlib.sha256(to_json([home, roster, features])).hexdigest()
+        authenticated(request)
+        return JSONResponse({"code": 0, "data": {"scope": scope, "revision": revision}},
+                            headers={"Cache-Control": "no-store"})
 
     @router.get("/friday/device/routes", dependencies=auth)
     async def routes(request: Request, home_id: str, scope: str, did: str):
@@ -752,7 +771,7 @@ def mount(router, get_manager, verify_token):
         if full is None or full.urn != device.urn:
             raise HTTPException(503, "miloco_spec_unavailable")
         rows = _event_rows(full)
-        allowed = event_allowed(mgr, did)
+        allowed = event_allowed(denied_camera_dids(mgr.kv_repo), did)
         available = allowed and _gateway(mgr.miot_proxy, did) is not None
         if available:
             for row in rows:
