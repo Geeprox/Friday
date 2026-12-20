@@ -558,20 +558,23 @@ class CoreRuleRuntime:
         self.seen_ingress += len(events)
         if any(e.kind == "observation-gap" for e in events):
             self._discard_live_work("observation_gap_no_replay")
-        records = [r for r in self.manager.records() if r.enabled]
+        # 普通遥测仍入账，但无需逐帧读取规则或重新计算日历。待执行动作仍及时复核。
+        targets = None
         for event in events:
-            if (
-                self._live_trigger(event)
-                and event.payload.get("trigger_eligible") is True
-                and any(not isinstance(r.rule.trigger, CLOCK_TRIGGERS)
-                        and r.rule.trigger.entity == event.payload.get("entity_id") for r in records)
-            ):
+            if not self._live_trigger(event) or event.payload.get("trigger_eligible") is not True:
+                continue
+            if targets is None:
+                targets = {r.rule.trigger.entity for r in self.manager.records()
+                           if r.enabled and not isinstance(r.rule.trigger, CLOCK_TRIGGERS)}
+            entity = event.payload.get("entity_id")
+            if isinstance(entity, str) and entity in targets:
                 if len(self.queue) >= 32:
                     self._recover_live_gap("live_event_queue_overflow_no_replay")
                     break
                 self.queue.append((adapter, event))
         self.start()
-        self.wake.set()
+        if self.queue or self.pending:
+            self.wake.set()
 
     def _reserve_run_receipt(self, now):
         db = self.store.connection

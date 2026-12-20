@@ -1103,3 +1103,29 @@ async def test_buffered_transition_from_before_mode_window_cannot_act(tmp_path):
     assert calls == [] and not runtime.pending
     assert runtime.status()["runs"][0]["code"] == "event_precedes_current_mode_window"
     await cleanup(core, owner, runtime)
+
+
+@pytest.mark.asyncio
+async def test_telemetry_keeps_ingress_without_waking_calendar_or_reading_rules(tmp_path, monkeypatch):
+    core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
+    try:
+        await enable(manager, await proposal(core, manager))
+        transition = event(core)
+        report = transition.model_copy(update={"kind": "source-report", "payload": {"trigger_eligible": False}})
+        runtime.wake.clear()
+        count = runtime.seen_ingress
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "records", lambda: pytest.fail("普通上报不应加载规则"))
+            runtime.enqueue(core.adapter, [report] * 100)
+            assert not runtime.wake.is_set() and runtime.seen_ingress == count + 100
+            runtime.pending["test"] = object()
+            runtime.enqueue(core.adapter, [report])
+            assert runtime.wake.is_set()
+            runtime.pending.clear()
+        runtime.wake.clear()
+        runtime.enqueue(core.adapter, [report, transition])
+        assert runtime.queue == [(core.adapter, transition)] and runtime.wake.is_set()
+        runtime.enqueue(core.adapter, [report.model_copy(update={"kind": "observation-gap"})])
+        assert not runtime.queue and not calls
+    finally:
+        await cleanup(core, owner, runtime)

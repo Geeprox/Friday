@@ -212,3 +212,50 @@ def test_events_persist_across_core_restart(tmp_path):
     core = HomeCore(Simulator(), store)
     assert first_event in {e.event_id for e in asyncio.run(core.snapshot()).events}
     store.close()
+
+
+@pytest.mark.parametrize("limit", [0, 2, -1])
+def test_trace_retention_uses_insertion_order_after_expiration_and_protects_pending(tmp_path, limit):
+    now = datetime.now(UTC)
+    store = TraceStore(tmp_path / 'retention.sqlite', max_rows=limit, wall_now=lambda: now)
+    db = store.connection
+    try:
+        # 过期行位于中间，后写入的上报时间更早，发送中和已接收的动作占用原有位置。
+        with db:
+            for key, days, status in (("a", 9, "sent"), ("b", 0, "done"), ("c", 9, "done"),
+                                      ("d", 2, "done"), ("e", 3, "accepted"), ("f", 5, "done")):
+                stamp = (now - timedelta(days=days)).isoformat()
+                db.execute("INSERT INTO events VALUES (?,?,?)", (key, stamp, "{}"))
+                db.execute("INSERT INTO traces VALUES (?,?,?,?)", (key, key, stamp, "{}"))
+                db.execute("INSERT INTO light_actions VALUES (?,?,?,?,?)", (key, key, stamp, status, "{}"))
+        store.append_events([])
+        store.prune()
+        expected = {0: "", 2: "ef", -1: "bdef"}[limit]
+        for table in ("events", "traces", "light_actions"):
+            ids = "".join(row[0] for row in db.execute(f"SELECT id FROM {table} ORDER BY rowid"))
+            assert ids == (expected if table != "light_actions" else {0: "ae", 2: "aef", -1: "abdef"}[limit])
+    finally:
+        store.close()
+
+
+def test_event_batch_and_retention_are_one_commit(tmp_path):
+    from homeplane.contracts import Event
+
+    store = TraceStore(tmp_path / 'batch.sqlite', max_rows=1)
+    now = datetime.now(UTC)
+    sample = Event(source="miloco", kind="source-report", boot_id="mock", wall_time=now,
+                   correlation_id="mock", monotonic_time=1, payload={})
+    second = sample.model_copy(update={"event_id": "second"})
+    db = store.connection
+    try:
+        store.append_events([sample])
+        db.execute("CREATE TRIGGER fail_trim BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'trim'); END")
+        import sqlite3
+        with pytest.raises(sqlite3.IntegrityError, match="trim"):
+            store.append_events([second])
+        assert db.execute("SELECT id FROM events").fetchall() == [(sample.event_id,)]
+        db.execute("DROP TRIGGER fail_trim")
+        store.append_events([second, sample])
+        assert db.execute("SELECT id FROM events").fetchall() == [("second",)]
+    finally:
+        store.close()

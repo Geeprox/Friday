@@ -250,10 +250,7 @@ class RuleManager:
                 "INSERT INTO events VALUES (?,?,?)",
                 (event.event_id, event.wall_time.isoformat(), event.model_dump_json()),
             )
-            self.store.connection.execute(
-                "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY rowid DESC LIMIT ?)",
-                (self.store.max_rows,),
-            )
+            self.store.trim_events()
 
     def _stage(self, deployment, status, code, **changes):
         history = [*deployment.history, {"status": status, "code": code, "at": datetime.now(UTC).isoformat()}]

@@ -347,16 +347,17 @@ class HomeExperience:
         camera_sessions = {}
         capture_enabled = getattr(self.embodied, "capture_enabled", True)
         status = getattr(self.embodied, "coverage_status", None) or getattr(self.embodied, "status", None)
-        if not automation and callable(status) and self.embodied.cameras():
-            try:
-                # 被动展示的感知标签超时后保留未知。编辑能力目录无需读取镜头运行状态。
-                async with asyncio.timeout(0.4 if live else None):
-                    report = await status()
-                camera_sessions = {r["camera"]: "recovering" if r.get("recognition") == "recovering"
-                                   else r.get("state", "unknown") for r in report.get("camera_sessions", [])}
-                capture_enabled = report.get("capture_enabled", True)
-            except (OSError, ValueError, KeyError):
-                pass
+        with slow_stage("home.coverage"):
+            if not automation and callable(status) and self.embodied.cameras():
+                try:
+                    # 被动展示的感知标签超时后保留未知。编辑能力目录无需读取镜头运行状态。
+                    async with asyncio.timeout(0.4 if live else None):
+                        report = await status()
+                    camera_sessions = {r["camera"]: "recovering" if r.get("recognition") == "recovering"
+                                       else r.get("state", "unknown") for r in report.get("camera_sessions", [])}
+                    capture_enabled = report.get("capture_enabled", True)
+                except (OSError, ValueError, KeyError):
+                    pass
         if self.core.adapter is not adapter:
             raise ValueError("miloco_scope_changed")
         if live:

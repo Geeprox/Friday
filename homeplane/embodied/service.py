@@ -124,14 +124,17 @@ class EmbodiedService:
         key = (PRIVATE / "viewer-key").read_text().strip()
         return f"http://127.0.0.1:{int(config['viewer_port'])}" + path + "?" + urlencode(dict(k=key, **query))
 
+    async def _worker_request(self, path, body, timeout, *, identity=False):
+        # 端口可能在两次读取间变化。地址和来源必须来自同一份本机配置。
+        url = httpx.URL(self._url(path))
+        headers = {"Origin": f"http://{url.netloc.decode('ascii')}"}
+        if identity:
+            headers["X-Friday-Worker"] = (PRIVATE / "control-key").read_text().strip()
+        return await self.client.request(
+            "GET" if body is None else "POST", url, json=body, headers=headers, timeout=timeout)
+
     async def request(self, path, body=None, *, timeout=5):
-        response = await self.client.request(
-            "GET" if body is None else "POST",
-            self._url(path),
-            json=body,
-            headers={"Origin": f"http://127.0.0.1:{int(configuration()['viewer_port'])}"},
-            timeout=timeout,
-        )
+        response = await self._worker_request(path, body, timeout)
         if response.status_code >= 400:
             if path == '/api/game' and response.status_code == 409:
                 try:
@@ -637,10 +640,7 @@ class EmbodiedService:
         if not self.process or self.process.returncode is not None:
             raise ValueError("identity_not_running")
         try:
-            response = await self.client.request(
-                "GET" if body is None else "POST", self._url(path), json=body,
-                headers={"Origin": f"http://127.0.0.1:{int(configuration()['viewer_port'])}",
-                         "X-Friday-Worker": (PRIVATE / "control-key").read_text().strip()}, timeout=8)
+            response = await self._worker_request(path, body, 8, identity=True)
             if response.status_code != 200:
                 raise ValueError(response.json().get("detail", "identity_enrollment_unavailable"))
             return response.json()

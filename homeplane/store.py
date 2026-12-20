@@ -63,15 +63,28 @@ class TraceStore:
         self.max_rows, self.retention_days = max_rows, retention_days
         self.prune()
 
+    def _trim(self, table, *, eligible=""):
+        # 表名和条件均为内部常量。按写入顺序保留最近的行，不能假设时间有序或行号连续。
+        if self.max_rows >= 0:
+            self.connection.execute(
+                f"DELETE FROM {table} WHERE {eligible}rowid <= "
+                f"(SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)", (self.max_rows,))
+
+    def trim_events(self):
+        self._trim("events")
+
     def prune(self):
-        cutoff = (self.wall_now() - timedelta(days=self.retention_days)).isoformat()
         with self.connection:
-            self.connection.execute("DELETE FROM traces WHERE created < ?", (cutoff,))
-            self.connection.execute("DELETE FROM light_actions WHERE created < ? AND status NOT IN ('sent','accepted')", (cutoff,))
-            self.connection.execute("DELETE FROM events WHERE created < ?", (cutoff,))
-            self.connection.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY rowid DESC LIMIT ?)", (self.max_rows,))
-            self.connection.execute("DELETE FROM traces WHERE id NOT IN (SELECT id FROM traces ORDER BY rowid DESC LIMIT ?)", (self.max_rows,))
-            self.connection.execute("DELETE FROM light_actions WHERE status NOT IN ('sent','accepted') AND id NOT IN (SELECT id FROM light_actions ORDER BY rowid DESC LIMIT ?)", (self.max_rows,))
+            self._prune()
+
+    def _prune(self):
+        cutoff = (self.wall_now() - timedelta(days=self.retention_days)).isoformat()
+        self.connection.execute("DELETE FROM events WHERE created < ?", (cutoff,))
+        self.connection.execute("DELETE FROM traces WHERE created < ?", (cutoff,))
+        self.connection.execute("DELETE FROM light_actions WHERE created < ? AND status NOT IN ('sent','accepted')", (cutoff,))
+        self.trim_events()
+        self._trim("traces")
+        self._trim("light_actions", eligible="status NOT IN ('sent','accepted') AND ")
 
     def light_action(self, action_id=None, *, key=None):
         self.prune()
@@ -135,7 +148,7 @@ class TraceStore:
                 self.connection.execute("INSERT OR IGNORE INTO events VALUES (?,?,?)", (
                     event.event_id, event.wall_time.astimezone(UTC).isoformat(), body,
                 ))
-        self.prune()
+            self._prune()
 
     def recent_events(self, *, simulated: bool):
         self.prune()

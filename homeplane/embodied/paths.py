@@ -41,13 +41,13 @@ def configuration():
     if path.is_symlink() or path.stat().st_mode & 0o077:
         raise ValueError("invalid_config")
     # 每次都核对路径、权限和当前文件内容。即使原地等长改写，也不能复用旧状态。
-    raw = path.read_text()
+    raw = path.read_bytes()
     state = _read_context.get()
     same_reader = (state is not None and state.get("thread") == threading.get_ident()
                    and state.get("owner") is asyncio.current_task())
     if same_reader and state.get("raw") == raw:
         return state["value"]
-    value = json.loads(raw)
+    value = json.loads(raw.decode("utf-8"))
     if value.get("version") != 1 or not 1 <= len(value.get("cameras", [])) <= 8:
         raise ValueError("invalid_config")
     if same_reader:

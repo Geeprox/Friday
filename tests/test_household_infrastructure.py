@@ -188,3 +188,68 @@ async def test_fresh_install_requires_explicit_recognition_enable(tmp_path):
     await owner.reconcile()
     assert owner.report()['policy']['enabled'] is False
     worker.ensure_background.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_reads_current_port_once_per_request_and_rechecks_new_files(tmp_path, monkeypatch):
+    import json
+    import httpx
+    from homeplane.embodied import paths
+    from homeplane.embodied import service as services
+
+    monkeypatch.setattr(paths, "PRIVATE", tmp_path)
+    monkeypatch.setattr(services, "PRIVATE", tmp_path)
+    config = tmp_path / "config.json"
+    monkeypatch.setattr(services, "PYTHON", config)
+    monkeypatch.setattr(services, "VISION", config)
+    (tmp_path / "viewer-key").write_text("test")
+    (tmp_path / "control-key").write_text("identity-test")
+
+    def write(port):
+        config.write_text(json.dumps(dict(version=1, viewer_port=port, enabled=True, cameras=[{"id": "mock"}])))
+        config.chmod(0o600)
+
+    write(8231)
+    requests = []
+
+    def receive(request):
+        requests.append((request.url.port, request.headers["Origin"], request.headers.get("X-Friday-Worker")))
+        return httpx.Response(200, json={})
+
+    worker = services.EmbodiedService()
+    await worker.client.aclose()
+    worker.client = httpx.AsyncClient(transport=httpx.MockTransport(receive))
+    worker.process = SimpleNamespace(returncode=None)
+    owner = HouseholdInfrastructure(worker, tmp_path / "policy.json", admitted=lambda: True)
+    owner.policy = ServicePolicy(enabled=True)
+    worker.capture_enabled = True
+    decoded = []
+    loads = json.loads
+
+    def track(raw, *args, **kwargs):
+        if isinstance(raw, str) and "viewer_port" in raw:
+            decoded.append(raw)
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", track)
+    try:
+        await owner.reconcile()
+        assert len(decoded) == 1 and paths._read_context.get() is None
+
+        async def prepare():
+            write(8232)
+
+        owner.prepare = prepare
+        await owner.reconcile()
+        assert len(decoded) == 3 and paths._read_context.get() is None
+        write(8233)
+        await worker._identity_request("/api/internal/identity")
+        assert len(decoded) == 4
+        assert requests == [(8231, "http://127.0.0.1:8231", None), (8232, "http://127.0.0.1:8232", None),
+                            (8233, "http://127.0.0.1:8233", "identity-test")]
+        config.chmod(0o644)
+        await owner.reconcile()
+        assert len(requests) == 3
+    finally:
+        worker.process = None
+        await worker.client.aclose()

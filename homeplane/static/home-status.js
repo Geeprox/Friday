@@ -220,6 +220,28 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
  }
  attention.append(add(h('div',null,{class:'home-aside-heading'}),attentionTitle,count),items);
  root.append(section,attention);
+ let resourceExpiry=null;
+ function drawResources(sample){
+  clearTimeout(resourceExpiry);
+  const age=sample?Date.now()-Date.parse(sample.sampled_at):NaN;
+  const validFor=Math.min(15,sample?.valid_for_seconds||0)*1000;
+  const fresh=sample?.available&&Number.isFinite(age)&&age>=-2000&&age<validFor;
+  const cpu=fresh&&Number.isFinite(sample.cpu_percent)?sample.cpu_percent:null;
+  const used=fresh&&Number.isFinite(sample.memory_used_bytes)?sample.memory_used_bytes:null,total=fresh&&Number.isFinite(sample.memory_total_bytes)?sample.memory_total_bytes:null;
+  const gib=1073741824;
+  const readings=[[cpu==null?'—':cpu.toFixed(0)+'%',cpu],[used==null||!total?'—':(used/gib).toFixed(1)+' / '+(total/gib).toFixed(0)+' GB',used==null||!total?null:used/total*100]];
+  readings.forEach(([text,ratio],index)=>{
+   const {value,meter}=meters[index];
+   if(value.textContent!==text)value.textContent=text;
+   meter.hidden=ratio==null;
+   if(ratio!=null){
+    const measured=String(Math.max(0,Math.min(100,ratio)));
+    if(meter.getAttribute('value')!==measured)meter.setAttribute('value',measured);
+   }
+  });
+  // 按采样时间到期，迟到的服务状态不能为旧读数续时。
+  if(fresh)resourceExpiry=setTimeout(()=>drawResources(null),validFor-Math.max(0,age));
+ }
  function draw(report,pending=false){
   const summary=homeServiceSummary({...report,simulated});
   if(status.textContent!==summary.label)status.textContent=summary.label;
@@ -239,21 +261,6 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
     control?.setAttribute('aria-label','查看'+label+'，'+row.text);
    }
   }
-  const sample=report?.resources,age=sample?Date.now()-Date.parse(sample.sampled_at):NaN;
-  const fresh=sample?.available&&Number.isFinite(age)&&age>=-2000&&age<=Math.min(15,sample.valid_for_seconds||0)*1000;
-  const cpu=fresh&&Number.isFinite(sample.cpu_percent)?sample.cpu_percent:null;
-  const used=fresh&&Number.isFinite(sample.memory_used_bytes)?sample.memory_used_bytes:null,total=fresh&&Number.isFinite(sample.memory_total_bytes)?sample.memory_total_bytes:null;
-  const gib=1073741824;
-  const readings=[[cpu==null?'—':cpu.toFixed(0)+'%',cpu],[used==null||!total?'—':(used/gib).toFixed(1)+' / '+(total/gib).toFixed(0)+' GB',used==null||!total?null:used/total*100]];
-  readings.forEach(([text,ratio],index)=>{
-   const {value,meter}=meters[index];
-   if(value.textContent!==text)value.textContent=text;
-   meter.hidden=ratio==null;
-   if(ratio!=null){
-    const measured=String(Math.max(0,Math.min(100,ratio)));
-    if(meter.getAttribute('value')!==measured)meter.setAttribute('value',measured);
-   }
-  });
   latency.hidden=!camera.latency;
   if(camera.latency){
    const {ms,slow,multiple}=camera.latency;
@@ -272,30 +279,35 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
   if(!alive||busy||(!force&&document.hidden))return;busy=true;controller=new AbortController();
   const timeout=setTimeout(()=>controller?.abort(),7000);
   try{
-   const paths={worker:'/api/embodied/status?home=true',rules:'/api/rules/core/runtime',resources:'/api/home/resources',events:'/api/embodied/safety/events',proposals:'/api/home-flow/task-proposals'};
+   const paths={worker:'/api/embodied/status?home=true',rules:'/api/rules/core/runtime',events:'/api/embodied/safety/events',proposals:'/api/home-flow/task-proposals'};
    const report={};
-   async function read(key,path){
-    try{report[key]=await api(path,undefined,{signal:controller.signal});}
-    catch{report[key]=null;}
+   async function read(path){
+    try{return await api(path,undefined,{signal:controller.signal});}
+    catch{return null;}
    }
-   // 智能服务的握手可以晚到，不能推迟本机读数或延长这些读数的有效期。
-   const agent=read('arl','/api/settings/arl/status');
-   await Promise.all(Object.entries(paths).map(([key,path])=>read(key,path)));
-   if(!alive)return;
-   const waiting=!Object.hasOwn(report,'arl');
-   draw(report);
-   clearTimeout(expiry);expiry=setTimeout(()=>{if(alive)draw(null);},16000);
-   if(waiting){
-    await agent;
+   // 三组独立提交。已返回的本机读数和服务状态都不等待另一组。
+   const metrics=read('/api/home/resources').then(sample=>{
+    if(alive)drawResources(controller.signal.aborted?null:sample);
+   });
+   const services=Promise.all(Object.entries(paths).map(async([key,path])=>{
+    report[key]=await read(path);
+   })).then(()=>{
+    if(!alive)return;
+    draw(report);
+    clearTimeout(expiry);expiry=setTimeout(()=>{if(alive)draw(null);},16000);
+   });
+   const agent=read('/api/settings/arl/status').then(value=>{
+    report.arl=value;
     if(alive&&latest===report)draw(report);
-   }
+   });
+   await Promise.all([metrics,services,agent]);
   }finally{clearTimeout(timeout);busy=false;}
  }
  const visibility=()=>{if(!document.hidden)void refresh();};
  document.addEventListener('visibilitychange',visibility);
- draw(null,true);void refresh(true);timer=setInterval(()=>void refresh(),10000);
+ drawResources(null);draw(null,true);void refresh(true);timer=setInterval(()=>void refresh(),10000);
  return{refresh:()=>refresh(true),update(next){
   currentDevices=next;
   if(alive&&latest)updateNotices(latest,false);
- },dispose(){alive=false;latest=null;controller?.abort();document.removeEventListener('visibilitychange',visibility);clearInterval(timer);clearTimeout(expiry);section.remove();attention.remove();}};
+ },dispose(){alive=false;latest=null;controller?.abort();document.removeEventListener('visibilitychange',visibility);clearInterval(timer);clearTimeout(expiry);clearTimeout(resourceExpiry);section.remove();attention.remove();}};
 }

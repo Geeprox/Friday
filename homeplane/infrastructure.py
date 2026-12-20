@@ -16,7 +16,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .runtime_log import observe
+from .embodied.paths import reading_configuration
+from .runtime_log import observe, slow_stage
 
 
 class ServicePolicy(BaseModel):
@@ -149,14 +150,16 @@ class HouseholdInfrastructure:
                 if not self.policy.enabled or not self.policy.recognition:
                     await self.service.stop()
                     return
-                if time.monotonic() < self.retry_at or not self.service.configured():
-                    return
-                if self.prepare is not None:
-                    await self.prepare()
-                await self.service.ensure_background(interaction=self.policy.interaction,
-                    open_privacy=False)
+                with reading_configuration(), slow_stage("infrastructure.worker"):
+                    if time.monotonic() < self.retry_at or not self.service.configured():
+                        return
+                    if self.prepare is not None:
+                        await self.prepare()
+                    await self.service.ensure_background(interaction=self.policy.interaction,
+                        open_privacy=False)
                 if self.people is not None:
-                    await self.service.sync_people(self.people.identity_people())
+                    with slow_stage("infrastructure.people"):
+                        await self.service.sync_people(self.people.identity_people())
                 self.failure, self.failures, self.retry_at = None, 0, 0
                 self.advice_incident = None
                 self.advice_state = None

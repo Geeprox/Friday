@@ -21,7 +21,11 @@ function mount({hidden=false,read=null}={}){
  vm.runInContext('globalThis.homeOwner=(function(){'+source+';return mountHomeStatus(homeRoot,{api:homeApi,go(){}});})()',context);
  return {root:f.root,calls,timers,intervals,owner:context.homeOwner,
   show(value){document.hidden=!value;document.dispatchEvent(new Event('visibilitychange'));},cpu(value){cpu=value;},
-  expire(){const [id,item]=[...timers].find(([,row])=>row.delay===16000);timers.delete(id);item.fn();},
+  expireMetrics(){
+   const [id,item]=[...timers].find(([,row])=>row.delay>7000&&row.delay<=15000);
+   timers.delete(id);item.fn();
+  },
+  expire(){this.expireMetrics();const [id,item]=[...timers].find(([,row])=>row.delay===16000);timers.delete(id);item.fn();},
   poll(){for(const fn of intervals.values())fn();}};
 }
 
@@ -67,5 +71,32 @@ test('device notices follow events while the optional agent is slow and expire i
   f.owner.update([device]);release();await settle();
   assert.doesNotMatch(f.root.textContent,/14%|模拟灯暂时不可用/);
   assert.equal(f.calls.length,6);
+ }finally{f.owner.dispose();}
+});
+
+test('感知或提醒慢时先显示资源，迟到的响应不能延长已过期的读数',async()=>{
+ for(const slow of ['/api/embodied/status?home=true','/api/embodied/safety/events']){
+  let resume;
+  const f=mount({read:path=>path===slow?new Promise(resolve=>{resume=resolve;}):null});
+  try{
+   await settle();assert.match(f.root.textContent,/14%/);
+   f.expireMetrics();assert.doesNotMatch(f.root.textContent,/14%/);
+   resume();await settle();
+   assert.doesNotMatch(f.root.textContent,/14%/);
+   assert.match(f.root.textContent,/运行中/);
+  }finally{f.owner.dispose();}
+  assert.equal(f.timers.size,0);
+ }
+});
+
+test('资源请求挂起时自动任务和提醒仍可见',async()=>{
+ let resume;
+ const f=mount({read:path=>path==='/api/home/resources'?new Promise(resolve=>{resume=resolve;}):null});
+ try{
+  await settle();
+  assert.match(f.root.textContent,/运行中/);
+  assert.match(f.root.textContent,/暂无需要你处理的事项/);
+  assert.doesNotMatch(f.root.textContent,/14%/);
+  resume();await settle();assert.match(f.root.textContent,/14%/);
  }finally{f.owner.dispose();}
 });
