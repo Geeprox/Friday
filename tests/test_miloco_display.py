@@ -1192,3 +1192,102 @@ async def test_notice_between_two_device_replies_preserves_only_matching_state(h
         assert state.value == "off"
         assert report[1] <= state.as_of <= snapshot.generated_at
         assert state.valid_until == report[1] + timedelta(seconds=30)
+
+
+@pytest.mark.asyncio
+async def test_delivery_rechecks_projected_samples_without_reloading(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from homeplane import home_experience
+
+    monkeypatch.setattr('homeplane.embodied.paths.configuration', lambda: {'cameras': []})
+    h = Household(tmp_path, ['light', 'switch', 'sensor'])
+    owner = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []),
+                          None, SimpleNamespace()).home_owner
+    try:
+        await h.grants()
+        await h.start_stream()
+        display = h.adapter.display
+        display.retry_after = time.monotonic() + 60
+        await owner.display_bytes(passive=True)
+        h.adapter._reports.clear()
+        display.samples.clear()
+        display.projections.clear()
+        h.push('sensor', 'prop.7.1', 27, age=20)
+        h.push('light', 'prop.7.1', True, age=20)
+        h.push('switch', 'prop.7.1', True)
+        deliver = await owner._encode_overview(passive=True, frames=True)
+        original = json.loads(deliver(None, False))
+        token = original['display_token']
+        old = next(r for d in original['devices'] for r in d['readings'] if r['available'] and r['value'] == 27)
+        # 迟到的送达不能拿同属性较新的样本来延长旧值，且不得重读目录。
+        h.push('sensor', 'prop.7.1', 28)
+        h.calls.clear()
+        with monkeypatch.context() as m:
+            m.setattr(home_experience, 'datetime', SimpleNamespace(
+                now=lambda tz: datetime.now(tz) + timedelta(seconds=15)))
+            delayed = json.loads(deliver(token, False))
+            full = json.loads(deliver(None, False))
+        assert not h.calls and delayed['display_base'] == token
+        assert delayed['display_token'] != token and delayed['display_token'] == full['display_token']
+        assert len(delayed['changed']) == 2
+        missing = next(r for d in delayed['changed'] for r in d['readings'] if r['id'] == old['id'])
+        assert not missing['available'] and missing['value'] is None
+        controls = [c for d in full['devices'] for c in d['controls']]
+        assert any(c['pending'] and not c['available'] and not c['attributes'] and c['value'] is None
+                   for c in controls if c.get('pending'))
+        assert any(c['available'] and c['value'] == 'on' for c in controls)
+        latest = json.loads(await owner.display_bytes(passive=True, known=delayed['display_token']))
+        assert any(r['available'] and r['value'] == 28 for d in latest['changed'] for r in d['readings'])
+        display.clear()
+        with pytest.raises(ValueError, match="miloco_scope_changed"):
+            deliver(token, False)
+    finally:
+        await owner.close()
+        await h.adapter.close()
+        h.core.store.close()
+
+
+@pytest.mark.asyncio
+async def test_catalog_reuse_checks_new_reports_and_rebinds_changed_room(household, monkeypatch):
+    from copy import deepcopy
+    from homeplane import miloco_home
+
+    h = household
+    await h.grants()
+    await h.start_stream()
+    home = h.adapter
+    catalog = await h.devices.display_catalog()
+    home.display.retry_after = time.monotonic() + 60
+
+    async def current():
+        return catalog
+
+    monkeypatch.setattr(h.devices, 'display_catalog', current)
+    await home.display_snapshot(reuse=True)
+    checks = []
+    revision = miloco_home._spec_revision
+
+    def checked(spec):
+        checks.append(spec)
+        return revision(spec)
+
+    monkeypatch.setattr(miloco_home, '_spec_revision', checked)
+    await home.display_snapshot(reuse=True)
+    assert not checks
+    h.push('light', 'prop.7.1', True)
+    h.push('light', 'prop.7.1', False)
+    key = 'light', 'prop.7.1'
+    assert home._unchecked_reports == {key}
+    await home.display_snapshot(reuse=True)
+    assert not home._unchecked_reports and home._reports[key][0] is False
+    assert checks
+    checks.clear()
+    await home.display_snapshot(reuse=True)
+    assert not checks
+    catalog = deepcopy(catalog)
+    next(d for d in catalog['devices'] if d['did'] == 'light')['room_id'] = 'another'
+    await home.display_snapshot(reuse=True)
+    assert key not in home._reports and ('switch', 'prop.7.1') in home._reports
+    h.push('light', 'prop.7.1', True)
+    home._disconnect_stream()
+    assert not home._unchecked_reports and not home._reports

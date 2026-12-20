@@ -26,6 +26,7 @@ class DisplayProjection:
     """只保留当前设备这一版。失效时同时释放卡片和编码结果。"""
     key: tuple
     result: tuple
+    samples: DisplaySamples
     card: object | None = None
 
 
@@ -37,10 +38,31 @@ class Sample:
     wall_time: datetime
     notice: tuple | None = None
 
+    @property
+    def origin(self):
+        return self.notice[1] if self.notice else self.wall_time
+
     def fresh(self, now, wall, interval=MAX_AGE):
         # 单调时钟在休眠期间可能停走。两种时钟都必须支持本次展示。
-        origin = self.notice[1] if self.notice else self.wall_time
-        return 0 <= now - self.received < interval and 0 <= (wall - origin).total_seconds() < interval
+        return 0 <= now - self.received < interval and 0 <= (wall - self.origin).total_seconds() < interval
+
+
+class DisplaySamples:
+    """同一份投影的样本共享一段有效期。只有越界时才逐项检查。"""
+
+    def __init__(self, samples):
+        self.samples = samples
+        if samples:
+            ticks = [s.received for s in samples.values()]
+            clocks = [s.origin for s in samples.values()]
+            self.start, self.end = max(ticks), min(ticks) + MAX_AGE
+            self.earliest, self.latest = min(clocks), max(clocks)
+
+    def expired(self, now, wall):
+        if not self.samples or (self.start <= now < self.end and self.latest <= wall
+                                and (wall - self.earliest).total_seconds() < MAX_AGE):
+            return ()
+        return [iid for iid, sample in self.samples.items() if not sample.fresh(now, wall)]
 
 
 # 一个设备可以按区域重复上报几十组状态和持续时间。总览按语义选择，

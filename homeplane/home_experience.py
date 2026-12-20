@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -25,7 +26,8 @@ from .recordings import Recordings
 from .shared_reads import SharedReads
 from .preview_request import prepare_for_viewer
 from . import home_presentation
-from .runtime_log import stage_span
+from .runtime_log import stage_span, slow_stage
+from .miloco_display import DisplaySamples
 
 HOME_NAME = '我的家'
 DISPLAY_HISTORY = 8
@@ -109,10 +111,33 @@ class _DisplayCard:
     """输入读数随设备投影一起失效。授权、按键、待更新状态另行比较。"""
     key: tuple
     row: dict
+    samples: DisplaySamples
+    spec: dict
     rendered: dict | None = None
     encoded: tuple | None = None
 
-    def encode(self, device):
+    def at_delivery(self, device, now, wall):
+        # 投影完成到共享读者取件间可能跨过有效期。只依据本帧的样本，不把新事件套在旧值上。
+        expired = self.samples.expired(now, wall)
+        if not expired:
+            return device
+        from .miloco_household import control_input
+
+        stale = {device["id"] + ":" + iid for iid in expired}
+        services = {device["id"] + ":service." + iid.split(".")[1] for iid in expired
+                    if control_input(iid, self.spec[iid])}
+        readings = [dict(row, available=False, value=None, transport="unknown")
+                    if row["id"] in stale else row for row in device["readings"]]
+        controls = [dict(row, available=False, pending=True, value=None, attributes={}, quality="unknown")
+                    if row["id"] in services else row for row in device["controls"]]
+        available = device["available"]
+        if (available and device["kind"] != "trigger"
+                and not any(row["available"] for row in readings + controls)):
+            available = None
+        return dict(device, readings=readings, controls=controls, available=available)
+
+    def encode(self, device, now, wall):
+        device = self.at_delivery(device, now, wall)
         # 外观、房间归属在整屋合并后才能确定，不能只用设备版本判断。
         if self.rendered != device:
             raw = _json_bytes(device)
@@ -168,7 +193,6 @@ class HomeExperience:
         if self.household_mode is not None:
             await self.household_mode.maintain()
             return
-        import time
         remaining = self.runtime.mode_deadline - time.monotonic()
         modes = self.runtime.modes
         awake = set(modes) == {'home.sleep', 'home.manual'} and all(m.value is False for m in modes.values())
@@ -238,18 +262,19 @@ class HomeExperience:
         return {'status':'paused','simulated':False,'governed_only':True,
                 'external_rules_intercepted':False,'real_write_attempted':False}
 
-    def _frames(self, result, epoch, cards):
+    def _frame(self, result, epoch, cards, known, with_layout):
         # 同一家庭、顺序和户型下只留最近几版的逐行摘要。历史不保留原始读数。
         layout = result.pop("_view_layout")
         devices = result.pop("devices")
         rows, digests = [], []
+        now, wall = time.monotonic(), datetime.now(UTC)
         for device in devices:
             card = cards.get(device["id"])
             if card is None or device["kind"] == "camera":
                 raw = _json_bytes(device)
                 digest = sha256(raw).digest()
             else:
-                raw, digest = card.encode(device)
+                raw, digest = card.encode(device, now, wall)
             rows.append(raw)
             digests.append(digest)
         stamps = tuple(digests)
@@ -266,15 +291,12 @@ class HomeExperience:
             self._baseline = identity, recent
         head["display_token"] = token
 
-        def encode(known, with_layout):
-            # 读者按自己的基准直接对比最新状态。只有需要完整目录的窗口才拼接整份响应。
-            if known in history:
-                changed = (row for row, old, new in zip(rows, history[known], stamps) if old != new)
-                return _json_bytes(dict(**head, display_base=known))[:-1] + b',"changed":[' + b','.join(changed) + b']}'
-            suffix = b',"layout":' + layout if with_layout else b''
-            return _json_bytes(dict(**head, **result))[:-1] + b',"devices":[' + b','.join(rows) + b']' + suffix + b'}'
-
-        return encode
+        # 读者按自己的基准直接对比最新状态。只有需要完整目录的窗口才拼接整份响应。
+        if known in history:
+            changed = (row for row, old, new in zip(rows, history[known], stamps) if old != new)
+            return _json_bytes(dict(**head, display_base=known))[:-1] + b',"changed":[' + b','.join(changed) + b']}'
+        suffix = b',"layout":' + layout if with_layout else b''
+        return _json_bytes(dict(**head, **result))[:-1] + b',"devices":[' + b','.join(rows) + b']' + suffix + b'}'
 
     async def display_bytes(self, *, passive, known=None, with_layout=False):
         """只共用同一实例正在进行的后台展示读取。主动刷新和写后核验始终独立。"""
@@ -303,9 +325,15 @@ class HomeExperience:
             for key in ('preferences', 'presentation'):
                 result[key] = jsonable_encoder(result[key])
             if cards is not None:
-                if self.core.adapter is not adapter:
-                    raise ValueError("miloco_scope_changed")
-                return self._frames(result, adapter.display.epoch, cards)
+                epoch = adapter.display.epoch
+
+                def deliver(known, with_layout):
+                    if self.core.adapter is not adapter or adapter.display.epoch is not epoch:
+                        raise ValueError("miloco_scope_changed")
+                    with slow_stage("home.delivery"):
+                        return self._frame(result.copy(), epoch, cards, known, with_layout)
+
+                return deliver
             payload = _json_bytes(result)
             return (lambda known, with_layout: payload) if frames else payload
 
@@ -525,7 +553,8 @@ class HomeExperience:
             devices.append(dict(id=device.id,name=name,room=room_name(device.room),kind=kind,controls=controls,
                 readings=readings,triggers=triggers,available=available,bindings=[b.model_dump(mode='json')for b in device.bindings]))
             if projection:
-                projection.card = cards[device.id] = _DisplayCard(key, devices[-1])
+                projection.card = cards[device.id] = _DisplayCard(
+                    key, devices[-1], projection.samples, adapter.display.devices[native_did]["spec"])
         devices.sort(key=lambda d: ({'light':0,'cover':1,'climate':2,'camera':3,'sensor':4,'binary_sensor':5,'media_player':6}.get(d['kind'],9),d['room'],d['name']))
         cameras=self.embodied.cameras()
         for did, native in camera_catalog.items():

@@ -467,3 +467,18 @@ async def test_log_sink_refuses_unsafe_files_without_changing_production_result(
     assert journal.disk_available is False and journal.disk_failures == 2
     assert target.read_bytes() == b'PRIVATE-GRANT'
     assert all('PRIVATE-GRANT' not in json.dumps(r) for r in journal.rows)
+
+
+def test_slow_display_detail_has_no_extra_writes_for_quick_operations(monkeypatch):
+    from homeplane import runtime_log
+
+    journal = RuntimeLog()
+    times = iter((10, 10.01, 20, 20.25))
+    with binding(journal):
+        monkeypatch.setattr(runtime_log, 'time', type('Clock', (), {'monotonic': lambda: next(times)}))
+        with runtime_log.slow_stage('miloco.project'):
+            pass
+        with runtime_log.slow_stage('home.grants'):
+            pass
+    rows = journal.export()['events']
+    assert [(r['stage'], r['event'], r['elapsed_ms']) for r in rows] == [('home.grants', 'result', 250)]

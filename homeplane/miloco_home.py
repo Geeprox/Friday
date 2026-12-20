@@ -11,8 +11,9 @@ from uuid import uuid4
 
 import httpx
 
-from .miloco_display import DisplayProjection, DisplayReadings
+from .miloco_display import DisplayProjection, DisplayReadings, DisplaySamples
 from .shared_reads import SharedReads
+from .runtime_log import slow_stage
 from .contracts import (
     Binding,
     CanonicalState,
@@ -180,6 +181,7 @@ class MilocoHome(SourceContextProvider):
         self._functions = {}
         self._sequence = 0
         self._reports = {}
+        self._unchecked_reports = set()
         self.display = DisplayReadings()
         self._event_devices = {}
         self._event_members = {}
@@ -230,6 +232,7 @@ class MilocoHome(SourceContextProvider):
         self.connection_id, self._sequence = None, 0
         self._property_stream = False
         self._reports.clear()
+        self._unchecked_reports.clear()
         self.display.clear()
 
     def _extra_event_specs(self, device):
@@ -316,13 +319,16 @@ class MilocoHome(SourceContextProvider):
                                                         0 <= (now - recorded).total_seconds() <= 30,
                                     "hardware_sample_time_known": False}))
 
-    def _prune_reports(self, realm, devices):
-        """房间、规格或成员发生变化后，第一份上报重新建立基线。"""
-        if not self._reports:
+    def _prune_reports(self, realm, devices, *, unchanged=False):
+        """目录和登记表完全复用时只核对新增上报，换源或换目录要全量复核。"""
+        pending = self._unchecked_reports
+        self._unchecked_reports = set()
+        keys = pending if unchanged else tuple(self._reports)
+        if not keys:
             return
         roster = {device["did"]: device for device in devices if device.get("online") is not False}
         prefixes = {}
-        for did, iid in tuple(self._reports):
+        for did, iid in keys:
             device = roster.get(did)
             spec = device and device["spec"].get(iid)
             if did not in prefixes:
@@ -351,6 +357,7 @@ class MilocoHome(SourceContextProvider):
                     self._disconnect_stream()
                 else:
                     self._reports.clear()
+                    self._unchecked_reports.clear()
                 raise
             devices = catalog["devices"]
             if self.scope != catalog["scope"]:
@@ -420,6 +427,7 @@ class MilocoHome(SourceContextProvider):
             self.display.availability(frame.get("did"), frame.get("online") is True)
             if frame.get("online") is not True:
                 self._reports = {key: val for key, val in self._reports.items() if key[0] != frame.get("did")}
+                self._unchecked_reports.intersection_update(self._reports)
             return
         if kind != "property":
             return
@@ -443,6 +451,7 @@ class MilocoHome(SourceContextProvider):
             return
         value = frame["value"]
         self._reports[key] = (value, recorded, source, seq, now)
+        self._unchecked_reports.add(key)
         device = self.display.devices.get(did)
         if device and self.display.binding and self.display.binding[0] == self.scope and iid in device["spec"]:
             self.display.push(did, iid, self._reports[key], device["spec"][iid])
@@ -528,7 +537,8 @@ class MilocoHome(SourceContextProvider):
     async def _refresh(self, selection=None, *, display=False, warm=False, reuse=False):
         # 目录请求与提交按序执行。已建联家庭等待目录时，允许通过原会话校验的事件先入账。
         async with self._sampling if not display else nullcontext(), AsyncExitStack() as state:
-            await state.enter_async_context(self._catalog_gate)
+            with slow_stage("miloco.catalog.wait"):
+                await state.enter_async_context(self._catalog_gate)
             streaming = self.connection_id is not None and self._registry is not None and bool(self.scope)
             if not streaming:
                 await state.enter_async_context(self._lock)
@@ -576,7 +586,7 @@ class MilocoHome(SourceContextProvider):
                 for did, entry in tuple(self._event_devices.items()):
                     if self._event_members.get(did) != (entry["home_id"], entry["room_id"], entry["model"]):
                         del self._event_devices[did]
-                self._prune_reports(realm, devices)
+                self._prune_reports(realm, devices, unchanged=display and reuse and catalog is self._registry)
                 if (display or selection is None) and hasattr(self.service, "display_reader"):
                     self.display.bind(catalog, self.service.display_credential)
                     if warm and realm:
@@ -631,7 +641,8 @@ class MilocoHome(SourceContextProvider):
                     result = _project_device(realm, device, rows, reports, datetime.now(UTC),
                                              binding, extras, stamps)
                     if reuse:
-                        self.display.projections[did] = DisplayProjection(key, result)
+                        samples = {iid: self.display.samples[did][iid] for iid in stamps}
+                        self.display.projections[did] = DisplayProjection(key, result, DisplaySamples(samples))
                     return result
 
                 async def read(device):
@@ -650,7 +661,8 @@ class MilocoHome(SourceContextProvider):
                     return rows, time.monotonic(), datetime.now(UTC)
 
                 if display:
-                    results = [project_display(d) for d in ordered]
+                    with slow_stage("miloco.project"):
+                        results = [project_display(d) for d in ordered]
                 else:
                     if hasattr(self.service, "snapshot_reader"):
                         reader = self.service.snapshot_reader(realm, plan=plan) if plan is not None else self.service.snapshot_reader(realm)
@@ -710,7 +722,8 @@ class MilocoHome(SourceContextProvider):
                     observations.extend(observed)
                     states.extend(canonical)
                 if selection is None or registry_changed:
-                    self._register_catalog(catalog, registered)
+                    with slow_stage("miloco.registry"):
+                        self._register_catalog(catalog, registered)
                 version = miloco_digest([version_scope, [(d.id, d.name, d.room, d.kind) for d in products],
                                    [(e.id, e.state_version) for e in entities]])
                 result = Snapshot(mode="miloco", version=version, generated_at=datetime.now(UTC),

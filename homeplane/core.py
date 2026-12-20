@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from .contracts import ActionRequest, ActionTrace, Event
 from .store import TraceStore
+from .runtime_log import slow_stage
 
 
 class HomeCore:
@@ -35,8 +36,10 @@ class HomeCore:
             raise ValueError("miloco_scope_changed")
         # 展示缓存不能作为新的温度采样进入质量历史。
         if self.actions:
-            snapshot = self.actions.decorate(snapshot, controls=controls, grants=adapter.service.authorized_operations(),
-                                             aggregate=aggregate)
+            with slow_stage("home.grants"):
+                grants = adapter.service.authorized_operations()
+            with slow_stage("home.decorate"):
+                snapshot = self.actions.decorate(snapshot, controls=controls, grants=grants, aggregate=aggregate)
         return snapshot, controls
 
     async def query_snapshot(self, request, scope, *, question_source=None):

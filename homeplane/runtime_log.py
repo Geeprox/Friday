@@ -32,7 +32,7 @@ embodied.start embodied.stop embodied.command embodied.preview embodied.voice
 people.collect people.enroll
 infrastructure.reconcile infrastructure.configure
 automation.catalog.read automation.catalog.import
-desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health miloco.connect miloco.catalog miloco.batch miloco.reconcile miloco.display.local miloco.display.sync archive.listing home.overview home.display home.layout home.passive
+desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health miloco.connect miloco.catalog miloco.catalog.wait miloco.project miloco.registry home.grants home.decorate home.delivery miloco.batch miloco.reconcile miloco.display.local miloco.display.sync archive.listing home.overview home.display home.layout home.passive
 ha.connect ha.auth ha.snapshot ha.read ha.subscribe ha.stream ha.close
 ha.inventory ha.stream.gap
 flow.bootstrap flow.turn flow.cancel flow.invalidate flow.dispose flow.close
@@ -326,6 +326,20 @@ def binding(journal, key=None):
     finally:
         _correlation.reset(correlation)
         _journal.reset(token)
+
+
+@contextmanager
+def slow_stage(stage):
+    """细分展示中的慢阶段，正常路径不增加磁盘写入，由外层统一记录失败。"""
+    journal = _journal.get()
+    if journal is None:
+        yield
+        return
+    start = time.monotonic()
+    yield
+    elapsed = (time.monotonic() - start) * 1000
+    if elapsed >= 100:
+        journal.record(stage, 'result', elapsed_ms=elapsed)
 
 
 @contextmanager
