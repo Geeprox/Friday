@@ -133,3 +133,29 @@ async def test_closed_shutter_stays_closed_during_probe_and_exposes_failure(monk
     monkeypatch.setattr(previews, 'camera_is_open', offline)
     await pool._run(CAMERA, item)
     assert item['state'] == 'unavailable' and item['error_stage'] == 'shutter_readback'
+
+
+@pytest.mark.asyncio
+async def test_coverage_source_follows_worker_mapping_and_privacy(monkeypatch):
+    owner = service.EmbodiedService()
+    camera = dict(id='cam_0000000001', device=dict(did='one'))
+    config = dict(cameras=[camera], viewer_port=1234)
+    monkeypatch.setattr(service, 'configuration', lambda: config)
+    monkeypatch.setattr(owner, 'configured', lambda: True)
+    try:
+        first = owner.coverage_source()
+        assert first and first == owner.coverage_source()
+        owner.process = SimpleNamespace(returncode=None)
+        second = owner.coverage_source()
+        assert second and second != first
+        camera['device']['did'] = 'two'
+        assert owner.coverage_source() != second
+        owner.capture_enabled = False
+        assert owner.coverage_source() is None
+        owner.capture_enabled, owner.recovery_pending = True, True
+        assert owner.coverage_source() is None
+        owner.recovery_pending = False
+        camera.clear()
+        assert owner.coverage_source() is None
+    finally:
+        await owner.client.aclose()

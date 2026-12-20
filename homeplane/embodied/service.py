@@ -36,6 +36,7 @@ class EmbodiedService:
         self.background = False
         self.interaction_enabled = True
         self.health_failures = 0
+        self._power_revision = 0
         self.capture_enabled = True
         self.care_recording_database = None
         self.guardian = None
@@ -223,6 +224,17 @@ class EmbodiedService:
             if not snapshot.get('owned') or not isinstance(snapshot.get('game'), dict):
                 raise ValueError('game_state_changed')
             return await self._send_game_command(data, snapshot['game'])
+
+    def coverage_source(self):
+        """仅供总览核对短期标签的来源，不能用作控制或看护判定。"""
+        if self.closed or not self.capture_enabled or self.recovery_pending or not self.configured():
+            return None
+        from .camera_provenance import camera_source_context
+        config = configuration()
+        sources = tuple(camera_source_context(c) for c in config["cameras"])
+        if not sources or not all(sources):
+            return None
+        return self._game_source(), self._power_revision, int(config["viewer_port"]), sources
 
     async def coverage_status(self):
         """看护只读使用与完整状态相同的换源、暂停及退出判定。"""
@@ -606,6 +618,8 @@ class EmbodiedService:
     async def camera_power(self,camera_id,*,enabled=None,revision=None,event_id=None):
         camera(camera_id)
         if self.closed or not self.configured():raise ValueError('embodied_not_configured')
+        if enabled is not None:
+            self._power_revision += 1
         if enabled is False:await self.stop_preview(camera_id)
         request=dict(camera=camera_id,action='read' if enabled is None else 'set')
         if enabled is not None:request.update(enabled=enabled,revision=revision,event_id=event_id)
@@ -619,6 +633,8 @@ class EmbodiedService:
             if result.get('status')=='unavailable':raise ValueError('camera_power_unavailable')
             return result
         finally:
+            if enabled is not None:
+                self._power_revision += 1
             if process.returncode is None:process.kill();await process.wait()
 
     async def connection(self,action='status',return_url=None):

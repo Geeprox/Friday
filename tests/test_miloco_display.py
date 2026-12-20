@@ -1450,3 +1450,105 @@ async def test_new_report_time_notifies_visible_page_without_retriggering_contro
     finally:
         await stream.aclose()
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_camera_labels_do_not_block_devices_and_only_same_source_can_publish(household):
+    h = household
+    await h.grants()
+    await h.start_stream()
+    gates = [asyncio.Event() for _ in range(4)]
+    started = [asyncio.Event() for _ in gates]
+    calls = []
+
+    async def status():
+        i = len(calls)
+        calls.append(i)
+        started[i].set()
+        await gates[i].wait()
+        return dict(camera_sessions=[dict(camera='test', state='live', recognition='recovering')])
+
+    camera = dict(id='test', name='合成镜头', room='房间')
+    service = SimpleNamespace(cameras=lambda: [camera], capture_enabled=True, source=1,
+                              coverage_source=lambda: service.source, coverage_status=status)
+    owner = create_router(h.core, asyncio.Lock(), h.settings, service, None, SimpleNamespace()).home_owner
+
+    async def view():
+        data = json.loads(await asyncio.wait_for(owner.display_bytes(passive=True), 2))
+        assert data['connected'] and data['control_count']
+        return next(d['camera_state'] for d in data['devices'] if d['id'] == 'test')
+
+    try:
+        assert await view() == 'unknown'
+        await asyncio.wait_for(started[0].wait(), 1)
+        assert await view() == 'unknown' and len(calls) == 1
+        sample, = owner._label_tasks.values()
+        assert not sample.done()
+        revision = h.adapter.display.revision
+        gates[0].set()
+        await sample
+        assert revision != h.adapter.display.revision
+        assert await view() == 'recovering' and len(calls) == 1
+        deliver = await owner._encode_overview(passive=True, frames=True)
+        service.source = 2
+        changed = json.loads(deliver(None, False))
+        assert next(d['camera_state'] for d in changed['devices'] if d['id'] == 'test') == 'unknown'
+        assert await view() == 'unknown'
+        await asyncio.wait_for(started[1].wait(), 1)
+        obsolete, = owner._label_tasks.values()
+        service.source = 3
+        gates[1].set()
+        await obsolete
+        assert await view() == 'unknown'
+        await asyncio.wait_for(started[2].wait(), 1)
+        pending, = owner._label_tasks.values()
+        service.capture_enabled, service.source = False, None
+        assert await view() == 'paused'
+        assert pending.cancelled()
+        service.capture_enabled, service.source = True, 4
+        assert await view() == 'unknown'
+        await asyncio.wait_for(started[3].wait(), 1)
+        final, = owner._label_tasks.values()
+    finally:
+        await owner.close()
+    assert final.cancelled() and not owner._label_tasks
+
+
+@pytest.mark.asyncio
+async def test_background_coverage_timeout_and_sleep_never_extend_a_label(household, monkeypatch):
+    from homeplane import home_experience
+
+    h = household
+    await h.grants()
+    await h.start_stream()
+    calls = []
+    clock = time.time()
+
+    async def status():
+        calls.append(True)
+        if len(calls) == 1:
+            await asyncio.Event().wait()
+        return dict(camera_sessions=[dict(camera='test', state='shutter_closed')])
+
+    camera = dict(id='test', name='合成镜头', room='房间')
+    service = SimpleNamespace(cameras=lambda: [camera], capture_enabled=True,
+                              coverage_source=lambda: 1, coverage_status=status)
+    owner = create_router(h.core, asyncio.Lock(), h.settings, service, None, SimpleNamespace()).home_owner
+    monkeypatch.setattr(home_experience, 'time', SimpleNamespace(time=lambda: clock, monotonic=time.monotonic))
+
+    def state(data):
+        return next(d['camera_state'] for d in json.loads(data)['devices'] if d['id'] == 'test')
+
+    try:
+        assert state(await owner.display_bytes(passive=True)) == 'unknown'
+        await asyncio.wait_for(asyncio.gather(*owner._label_tasks.values()), 2)
+        assert state(await owner.display_bytes(passive=True)) == 'unknown' and len(calls) == 1
+        clock += 60
+        await owner.display_bytes(passive=True)
+        await asyncio.gather(*owner._label_tasks.values())
+        deliver = await owner._encode_overview(passive=True, frames=True)
+        assert state(deliver(None, False)) == 'shutter_closed'
+        clock -= 120
+        assert state(deliver(None, False)) == 'unknown'
+    finally:
+        await owner.close()

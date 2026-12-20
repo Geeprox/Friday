@@ -146,6 +146,13 @@ class _DisplayCard:
         return self.encoded
 
 
+def _session_labels(report):
+    if not isinstance(report, dict):
+        return {}
+    return {r["camera"]: "recovering" if r.get("recognition") == "recovering" else r.get("state", "unknown")
+            for r in report.get("camera_sessions", []) if isinstance(r, dict) and r.get("camera")}
+
+
 class HomeExperience:
     def __init__(self, core, settings, embodied, archive, runtime, *, household_mode=None):
         self.core, self.settings, self.embodied = core, settings, embodied
@@ -154,6 +161,8 @@ class HomeExperience:
         self.preference_lock=asyncio.Lock()
         self._display_reads = SharedReads()
         self._baseline = None
+        self._label_tasks = {}
+        self._waiting_labels = self._labels = None
         self.task=None
         from .storage_preparation import StoragePreparation
         from .simulator import Simulator
@@ -183,6 +192,10 @@ class HomeExperience:
         self.closed=True
         await self.storage.close()
         await self._display_reads.close()
+        for pending in self._label_tasks.values():
+            pending.cancel()
+        await asyncio.gather(*self._label_tasks.values(), return_exceptions=True)
+        self._labels = self._waiting_labels = None
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
@@ -268,7 +281,13 @@ class HomeExperience:
         devices = result.pop("devices")
         rows, digests = [], []
         now, wall = time.monotonic(), datetime.now(UTC)
+        labels = None
         for device in devices:
+            if "camera_state" in device and callable(getattr(self.embodied, "coverage_source", None)):
+                if labels is None:
+                    labels = self._camera_labels(self.core.adapter, publish=True)
+                state = labels.get(device["id"], "unknown") if self.embodied.capture_enabled else "paused"
+                device = dict(device, camera_state=state)
             card = cards.get(device["id"])
             if card is None or device["kind"] == "camera":
                 raw = _json_bytes(device)
@@ -337,24 +356,76 @@ class HomeExperience:
             payload = _json_bytes(result)
             return (lambda known, with_layout: payload) if frames else payload
 
+    def _camera_labels(self, adapter, *, publish):
+        """被动总览只取同一来源的新鲜标签。工作进程慢时独立补齐，不向用户动作提供状态。"""
+        display = adapter.display
+        try:
+            source = self.embodied.coverage_source()
+        except (OSError, ValueError, KeyError, TypeError):
+            source = None
+        key = (display.epoch, source) if source is not None and display.binding else None
+        for previous, task in self._label_tasks.items():
+            if previous != key and not task.cancelling():
+                task.cancel()
+        if self.closed or display.closed:
+            return {}
+        if self._labels is not None:
+            previous, started, wall, labels = self._labels
+            if previous == key and time.monotonic() - started < 1 and 0 <= time.time() - wall < 1:
+                return labels
+            self._labels = None
+        if key is None:
+            return {}
+        if key not in self._label_tasks:
+            self._waiting_labels = None
+            task = asyncio.create_task(self._sample_labels(adapter, key), name="home-camera-labels")
+            self._label_tasks[key] = task
+            task.add_done_callback(lambda _: self._label_tasks.pop(key))
+        if publish:
+            self._waiting_labels = key
+        return {}
+
+    async def _sample_labels(self, adapter, key):
+        display = adapter.display
+        started, wall = time.monotonic(), time.time()
+        try:
+            from .embodied.paths import reading_configuration
+            with slow_stage("home.coverage"), reading_configuration():
+                try:
+                    async with asyncio.timeout(.4):
+                        report = await self.embodied.coverage_status()
+                    labels = _session_labels(report)
+                except (OSError, ValueError, KeyError, TypeError):
+                    labels = {}
+            if (time.monotonic() - started >= 1 or not 0 <= time.time() - wall < 1
+                    or self.closed or display.closed or self.core.adapter is not adapter
+                    or (display.epoch, self.embodied.coverage_source()) != key):
+                return
+            self._labels = key, started, wall, labels
+            # 只有总览已先行发布未知状态时才唤醒页面。
+            if labels and self._waiting_labels == key:
+                display.signal()
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+
     async def overview(self, *, live=False, automation=False, cards=None):
         adapter = self.core.adapter
         if not live:
             snapshot = await self.core.snapshot()
             native_targets = getattr(self.core.adapter, 'household_controls', {})
 
-        # 本地状态读取期间可能发生订阅重连。展示目录与授权留到最后核验，之后同步生成响应。
         camera_sessions = {}
         capture_enabled = getattr(self.embodied, "capture_enabled", True)
-        status = getattr(self.embodied, "coverage_status", None) or getattr(self.embodied, "status", None)
-        with slow_stage("home.coverage"):
-            if not automation and callable(status) and self.embodied.cameras():
+        independent = cards is not None and callable(getattr(self.embodied, "coverage_source", None))
+        if independent:
+            self._camera_labels(adapter, publish=False)
+        elif not automation:
+            status = getattr(self.embodied, "coverage_status", None) or getattr(self.embodied, "status", None)
+            if callable(status) and self.embodied.cameras():
                 try:
-                    # 被动展示的感知标签超时后保留未知。编辑能力目录无需读取镜头运行状态。
                     async with asyncio.timeout(0.4 if live else None):
                         report = await status()
-                    camera_sessions = {r["camera"]: "recovering" if r.get("recognition") == "recovering"
-                                       else r.get("state", "unknown") for r in report.get("camera_sessions", [])}
+                    camera_sessions = _session_labels(report)
                     capture_enabled = report.get("capture_enabled", True)
                 except (OSError, ValueError, KeyError):
                     pass
