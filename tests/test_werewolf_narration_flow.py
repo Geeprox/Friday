@@ -575,16 +575,26 @@ async def pending_restore(tmp_path, monkeypatch):
 
         tasks = []
 
-        def send():
-            tasks.append(asyncio.create_task(client.post('/api/games/werewolf/restore-lights')))
+        async def send(signal):
+            request = asyncio.create_task(client.post('/api/games/werewolf/restore-lights'))
+            tasks.append(request)
+            # 请求先结束时直接报告返回结果。读回本身允许四秒，不把半秒调度延迟当作锁失败。
+            reached = asyncio.create_task(signal.wait())
+            try:
+                done, _ = await asyncio.wait((request, reached), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                if request in done:
+                    pytest.fail(f'恢复请求在抵达同步点前结束，HTTP {request.result().status_code}')
+                assert reached in done, '恢复请求未抵达预期同步点'
+            finally:
+                reached.cancel()
+                await asyncio.gather(reached, return_exceptions=True)
 
         previous = table.service.session
         with monkeypatch.context() as patch:
             patch.setattr(lights, '_read', delayed_snapshot)
             patch.setattr(lights, 'restore', tracked_restore)
             try:
-                send()
-                await asyncio.wait_for(entered.wait(), .5)
+                await send(entered)
                 yield table, tasks, release, send, queued
             finally:
                 release.set()
@@ -609,8 +619,7 @@ async def test_restore_api_rechecks_room_after_an_awaited_light_read(tmp_path, m
 async def test_duplicate_restore_api_returns_restored_after_the_first_request_completes(tmp_path, monkeypatch):
     async with pending_restore(tmp_path, monkeypatch) as (table, tasks, release, send, queued):
         before = len(table.writes)
-        send()
-        await asyncio.wait_for(queued.wait(), .5)
+        await send(queued)
         assert all(not task.done() for task in tasks)
         release.set()
         responses = await asyncio.gather(*tasks)

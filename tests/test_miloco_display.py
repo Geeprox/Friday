@@ -911,6 +911,83 @@ async def test_queued_batch_filters_new_reports_replacements_and_isolates_timeou
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['normal', 'reports', 'different_home', 'gap', 'cancel', 'failure'])
+async def test_slow_catalog_keeps_receiving_and_commits_in_order(household, outcome):
+    h, home = household, household.adapter
+    await h.start_stream()
+    queue = asyncio.Queue()
+    delivered, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requests = []
+    initial = home.scope
+
+    async def changes():
+        while True:
+            yield await queue.get()
+            delivered.set()
+
+    async def delayed(request):
+        if request.url.path.endswith('/user_info'):
+            requests.append(request.method)
+            if len(requests) == 1:
+                waiting.set()
+                await release.wait()
+                if outcome == 'failure':
+                    return httpx.Response(503)
+        return await h.serve(request)
+
+    h.devices.changes = changes
+    h.settings.transport = httpx.MockTransport(delayed)
+    await home.subscribe(event_sink=h.core.store.append_events)
+    first = asyncio.create_task(home.property_reports('light', scope=initial, home_id=h.home)
+                                if outcome == 'reports' else home.display_snapshot(warm=False))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        frame = dict(kind='property', scope=initial, stream_id=home.connection_id, seq=h.seq + 1,
+                     did='light', iid='prop.7.1', value=True, source='iot_push', received_at_ms=int(time.time()*1000))
+        if outcome == 'gap':
+            frame.update(kind='gap', reason='sequence_gap')
+        await queue.put(frame)
+        await asyncio.wait_for(delivered.wait(), 2)
+        assert not first.done()
+        if outcome != 'gap':
+            assert home._reports['light', 'prop.7.1'][0] is True
+        if outcome == 'different_home':
+            h.uid = 'new-resident'
+        if outcome == 'normal':
+            tasks.append(asyncio.create_task(home.display_snapshot(warm=False)))
+            await asyncio.sleep(0)
+            assert requests == ['GET'] and not tasks[-1].done()
+        if outcome == 'cancel':
+            first.cancel()
+        release.set()
+        if outcome == 'failure':
+            with pytest.raises(MilocoError):
+                await first
+        elif outcome == 'cancel':
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        if outcome in ('normal', 'reports', 'cancel'):
+            assert home.scope == initial and home.connection_id
+            assert home.display.samples['light']['prop.7.1'].row['value'] is True
+            if outcome == 'reports':
+                assert first.result()['reports'] == []
+            if outcome == 'normal':
+                assert requests == ['GET', 'GET']
+        else:
+            assert not home._reports and not home.connection_id
+            assert not home.display.samples
+            if outcome == 'different_home':
+                assert home.scope != initial
+        assert not h.calls
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["push", "membership", "scope", "gap", "cancel"])
 async def test_sampling_does_not_block_live_push_and_old_results_cannot_reset_new_scope(household, change):
     house = household

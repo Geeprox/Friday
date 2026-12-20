@@ -164,6 +164,7 @@ class MilocoHome(SourceContextProvider):
         self._transport = "unknown"
         self._failure = None
         self._closed = False
+        self._catalog_gate = asyncio.Lock()
         self._lock = asyncio.Lock()
         self._snapshots = SharedReads()
         self._sampling = asyncio.Lock()
@@ -334,11 +335,14 @@ class MilocoHome(SourceContextProvider):
 
     async def property_reports(self, did, *, scope, home_id):
         """返回当前家庭和连接内的纯通知属性上报，保留中枢与 Friday 各自的接收时刻。"""
-        async with self._lock:
+        # 目录返回后的剪裁和投影同步完成，等待上游时事件流仍可接收上报。
+        async with self._catalog_gate:
             if self._closed or self.url != self.service.settings.miloco_origin:
                 raise MilocoError("miloco_source_inactive")
             try:
                 catalog = await self.service.snapshot_catalog()
+                if self._closed or self.url != self.service.settings.miloco_origin:
+                    raise MilocoError("miloco_scope_changed")
             except MilocoError as exc:
                 if str(exc) in {"miloco_scope_changed", "miloco_authorization_required"}:
                     self._disconnect_stream()
@@ -519,9 +523,12 @@ class MilocoHome(SourceContextProvider):
         return await self._refresh(display=True, warm=warm, reuse=reuse)
 
     async def _refresh(self, selection=None, *, display=False, warm=False, reuse=False):
-        # 严格采样之间保持先后顺序。展示、事件接收与目录提交共用较短的临界区。
+        # 目录请求与提交按序执行。已建联家庭等待目录时，允许通过原会话校验的事件先入账。
         async with self._sampling if not display else nullcontext(), AsyncExitStack() as state:
-            await state.enter_async_context(self._lock)
+            await state.enter_async_context(self._catalog_gate)
+            streaming = self.connection_id is not None and self._registry is not None and bool(self.scope)
+            if not streaming:
+                await state.enter_async_context(self._lock)
             if selection is None and not display:
                 self._snapshots.seal()
             if self._closed:
@@ -538,6 +545,10 @@ class MilocoHome(SourceContextProvider):
                 if display and warm and reuse:
                     read = getattr(self.service, "display_catalog", read)
                 catalog = await read()
+                if streaming:
+                    await state.enter_async_context(self._lock)
+                if self._closed or self.url != self.service.settings.miloco_origin:
+                    raise MilocoError("miloco_scope_changed")
                 home_id, realm = catalog.get("home_id"), catalog.get("scope")
                 devices = catalog["devices"]
                 if devices and (not home_id or not realm):
@@ -659,6 +670,7 @@ class MilocoHome(SourceContextProvider):
                         finally:
                             if fence is not None:
                                 try:
+                                    await state.enter_async_context(self._catalog_gate)
                                     await state.enter_async_context(self._lock)
                                 finally:
                                     self._changed_routes = None
@@ -799,7 +811,7 @@ class MilocoHome(SourceContextProvider):
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
         await self._snapshots.close()
-        async with self._sampling, self._lock:
+        async with self._sampling, self._catalog_gate, self._lock:
             self._closed, self._transport, self._last, self.scope = True, "offline", None, None
             self._registry = None
             self._event_sink = None
