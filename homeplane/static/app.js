@@ -118,6 +118,7 @@ async function api(path, options = {}) {
   return response.json();
 }
 let requestedTaskAttention=null;
+let requestedAutomationTab=null;
 let requestedRecordingCamera=null;
 let requestedSafetyReview=null;
 function taskAttentionId(value){return typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)?value:null;}
@@ -140,7 +141,7 @@ function cancelSnapshotRead(){
   snapshotRead.abort();snapshotRead=null;
   loading=false;showRefresh(false);
 }
-function go(name,{eventId=null,review=null,attentionId=null,recordingCamera=null,fromLocation=false}={}){
+function go(name,{eventId=null,review=null,attentionId=null,automationTab=null,recordingCamera=null,fromLocation=false}={}){
   const changed=page!==name;
   const safetySelection=page==='Safety'&&Boolean(requestedSafetyEvent||requestedSafetyReview);
   const camera=name==='Activity'?recordingCameraId(recordingCamera):null;
@@ -159,6 +160,7 @@ function go(name,{eventId=null,review=null,attentionId=null,recordingCamera=null
   requestedSafetyEvent=name==='Safety'?safetyEventId(eventId):null;
   requestedSafetyReview=name==='Safety'&&!requestedSafetyEvent?safetyReviewKind(review):null;
   requestedTaskAttention=name==='Automations'?taskAttentionId(attentionId):null;
+  requestedAutomationTab=name==='Automations'&&automationTab==='owned'?'owned':null;
   requestedRecordingCamera=camera;
   lastTrace=null;
   const query=new URLSearchParams();
@@ -498,7 +500,7 @@ function render() {
   if(page==='Settings'&&!snapshot&&!loading)void refresh();
   if(document.body.dataset.consoleSurface!=='legacy'&&basicExperiencePage!==page&&['Home','Devices','Cameras','Interaction','Activity','Automations','Settings'].includes(page)&&(snapshot||page==='Settings'||startsWithOverview())){
     experiencePage=page;
-    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,showConnection,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:loadAdvancedRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
+    import('/static/home-experience.js').then(({mountExperience})=>{if(experienceCurrent!==experienceVersion||experiencePage!==page)return;content.replaceChildren();experienceView=mountExperience(content,{page,go,showConnection,handoff,entityLabel,roomName,attentionId:requestedTaskAttention,automationTab:requestedAutomationTab,recordingCamera:requestedRecordingCamera,onOpenArchiveSettings:()=>{requestArchiveSettings=true;go('Settings');},developerMode:$('developer-mode').checked,setDeveloperMode:checked=>{$('developer-mode').checked=checked;navigation();},legacyConnections:(slot,target)=>{if(target)selectedConnection=target;renderSettings(slot);},archiveSettings:async slot=>{settingsData=await api('/api/settings');if(page==='Settings'&&slot.isConnected){slot.replaceChildren();renderArchiveSettings(slot);slot.querySelector('#settings-archive').open=true;}},requestArchiveSettings,onArchiveSettingsOpened:()=>{requestArchiveSettings=false;},legacyRules:loadAdvancedRules,openEvidenceRecording:openEventRecording});}).catch(()=>{
       if(experienceCurrent!==experienceVersion||experiencePage!==page)return;
       experiencePage=null;
       const fallback={Home:renderHome,Devices:renderDevices,Activity:renderActivity,Automations:renderAutomations,Settings:renderSettings}[page];

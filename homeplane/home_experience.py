@@ -890,7 +890,8 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
 
     @router.post('/control')
     async def control(request:Control):
-        await runtime.hold_for_manual()
+        # 排队时间计入指令有效期。到期后仍允许查询已有回执。
+        expires_at = datetime.now(UTC) + timedelta(seconds=15)
         async with lock:
             try:
                 existing=core.store.light_action(key=request.event_id)
@@ -898,9 +899,15 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
                     previous=existing.request
                     if previous.target!=request.target or getattr(previous,'operation','light.set')!=request.operation or previous.desired!=request.desired or previous.expected_state_version!=request.expected_state_version:
                         raise ValueError('source_conflict')
-                    return await core.actions.execute(existing.action_id)if existing.status=='planned'else existing
+                    # 重复请求只能查回执。中断的计划不能补发，也不能延长手动接管。
+                    if existing.status == 'planned':
+                        raise ValueError('interrupted_plan')
+                    return existing
+                if datetime.now(UTC) >= expires_at:
+                    raise ValueError('expired')
+                await runtime.hold_for_manual()
                 plan=DevicePlanRequest(target=request.target,operation=request.operation,desired=request.desired,
-                    expected_state_version=request.expected_state_version,expires_at=datetime.now(UTC)+timedelta(seconds=15),
+                    expected_state_version=request.expected_state_version,expires_at=expires_at,
                     idempotency_key=request.event_id)
                 trace=await core.actions.plan(plan)
                 if trace.status=='planned':

@@ -244,8 +244,10 @@ class CoreSchedule:
             pass
         return result
 
-    def status(self):
-        records, now = self.manager.records(), datetime.now(UTC)
+    def status(self, records=None):
+        if records is None:
+            records = self.manager.records()
+        now = datetime.now(UTC)
         one_off = {r.id: self.one_off_state(r, now) for r in records if isinstance(r.rule.trigger, OnceTrigger)}
         count = sum(r.enabled and isinstance(r.rule.trigger, CLOCK_TRIGGERS)
                     and (not isinstance(r.rule.trigger, OnceTrigger)

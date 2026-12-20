@@ -566,3 +566,43 @@ async def test_status_code_does_not_promote_unverified_curtain_readings(tmp_path
         assert not house.controls
     finally:
         house.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_console_request_never_finishes_an_interrupted_plan(tmp_path, monkeypatch):
+    house = House(tmp_path, "light", [(prop("on", "bool"), False)])
+    try:
+        await house.grant_all()
+        planned = await house.plan("light.set", {"power": "on"})
+        assert planned.status == "planned"
+        before = house.app.state.core_rule_runtime.manual_until
+        request = planned.request
+        body = dict(target=request.target, operation=request.operation, desired=request.desired,
+                    expected_state_version=request.expected_state_version, event_id=request.idempotency_key)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=house.app),
+                                     base_url="http://127.0.0.1:8740",
+                                     headers={"Origin": "http://127.0.0.1:8740"}) as client:
+            for _ in range(2):
+                response = await client.post("/api/home/control", json=body)
+                assert response.status_code == 409 and not house.controls
+            assert house.app.state.core_rule_runtime.manual_until == before
+            body["event_id"] = str(uuid4())
+            response = await client.post("/api/home/control", json=body)
+            assert response.json()["status"] == "reported_match" and len(house.controls) == 1
+            held = house.app.state.core_rule_runtime.manual_until
+            same = await client.post("/api/home/control", json=body)
+            assert same.json()["action_id"] == response.json()["action_id"] and len(house.controls) == 1
+            assert house.app.state.core_rule_runtime.manual_until == held
+
+            # 请求进队后时间前移，等待结束不能重新赋予 15 秒有效期。
+            arrived = datetime.now(UTC)
+            instants = iter((arrived, arrived + timedelta(seconds=16)))
+            with monkeypatch.context() as clock:
+                clock.setattr("homeplane.home_experience.datetime",
+                              SimpleNamespace(now=lambda tz: next(instants, arrived + timedelta(seconds=16))))
+                late = await client.post("/api/home/control", json={**body, "event_id": str(uuid4())})
+            assert late.status_code == 409 and len(house.controls) == 1
+            assert house.app.state.core_rule_runtime.manual_until == held
+    finally:
+        await house.home_adapter.close()
+        house.close()

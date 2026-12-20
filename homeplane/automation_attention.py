@@ -47,10 +47,12 @@ class AutomationAttention:
                     kind='unconfirmed', title=title or (record.rule.intent if current else '先前的自动任务'),
                     at=run.created_at.isoformat(), timezone=None, record_current=current)
 
-    def status(self, clock):
+    def status(self, clock, records=None):
         if not self.manager.owner.owned:
             return dict(available=False, items=[], has_more=False)
-        records = {record.id: record for record in self.manager.records()}
+        if records is None:
+            records = self.manager.records()
+        records = {record.id: record for record in records}
         seen = {row[0] for row in self.db.execute('SELECT id FROM home_task_attention_seen')}
         items = []
         for identifier, state in clock.get('one_off_tasks', {}).items():

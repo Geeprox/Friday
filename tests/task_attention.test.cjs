@@ -15,10 +15,12 @@ test('the original home attention button carries the exact task entry into the w
  const missed=item(),f=fixture({modeReport:report([missed])});await settle();
  const scope=f.context;scope.AbortController=AbortController;scope.setInterval=()=>1;scope.clearInterval=()=>{};scope.setTimeout=()=>2;scope.clearTimeout=()=>{};
  scope.homeApi=async path=>path==='/api/rules/core/runtime'?{available:true,execution_state:'ready',...report([missed])}:path==='/api/embodied/safety/events'?{events:[]}:path==='/api/settings/arl/status'?null:{};
- let selected;scope.homeGo=(page,options)=>{assert.equal(page,'Automations');selected=options.attentionId;f.owner.selectAttention(selected);};
+ let selected,tab;scope.homeGo=(page,options)=>{assert.equal(page,'Automations');tab=options.automationTab;selected=options.attentionId;f.owner.selectAttention(selected);};
  const source=fs.readFileSync('homeplane/static/home-status.js','utf8').replace(/^import .*;$/gm,'').replace(/export /g,'');
  vm.runInContext('globalThis.homeOwner=(function(){'+source+';const root=document.createElement("aside");document.body.append(root);return mountHomeStatus(root,{api:homeApi,go:homeGo});})()',scope);
  await settle();await settle();const button=all(f.body).find(node=>node.attrs.class==='home-attention-item'&&node.textContent.includes(missed.title));assert(button);
+ const runtime=all(f.body).find(n=>n.attrs['aria-label']==='查看自动任务，需要检查');
+ assert(runtime);runtime.fire('click');assert.equal(tab,'owned');assert.equal(selected,undefined);
  button.fire('click');assert.equal(selected,missed.id);assert.equal(f.focused.textContent,missed.title);scope.homeOwner.dispose();f.owner.dispose();
 });
 
@@ -59,6 +61,9 @@ test('the original app route keeps the exact attention identifier across reload 
   requestedSafetyEvent:null,archiveVersion:0,archiveSetupVersion:0,lastTrace:null,stopArchivePlayer(){},render(){},history:{pushState(_a,_b,path){stored=path;}},
   experienceView:{selectTaskAttention(id){selected=id;}},$:()=>({setAttribute(){},focus(){}})});
  vm.runInContext(source.slice(start,source.indexOf('function button(',start)),scope);
+ scope.go('Automations',{automationTab:'owned'});
+ assert.equal(vm.runInContext('requestedAutomationTab',scope),'owned');
+ assert.equal(selected,null);stored=undefined;
  assert.equal(scope.pageLocation().attentionId,'d'.repeat(64));scope.go('Automations',{attentionId:'d'.repeat(64)});assert.equal(stored,undefined);assert.equal(selected,'d'.repeat(64));
  scope.go('Automations',{attentionId:'e'.repeat(64)});assert.equal(stored,'#automations?attention='+'e'.repeat(64));assert.equal(selected,'e'.repeat(64));
  scope.location.hash='#automations?attention=../invalid';assert.equal(scope.pageLocation().attentionId,null);

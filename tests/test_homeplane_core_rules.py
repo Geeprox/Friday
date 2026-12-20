@@ -1152,3 +1152,51 @@ async def test_live_rule_scopes_reads_to_trigger_and_target(tmp_path, monkeypatc
         assert set(sampled) == {"light", "contact"}
     finally:
         await cleanup(core, owner, runtime)
+
+
+@pytest.mark.asyncio
+async def test_automation_status_counts_enabled_rules_without_setting_a_mode(tmp_path):
+    core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
+    try:
+        assert runtime.status()["active_rule_count"] == 0
+        await enable(manager, await proposal(core, manager))
+        assert runtime.status()["active_rule_count"] == 1
+        assert runtime.status()["execution_state"] == "awaiting_mode"
+        await runtime.set_execution(False)
+        assert runtime.status()["execution_state"] == "paused"
+        assert not runtime.modes and not calls
+    finally:
+        await cleanup(core, owner, runtime)
+
+
+@pytest.mark.asyncio
+async def test_ingress_reuses_only_trigger_ids_until_rules_change(tmp_path, monkeypatch):
+    core, _, calls, _, _, _, owner, manager, runtime = await fixture(tmp_path)
+    try:
+        signal = event(core)
+        runtime.enqueue(core.adapter, [signal])
+        assert not runtime.queue
+        saved = await enable(manager, await proposal(core, manager))
+        other = signal.model_copy(update={"payload": {**signal.payload, "entity_id": "simulated:other"}})
+        reads = 0
+        original = manager.records
+
+        def records():
+            nonlocal reads
+            reads += 1
+            return original()
+
+        monkeypatch.setattr(manager, "records", records)
+        for _ in range(40):
+            runtime.enqueue(core.adapter, [other])
+        assert not runtime.queue and reads == 1
+        runtime.enqueue(core.adapter, [signal])
+        assert len(runtime.queue) == 1
+        runtime.queue.clear()
+        await manager.rollback(saved.id)
+        runtime.enqueue(core.adapter, [signal])
+        assert not runtime.queue and not calls
+        reads = 0
+        assert runtime.status()["active_rule_count"] == 0 and reads == 1
+    finally:
+        await cleanup(core, owner, runtime)

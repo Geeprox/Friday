@@ -33,7 +33,7 @@ function coverNotice(c){
  return reading+' · 故障状态待更新';
 }
 const stateText=c=>c.pending?'待更新':!c.available?'设备离线':coverNotice(c)||(modeNames[c.value]??String(c.value??(c.kind==='cover'?'位置待确认':'等待状态上报')));
-export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null,entityLabel,roomName,legacyConnections,legacyRules,openEvidenceRecording,archiveSettings=()=>{},requestArchiveSettings=false,onArchiveSettingsOpened=()=>{},developerMode=false,setDeveloperMode=()=>{},attentionId=null,recordingCamera=null,onOpenArchiveSettings}){
+export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null,entityLabel,roomName,legacyConnections,legacyRules,openEvidenceRecording,archiveSettings=()=>{},requestArchiveSettings=false,onArchiveSettingsOpened=()=>{},developerMode=false,setDeveloperMode=()=>{},attentionId=null,automationTab=null,recordingCamera=null,onOpenArchiveSettings}){
  let recognitionDebug=null;
  let automationView=null;
  let cameraPrivacy=null;
@@ -1171,7 +1171,7 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
  function drawAutomations(mode){
   automationView?.dispose();
   view.replaceChildren();
-  automationView=mountAutomations(view,{api,go,toast,legacyRules,attentionId,snapshot:{mode},
+  automationView=mountAutomations(view,{api,go,toast,legacyRules,attentionId,automationTab,snapshot:{mode},
    loadCatalog:signal=>api('/api/home/overview',undefined,{signal,headers:{
     'X-Friday-Refresh':'passive','X-Friday-View':'automations',
    }}),

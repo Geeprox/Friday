@@ -352,3 +352,51 @@ async def test_cancel_confirmed_same_catalog_read_does_not_disconnect_live_event
         await pending
     assert home.health()["transport"] == "online" and home.health()["continuous_subscription"]
     await home.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["end", "os", "consumer"])
+async def test_unexpected_stream_exit_recovers_without_replaying_old_state(failure):
+    service = Household()
+    home = MilocoHome(service)
+    await home.snapshot()
+    received, starts = [], []
+    gap, restored, stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def collect(events):
+        received.extend(events)
+        if events[0].kind == "observation-gap":
+            gap.set()
+        elif len(starts) > 1:
+            restored.set()
+
+    async def changes():
+        starts.append(asyncio.get_running_loop().time())
+        stream = "initial" if len(starts) == 1 else "restored"
+        params = dict(scope=service.scope, stream_id=stream)
+        yield dict(kind="open", seq=1, **params)
+        yield dict(kind="property", seq=2, did="one", iid="prop.2.1", value=len(starts),
+                   received_at_ms=int(datetime.now(UTC).timestamp()*1000), source="iot_push", **params)
+        if stream == "initial":
+            if failure == "os":
+                raise OSError("synthetic-private")
+            if failure == "consumer":
+                yield None
+            return
+        await stop.wait()
+
+    service.changes = changes
+    try:
+        await home.subscribe(event_sink=collect)
+        await asyncio.wait_for(gap.wait(), 1)
+        assert not home.health()["continuous_subscription"]
+        assert home.health()["observation_gap"] and "synthetic-private" not in str(home.health())
+        await home.subscribe(event_sink=collect)
+        await asyncio.wait_for(restored.wait(), 2)
+        assert home.connection_id == "restored" and not home.health()["observation_gap"]
+        assert len(starts) == 2 and starts[1] - starts[0] >= .4
+        assert [e.kind for e in received] == ["source-report", "observation-gap", "source-report"]
+        assert not any(e.payload.get("trigger_eligible") for e in received)
+    finally:
+        await home.close()
+    assert home._task.done() and not home.connection_id

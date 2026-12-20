@@ -7,6 +7,20 @@ const icon=name=>h('span',null,{class:'icon icon-'+name,'aria-hidden':'true'});
 const service=(label,state,text)=>({label,state,text});
 const reviews={visual:'画面复核',sound:'声音复核'};
 
+function automaticService(rules){
+ const row=(state,text)=>service('自动任务',state,text);
+ if(!rules)return row('unknown','未更新');
+ if(rules.worker_failure)return row('warning','需要检查');
+ if(!rules.available)return row('waiting','未就绪');
+ if(rules.automatic_enabled===false)return row('off','已暂停');
+ if(rules.task_attention?.items?.length)return row('warning','需要检查');
+ if(rules.clock?.scheduled_count>0&&rules.clock.state==='recovering')return row('waiting','定时任务恢复中');
+ if(rules.worker_running===false)return row('waiting','正在启动');
+ if(rules.active_rule_count===0&&!rules.pending_count&&!rules.queued_count)return row('off','暂无待运行任务');
+ if(rules.execution_state==='ready')return row('on','运行中');
+ return row('waiting',({manual:'手动控制中',sleeping:'睡眠模式',starting:'正在启动'}[rules.execution_state]||'等待家庭状态'));
+}
+
 function reviewServices(worker){
  if(!worker?.owned||worker.capture_enabled===false||worker.state==='unavailable')return [];
  return Object.entries(reviews).flatMap(([review,label])=>{
@@ -88,8 +102,7 @@ function voiceService(worker){
 }
 export function homeServiceSummary({worker=null,infrastructure=null,rules=null,arl=null,simulated=false}={}){
  const rows=[perceptionService(worker),voiceService(worker)];
- const automatic=rules?.execution_state,clockRecovering=rules?.clock?.scheduled_count>0&&rules.clock.state==='recovering';
- rows.push(service('自动任务',!rules?'unknown':rules.worker_failure?'warning':!rules.available?'waiting':rules.automatic_enabled===false?'off':automatic==='ready'&&!clockRecovering?'on':'waiting',!rules?'未更新':rules.worker_failure?'需要检查':!rules.available?'未就绪':rules.automatic_enabled===false?'已暂停':clockRecovering?'定时任务恢复中':({ready:'运行中',manual:'手动控制中',sleeping:'睡眠模式',starting:'正在启动',awaiting_mode:'等待家庭状态'}[automatic]||'等待家庭状态')));
+ rows.push(automaticService(rules));
  if(worker?.configured){const recording=worker.safety_recording,state=recording?.state;rows.push(service('异常记录',worker.capture_enabled===false?'off':!worker.owned?'waiting':state==='unavailable'?'warning':state==='off'?'off':state==='ready'?'on':['saving','recovering'].includes(state)?'waiting':'unknown',worker.capture_enabled===false?'已暂停':!worker.owned?'待命':({unavailable:'需要检查',off:'已暂停',ready:'已就绪',saving:'正在保存',recovering:'正在恢复'}[state]||'未更新')));}
  const agent=arl?arlRuntimePresentation(arl):null;
  rows.push(service('智能服务',!agent?'unknown':agent.connected?'on':['disabled','sdk_missing','not_running'].includes(agent.state)?'off':['disconnected','unsafe_configuration'].includes(agent.state)?'warning':'waiting',!agent?'未更新':agent.connected?'已连接':['disabled','sdk_missing','not_running'].includes(agent.state)?'未启用':({registering:'正在连接',handshake_required:'尚未连接',upgrade_required:'需要更新'}[agent.state]||agent.label)));
@@ -152,9 +165,10 @@ export function mountHomeStatus(root,{api,go,devices=[],simulated=false,onDevice
  const serviceRows=new Map();
  for(const [label,review] of [['语音交互'],['自动任务'],['异常记录'],['智能服务'],
     ...Object.entries(reviews).map(([review,label])=>[label,review])]){
-  const value=h(review?'span':'dd');
-  const control=review?add(button(null,()=>go('Safety',{review}),{class:'runtime-review-open'}),value,icon('chevron-right')):null;
-  const group=add(h('div',null,review?{class:'runtime-review'}:{}),h('dt',label),control?add(h('dd'),control):value);
+  const open=review?()=>go('Safety',{review}):label==='自动任务'?()=>go('Automations',{automationTab:'owned'}):null;
+  const value=h(open?'span':'dd');
+  const control=open?add(button(null,open,{class:'runtime-review-open'}),value,icon('chevron-right')):null;
+  const group=add(h('div',null,open?{class:'runtime-review'}:{}),h('dt',label),control?add(h('dd'),control):value);
   serviceRows.set(label,{group,value,control});
   list.append(group);
  }

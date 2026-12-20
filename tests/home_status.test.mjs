@@ -115,6 +115,11 @@ test('automatic intent alone does not report a running automation service',()=>{
  }
  assert.equal(row({available:true,automatic_enabled:true,execution_state:'ready'}).state,'on');
  assert.equal(row({available:true,automatic_enabled:false,execution_state:'ready'}).text,'已暂停');
+ const empty={available:true,automatic_enabled:true,worker_running:true,active_rule_count:0,execution_state:'awaiting_mode'};
+ assert.equal(row(empty).text,'暂无待运行任务');
+ for(const [overrides,text]of [[{active_rule_count:1},'等待家庭状态'],[{worker_failure:'error'},'需要检查'],[{available:false},'未就绪'],[{automatic_enabled:false},'已暂停'],[{worker_running:false},'正在启动'],[{task_attention:{items:[{}]}},'需要检查']]){
+  assert.equal(row({...empty,...overrides}).text,text);
+ }
  const recovering=row({available:true,automatic_enabled:true,execution_state:'ready',clock:{scheduled_count:1,state:'recovering'}});
  assert.equal(recovering.text,'定时任务恢复中');assert.equal(recovering.state,'waiting');
 });

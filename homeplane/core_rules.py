@@ -518,6 +518,8 @@ class CoreRuleRuntime:
         self.modes = {}
         self.mode_deadline = 0
         self.mode_generation = -1
+        self._trigger_generation = -1
+        self._trigger_entities = frozenset()
         self.execution_enabled = True
         self.manual_until = 0.0
         self.mode_source_guard = None
@@ -577,15 +579,18 @@ class CoreRuleRuntime:
         if any(e.kind == "observation-gap" for e in events):
             self._discard_live_work("observation_gap_no_replay")
         # 普通遥测仍入账，但无需逐帧读取规则或重新计算日历。待执行动作仍及时复核。
-        targets = None
         for event in events:
             if not self._live_trigger(event) or event.payload.get("trigger_eligible") is not True:
                 continue
-            if targets is None:
-                targets = {r.rule.trigger.entity for r in self.manager.records()
-                           if r.enabled and not isinstance(r.rule.trigger, CLOCK_TRIGGERS)}
+            # 只复用候选实体集合。每次规则变更都会递增版本，执行前仍核对规则和授权。
+            if self._trigger_generation != self.manager.generation:
+                self._trigger_entities = frozenset(
+                    r.rule.trigger.entity for r in self.manager.records()
+                    if r.enabled and not isinstance(r.rule.trigger, CLOCK_TRIGGERS)
+                )
+                self._trigger_generation = self.manager.generation
             entity = event.payload.get("entity_id")
-            if isinstance(entity, str) and entity in targets:
+            if isinstance(entity, str) and entity in self._trigger_entities:
                 if len(self.queue) >= 32:
                     self._recover_live_gap("live_event_queue_overflow_no_replay")
                     break
@@ -845,8 +850,13 @@ class CoreRuleRuntime:
                            'manual' if self.modes['home.manual'].value else
                            'sleeping' if self.modes['home.sleep'].value else
                            'starting' if not worker_running else 'ready')
-        clock = self.clock.status()
+        records = self.manager.records()
+        clock = self.clock.status(records)
+        # 已完成或过期的一次性任务不再等待家庭模式。沿用同一次读取的记录。
+        active_count = clock["scheduled_count"] + sum(
+            r.enabled and not isinstance(r.rule.trigger, CLOCK_TRIGGERS) for r in records)
         return {
+            "active_rule_count": active_count,
             "available": available,
             "simulated": False,
             "backend": "home_core",
@@ -864,7 +874,7 @@ class CoreRuleRuntime:
             "worker_failure": self.failure,
             "seen_live_ingress_count": self.seen_ingress,
             "clock": clock,
-            "task_attention": self.attention.status(clock),
+            "task_attention": self.attention.status(clock, records),
             "runs": [
                 json.loads(r[0])
                 for r in self.store.connection.execute(

@@ -521,21 +521,36 @@ class MilocoHome(SourceContextProvider):
             return
 
         async def consume():
+            # 上游负责常规重连。迭代器本身退出或处理帧失败时，也要撤销旧输入并重新建联。
+            delay = .5
             try:
-                async with aclosing(self.service.changes()) as stream:
-                    async for frame in stream:
-                        if frame.get("kind") == "open" and (
-                            frame.get("scope") != self.scope or frame.get("stream_id") != self.connection_id
-                        ):
-                            try:
-                                # 打开事件流只需核对当前成员与规格，由具体查询决定采样范围。
-                                await self.query_snapshot(MilocoQuerySelection())
-                            except (ValueError, OSError, httpx.HTTPError):
-                                if hasattr(self.service, "invalidate_stream"):
-                                    self.service.invalidate_stream()
-                                continue
-                        async with self._lock:
-                            self._receive(frame)
+                while not self._closed:
+                    started = time.monotonic()
+                    reason = "stream_ended"
+                    try:
+                        async with aclosing(self.service.changes()) as stream:
+                            async for frame in stream:
+                                if frame.get("kind") == "open" and (
+                                    frame.get("scope") != self.scope or frame.get("stream_id") != self.connection_id
+                                ):
+                                    # 只刷新目录和规格。空闲恢复不应触发整屋属性读取。
+                                    await self.query_snapshot(MilocoQuerySelection())
+                                async with self._lock:
+                                    if self._closed:
+                                        return
+                                    self._receive(frame)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        reason = "stream_interrupted"
+                    if self._closed:
+                        return
+                    async with self._lock:
+                        self._receive({"kind": "gap", "scope": self.scope, "reason": reason})
+                    if time.monotonic() - started >= 30:
+                        delay = .5
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 30)
             finally:
                 self._disconnect_stream()
 

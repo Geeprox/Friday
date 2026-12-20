@@ -161,3 +161,16 @@ test('退出时取消未完成的设备目录，迟到的回答不会再打开�
  gate.resolve();await settle();
  assert.equal(form(f),undefined);
 });
+
+test('空规则列表在打开编辑器前不读取整屋设备目录',async()=>{
+ let calls=0;
+ const f=fixture({existing:false,loadCatalog:async({data,snapshot})=>{
+  calls++;return {...data,simulated:true,automation_catalog:snapshot};
+ }});
+ try{
+  await settle();f.by('button','自动运行').fire('click');await settle();
+  assert.equal(calls,0);
+  f.by('button','设置第一条自动化').fire('click');await settle();
+  assert.equal(calls,1);assert.ok(form(f));
+ }finally{f.owner.dispose();}
+});

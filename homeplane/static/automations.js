@@ -77,11 +77,11 @@ function editorInputs(data,snapshot){
  }
  return {controls,byControl,readings,names,triggerEntities,measurementNames,measurements};
 }
-export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,attentionId=null,loadCatalog=null}){
+export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,attentionId=null,automationTab=null,loadCatalog=null}){
  let alive=true,tab='scenes',listing=null,scenes=null,editor=null,dialog=null,query='',modeView=null;
  let focusRecord=null;
  let clockReport=null,taskAttentionView=null,requestedAttention=attentionId;const clockViews=new Map();
- if(attentionId)tab='owned';
+ if(attentionId||automationTab==='owned')tab='owned';
  function updateClock(report){clockReport=report?.clock?.one_off_tasks||{};for(const[id,show]of clockViews)show(clockReport[id]);taskAttentionView?.update(report?.task_attention||null);}
  const view=h('div',null,{class:'automation-workspace'});root.append(view);
  let catalogInputs=loadCatalog?null:editorInputs(data,snapshot);
@@ -192,7 +192,9 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
   }
   const attentionSlot=h('div');content.append(attentionSlot);taskAttentionView=mountTaskAttention(attentionSlot,{api,go,toast,getRecord:id=>newest().find(record=>record.id===id),onEdit:openEditor,onReload:refresh,onEmpty:()=>{const title=view.querySelector('h2');title?.setAttribute('tabindex','-1');title?.focus();},attentionId:requestedAttention});
   modeView=mountAutomationMode(content,{api,toast,onStatus:updateClock});
-  if(!catalogInputs){
+  if(!listing&&pending.has(tab)){content.append(h('p','正在读取自动化…',{role:'status'}));return;}
+  if(!listing){content.append(h('p','自动化状态暂时无法读取，请重新读取。'),button('重新读取',()=>refresh()));return;}
+  if(!catalogInputs&&listing.records?.length){
    if(loadFailed){
     content.append(h('p','自动化设备目录暂时无法读取。'),button('重新读取',()=>{void prepareEditor();draw();}));
    }else{
@@ -201,10 +203,8 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
    }
    return;
   }
-  if(!listing&&pending.has(tab)){content.append(h('p','正在读取自动化…',{role:'status'}));return;}
-  if(!listing){content.append(h('p','自动化状态暂时无法读取，请重新读取。'),button('重新读取',()=>refresh()));return;}
   const list=h('div',null,{class:'owned-automation-list'});content.append(list);
-  if(!newest().length)list.append(add(h('div',null,{class:'automation-empty'}),h('h3','还没有 Friday 自动化'),h('p','例如：玄关有人时开灯，或主卧窗帘关闭后关灯。'),button('设置第一条自动化',()=>openEditor(),{class:'primary'})));
+  if(!newest().length)list.append(add(h('div',null,{class:'automation-empty'}),h('h3','还没有 Friday 自动化'),h('p','可以先试试有人经过玄关时开灯。'),button('设置第一条自动化',()=>openEditor(),{class:'primary'})));
   for(const record of newest()){
    const oneOff=record.rule.trigger.type==='once',row=h('article',null,{class:'owned-automation'});
    const title=h('h3',record.rule.intent,{tabindex:'-1'}),origin=record.catalog_origin;

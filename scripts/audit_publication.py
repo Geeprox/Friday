@@ -35,6 +35,8 @@ SYNTHETIC_MEDIA = {
     # 从隔离浏览器的模拟家庭与房间截取，按本次确认的字节放行。
     'docs/screenshots/recordings-progress.png':
         'b4a148d785e264c178903c9702fc87ccfe81bab861fe53ccfc7266921cb9486a',
+    'docs/screenshots/automation-idle.png':
+        '35b182008302adeacdc919766d5678706fa519fb9917b090c4122720eb7b42ca',
     'docs/screenshots/automation-overview.png':
         '5ff816a3d507fe618217e1d11724bfa83f19a1e916c9cc2e77408c5da61d7e98',
     'docs/screenshots/camera-suspended.png':
