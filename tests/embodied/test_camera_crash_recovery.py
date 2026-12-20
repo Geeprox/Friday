@@ -63,7 +63,7 @@ async def eventually(predicate):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('closed,offline',[(False,False),(True,False),(True,True)])
-async def test_sigkill_restores_exact_baseline_without_opening_shutter(tmp_path,closed,offline):
+async def test_sigkill_restores_native_defaults_only_while_open(tmp_path,closed,offline):
     folder=tmp_path/'cameras'/'cam_1111111111';folder.mkdir(parents=True)
     path=folder/'ptz-lease.json'
     original=dict(camera_power=True,cruise=True,human_tracking=False,pet_tracking=True,
@@ -82,6 +82,7 @@ async def test_sigkill_restores_exact_baseline_without_opening_shutter(tmp_path,
         assert not (tmp_path/'guardian-repair-started').exists(), 'No guardian device access while owner lives'
         changed=json.loads((tmp_path/'device.json').read_text())
         assert all(changed[name] is False for name in FLAGS)
+        writes_before = (tmp_path/'writes.jsonl').read_bytes()
         if closed:changed['camera_power']=False
         changed['active_preset']=2
         (tmp_path/'device.json').write_text(json.dumps(changed))
@@ -95,10 +96,17 @@ async def test_sigkill_restores_exact_baseline_without_opening_shutter(tmp_path,
         stdout,stderr=await asyncio.to_thread(guardian.communicate,timeout=5)
         assert guardian.returncode==0,stderr.decode()
         result=json.loads((tmp_path/'device.json').read_text())
-        assert {k:result[k] for k in FLAGS}=={k:original[k] for k in FLAGS}
+        receipt = json.loads(path.read_text())
+        if closed:
+            assert result == changed
+            assert (tmp_path/'writes.jsonl').read_bytes() == writes_before
+            assert receipt['status'] == 'privacy_released'
+            assert receipt['deferred_native'] == {k: True for k in FLAGS if original[k]}
+        else:
+            assert {k:result[k] for k in FLAGS} == {k:original[k] for k in FLAGS}
+            assert receipt['status'] == 'restored'
         assert result['camera_power'] is not closed
         assert result['active_preset']==(2 if closed else 1)
-        assert json.loads(path.read_text())['status']=='restored'
         writes=[json.loads(row) for row in (tmp_path/'writes.jsonl').read_text().splitlines()]
         assert ['camera_power',True] not in writes
     finally:
@@ -133,8 +141,10 @@ async def test_lock_fences_same_pid_and_stale_guardian(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_legacy_pending_lease_restores_flags_despite_old_disabled_policy(tmp_path):
-    state=dict(camera_power=False,cruise=False,human_tracking=False,pet_tracking=False,human_close_up=False)
+@pytest.mark.parametrize("closed", [True, False])
+async def test_legacy_pending_lease_respects_shutter_before_restoring_flags(tmp_path, closed):
+    state=dict(camera_power=not closed,cruise=False,human_tracking=False,pet_tracking=False,human_close_up=False,
+               active_preset=1)
     before=dict(state,cruise=True,pet_tracking=True)
     path=tmp_path/'lease.json'
     path.write_text(json.dumps(dict(version=1,pid=-1,status='owned',restore_native=False,
@@ -143,8 +153,12 @@ async def test_legacy_pending_lease_restores_flags_despite_old_disabled_policy(t
     async def write(name,value):writes.append((name,value));state[name]=value
     io=SimpleNamespace(read=AsyncMock(side_effect=lambda:dict(state)),write=write,close=AsyncMock())
     assert await restore_camera(path=path,transport_factory=lambda _:io)
-    assert state['cruise'] and state['pet_tracking']
-    assert not state['camera_power'] and not any(name=='active_preset' for name,_ in writes)
+    if closed:
+        assert not writes
+        assert json.loads(path.read_text())['deferred_native'] == dict(cruise=True, pet_tracking=True)
+    else:
+        assert state['cruise'] and state['pet_tracking']
+    assert state['camera_power'] is not closed and not any(name=='active_preset' for name,_ in writes)
 
 
 @pytest.mark.asyncio

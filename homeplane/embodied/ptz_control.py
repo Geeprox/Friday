@@ -15,7 +15,8 @@ import secrets
 import stat
 import time
 
-from homeplane.embodied.camera_state import atomic, read_lease
+from homeplane.embodied.camera_provenance import camera_source_context
+from homeplane.embodied.camera_state import RELEASED, atomic, read_lease
 from homeplane.embodied.paths import PRIVATE, camera, camera_storage
 
 FLAGS = dict.fromkeys(('cruise', 'human_tracking', 'pet_tracking', 'human_close_up'))
@@ -39,6 +40,7 @@ class Transport:
 
         selected = camera(camera_id)
         self.selected = selected
+        self.source_context = camera_source_context(selected)
         self.refs = camera_properties(selected)
         self.did = selected["device"]["did"]
         self.region = selected.get('region', 'cn')
@@ -80,7 +82,7 @@ class Transport:
             rows = [r for r in result if isinstance(r, dict)
                     and str(r.get("did")) == str(self.did)
                     and (r.get("siid"), r.get("piid")) == (siid, piid)]
-            if len(rows) != 1 or rows[0].get("code") != 0:
+            if len(rows) != 1 or type(rows[0].get("code")) is not int or rows[0]["code"] != 0:
                 raise RuntimeError("incomplete_camera_readback")
             values[name] = rows[0].get("value")
         return values
@@ -163,11 +165,20 @@ class CameraLease:
             self.snapshot["events"] = self.events
             atomic(self.path, self.snapshot)
 
-    async def read_until(self, expected, seconds=5):
+    @staticmethod
+    def _matches(result, expected):
+        return all(type(result.get(k)) is type(v) and result[k] == v for k, v in expected.items())
+
+    async def read_until(self, expected, seconds=5, *, verify_control=False):
         deadline = time.monotonic() + seconds
         while True:
             result = await self.io.read()
-            if all(result.get(k) == v for k, v in expected.items()):
+            if verify_control:
+                self._verify_control(result)
+            if expected.get("camera_power") is True and result.get("camera_power") is not True:
+                raise RuntimeError("privacy_shutter_closed" if result.get("camera_power") is False
+                                   else "camera_state_unavailable")
+            if self._matches(result, expected):
                 return result
             if time.monotonic() >= deadline:
                 raise RuntimeError("camera_readback_timeout")
@@ -182,9 +193,10 @@ class CameraLease:
             raise
 
     async def _acquire(self):
+        prior = {}
         if self.path.exists():
             prior = read_lease(self.path)
-            if prior.get("status") != "restored":
+            if prior.get("status") not in RELEASED:
                 # Version 2 uses the OS lock, which survives PID reuse safely.
                 if prior.get('version', 1) < 2 and alive(prior.get("pid")) and prior.get("pid") != os.getpid():
                     raise RuntimeError("camera_owned_by_live_process")
@@ -199,13 +211,19 @@ class CameraLease:
         original = {k: before[k] for k in flags}
         if any(type(value) is not bool for value in original.values()):
             raise RuntimeError('incomplete_camera_readback')
-        if "camera_power" in before:
-            original["camera_power"] = before["camera_power"]
+        source = getattr(self.io, "source_context", None)
+        if prior.get("status") == "privacy_released" and source and prior.get("source_context") == source:
+            # 仅继承本镜头原先开启、被本地接管暂时关闭的开关。不继承旧预置位或开镜意图。
+            for name in flags:
+                if prior.get("deferred_native", {}).get(name) is True and before[name] is False:
+                    original[name] = True
+        original["camera_power"] = True
         if self.initial_baseline and not self.path.exists():
             original.update(self.initial_baseline)
         self.snapshot = {
             "version": 2,
             "lease_id": secrets.token_hex(16),
+            "source_context": source,
             "owner_token": os.environ.get('FRIDAY_CAMERA_OWNER'),
             "pid": os.getpid(),
             "status": "acquiring",
@@ -219,13 +237,18 @@ class CameraLease:
         self.events = []
         atomic(self.path, self.snapshot)
         try:
+            current = before
             for name in flags:
-                if before[name] is not False:
+                if current.get(name) is True:
                     await self.io.write(name, False)
+                    current = await self.io.read()
+                    if current.get("camera_power") is not True:
+                        raise RuntimeError("privacy_shutter_closed" if current.get("camera_power") is False
+                                           else "camera_state_unavailable")
             expected = {name: False for name in flags}
-            if "camera_power" in before:
-                expected["camera_power"] = True
-            after = await self.read_until(expected)
+            expected["camera_power"] = True
+            after = (current if current is not before and self._matches(current, expected)
+                     else await self.read_until(expected))
             raw = after["presets"]
             raw = json.loads(raw) if isinstance(raw, str) else raw
             for p in raw:
@@ -238,18 +261,24 @@ class CameraLease:
             self.active = after["active_preset"]
             self.snapshot["status"] = "owned"
             self.event("acquired", disabled=list(flags))
-        except BaseException:
-            await self._restore()
+        except BaseException as error:
+            if str(error) == "privacy_shutter_closed":
+                self._release_closed(dict.fromkeys(flags, False), flags)
+            else:
+                await self._restore()
             raise
 
     async def require_cruise_control(self):
         """发送 Friday 巡航步进前重新确认米家自动转向的所有权。"""
         if self.lock_fd is None or not self.snapshot or self.snapshot.get('status') != 'owned':
             raise RuntimeError('camera_not_owned')
-        current = await self.io.read()
+        self._verify_control(await self.io.read())
+
+    def _verify_control(self, current):
         if self.lock_fd is None or not self.snapshot or self.snapshot.get('status') != 'owned':
             raise RuntimeError('camera_not_owned')
         if current.get('camera_power') is False:
+            self._release_closed(current, self.flags)
             raise RuntimeError('privacy_shutter_closed')
         flags = self.flags
         if current.get('camera_power') is not True or any(type(current.get(flag)) is not bool for flag in flags):
@@ -258,17 +287,14 @@ class CameraLease:
             raise RuntimeError('native_camera_control_active')
 
     async def move(self, preset):
-        if self.lock_fd is None or not self.snapshot or self.snapshot.get('status') != 'owned':
-            raise RuntimeError('camera_not_owned')
-        if (await self.io.read()).get('camera_power') is not True:
-            raise RuntimeError('privacy_shutter_closed')
+        await self.require_cruise_control()
         # Existing favourite IDs only. Never modify the household's preset definitions.
         if preset not in {p["idx"] for p in self.presets}:
             raise ValueError("unknown_preset")
         began = time.monotonic()
         await self.io.write("active_preset", int(preset))
         self.event("preset_command_accepted", preset=preset)
-        await self.read_until({"active_preset": preset})
+        await self.read_until({"active_preset": preset}, verify_control=True)
         self.active = preset
         self.event("preset_acknowledged", preset=preset, latency_ms=round((time.monotonic() - began) * 1000))
 
@@ -283,99 +309,105 @@ class CameraLease:
             before_send()
             self.event("preset_command_start", preset=preset)
 
-        if (await self.io.read()).get('camera_power') is not True:
-            raise RuntimeError('privacy_shutter_closed')
+        await self.require_cruise_control()
         await self.io.recall(preset, dispatch)
         self.event("preset_command_accepted", preset=preset, transport="miloco")
-        await self.read_until({"active_preset": preset})
+        await self.read_until({"active_preset": preset}, verify_control=True)
         self.active = preset
         self.event("preset_acknowledged", preset=preset, latency_ms=round((time.monotonic() - began) * 1000))
 
-    async def release(self):
+    async def release(self, *, shutter_closed=False):
         try:
-            if self.snapshot and self.snapshot.get('status') != 'restored':
+            if self.snapshot and self.snapshot.get('status') not in RELEASED:
                 self.claim()
                 current = read_lease(self.path)
                 if current.get('lease_id') != self.snapshot.get('lease_id'):
                     raise RuntimeError('stale_camera_lease')
+                if current.get("status") in RELEASED:
+                    self.snapshot = current
+                    return True
+                # 采集侧已读回遮蔽，不能用另一条可能滞后的状态再次恢复控制。
+                if shutter_closed and self.snapshot.get("status") == "owned":
+                    return self._release_closed(dict.fromkeys(self.flags, False), self.flags)
                 return await self._restore()
             return True
         finally:
             self.unclaim()
 
+    def _release_closed(self, current, flags):
+        """确认遮蔽即交还控制，不向遮蔽中的设备写入开关、位置或电源。"""
+        original = self.snapshot["before"]
+        deferred = {k: True for k in flags if original[k] is True and current.get(k) is False}
+        self.snapshot.update(status="privacy_released", restore_errors=[], deferred_native=deferred,
+                             source_context=getattr(self.io, "source_context", None),
+                             manual_preview_close_preserved=True, restore_view=False)
+        self.event("privacy_released", deferred=len(deferred))
+        return True
+
     async def _restore(self):
-        if not self.snapshot or self.snapshot.get("status") == "restored":
+        if not self.snapshot or self.snapshot.get("status") in RELEASED:
             return True
-        # Old in-progress leases also restore the original flags, even if an old
-        # worker saved restore_native=False. Never replace the baseline on retry.
-        before = self.snapshot.get('before', {})
-        flags = tuple(name for name in self.flags if name != 'human_close_up' or name in before)
+        before = self.snapshot.get("before", {})
+        flags = tuple(name for name in self.flags if name != "human_close_up" or name in before)
         if any(type(before.get(name)) is not bool for name in flags):
-            raise ValueError('invalid_camera_lease')
-        self.snapshot['restore_native'] = True
-        self.snapshot["status"] = "restoring"
+            raise ValueError("invalid_camera_lease")
+        self.snapshot.update(restore_native=True, status="restoring")
         atomic(self.path, self.snapshot)
         errors = []
-        returned_preset = False
-        try:
+        current = {}
+
+        async def refresh():
+            nonlocal current
             current = await self.io.read()
-        except Exception:
-            self.snapshot.update(status='restore_pending', restore_errors=['camera_readback_unavailable'])
-            self.event('restore', ok=False)
-            return False
-        restore_view = self.snapshot.get("restore_view", True)
-        # 后台取流重连和退出时只交还原开关，不派发没有视角凭据的预置位动作。
-        try:
-            if restore_view and current.get("camera_power") is True:
-                await self.io.write("cruise", False)
-                await self.io.write("human_tracking", False)
-                await self.io.write("pet_tracking", False)
-                current = await self.io.read()
-            if restore_view and current.get("camera_power") is True:
-                await self.io.write("active_preset", self.snapshot["return_preset"])
-                returned_preset = True
-        except Exception as e:
-            errors.append(type(e).__name__)
-        for name in reversed(flags):
-            if not restore_view and current.get(name) is before[name]:
-                continue
+            if current.get("camera_power") is not True:
+                raise RuntimeError("privacy_shutter_closed" if current.get("camera_power") is False
+                                   else "camera_state_unavailable")
+
+        async def write(name, value):
             try:
-                await self.io.write(name, before[name])
-            except Exception as e:
-                errors.append(name + ":" + type(e).__name__)
-        expected = {name: before[name] for name in flags}
-        if returned_preset:expected['active_preset'] = self.snapshot['return_preset']
-        if 'camera_power' in before:
-            try:
-                current = await self.io.read()
-                if current.get("camera_power") is False and before['camera_power'] is True:
-                    self.snapshot["manual_preview_close_preserved"] = True
-                # Only undo a temporary explicit opening. Never restore power-on
-                # or require it in readback after a newer manual close.
-                elif before['camera_power'] is False:
-                    intent_path=self.path.parent/'power-intent.json'
-                    intent=read_lease(intent_path) if intent_path.exists() else {}
-                    if (intent.get('enabled') is True and type(intent.get('at')) in (int,float)
-                            and intent['at']>self.snapshot.get('acquired_at',0)):
-                        self.snapshot['newer_explicit_open_preserved']=True
-                        expected.pop('camera_power',None)
-                        preserve_open=True
-                    else:preserve_open=False
-                    if not preserve_open:
-                        await self.io.write("camera_power", False)
-                        expected['camera_power'] = False
-            except Exception as e:
-                errors.append("camera_power:" + type(e).__name__)
+                await self.io.write(name, value)
+            except Exception as error:
+                errors.append(name + ":" + type(error).__name__)
+            # 一次写入期间也可能发生隐私切换。后续动作不能沿用第一次读数。
+            await refresh()
+
         try:
-            result = await self.read_until(expected)
-            mismatch = [k for k, v in expected.items() if result[k] != v]
-            if mismatch:
-                errors.extend(mismatch)
-            self.snapshot["restored_readback"] = {k: result[k] for k in expected}
-        except Exception as e:
-            errors.append("readback:" + type(e).__name__)
-        self.snapshot["status"] = "restore_pending" if errors else "restored"
-        self.snapshot["restore_errors"] = errors
+            if self.snapshot.get("source_context") not in (None, getattr(self.io, "source_context", None)):
+                raise ValueError("camera_source_changed")
+            await refresh()
+            expected = {name: before[name] for name in flags}
+            if self.snapshot.get("restore_view", True):
+                for name in ("cruise", "human_tracking", "pet_tracking"):
+                    if current.get(name) is True:
+                        await write(name, False)
+                if (not errors and all(current.get(k) is False for k in ("cruise", "human_tracking", "pet_tracking"))
+                        and current.get("active_preset") != self.snapshot["return_preset"]):
+                    await write("active_preset", self.snapshot["return_preset"])
+                    expected["active_preset"] = self.snapshot["return_preset"]
+            for name in reversed(flags):
+                if current.get(name) is not before[name]:
+                    await write(name, before[name])
+            expected["camera_power"] = True
+            if before.get("camera_power") is False:
+                # 兼容旧版临时开镜。新的明确开启指令优先，绝不代用户重新开启。
+                intent_path = self.path.parent / "power-intent.json"
+                intent = read_lease(intent_path) if intent_path.exists() else {}
+                if (intent.get("enabled") is True and type(intent.get("at")) in (int, float)
+                        and intent["at"] > self.snapshot.get("acquired_at", 0)):
+                    self.snapshot["newer_explicit_open_preserved"] = True
+                else:
+                    await self.io.write("camera_power", False)
+                    expected["camera_power"] = False
+            if not errors:
+                result = current if self._matches(current, expected) else await self.read_until(expected)
+                self.snapshot["restored_readback"] = {k: result[k] for k in expected}
+        except Exception as error:
+            if current.get("camera_power") is False:
+                return self._release_closed(current, flags)
+            if str(error) == "privacy_shutter_closed":
+                return self._release_closed(dict(current, camera_power=False), flags)
+            errors.append("camera_readback_unavailable")
+        self.snapshot.update(status="restore_pending" if errors else "restored", restore_errors=errors)
         self.event("restore", ok=not errors)
         return not errors
 
@@ -558,7 +590,7 @@ async def restore_camera(camera_id=None, *, path=None, owner_token=None, transpo
     io = None
     try:
         data = read_lease(path)
-        if data.get('status') == 'restored' or owner_token is not None and data.get('owner_token') != owner_token:
+        if data.get('status') in RELEASED or owner_token is not None and data.get('owner_token') != owner_token:
             return True
         if data.get('version', 1) < 2 and alive(data.get('pid')):
             raise RuntimeError('camera_owner_still_running')

@@ -5,6 +5,9 @@ import os
 import stat
 import tempfile
 
+# 两种终态都已退出控制。隐私遮蔽时不写设备，未交还的原厂开关只保留在本地。
+RELEASED = ("restored", "privacy_released")
+
 
 def atomic(path, data):
     fd, name = tempfile.mkstemp(prefix='.ptz-', dir=path.parent)

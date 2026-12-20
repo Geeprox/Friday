@@ -36,6 +36,9 @@ class FrameHistory:
     def __init__(self):
         self.preview = deque(maxlen=MAX_SPANS)
         self.recognition = deque(maxlen=MAX_SPANS)
+        self.shutters = deque(maxlen=MAX_SPANS)
+        self.closed_at = None
+        self.tracking_since = None
         self.last = 0.
         self.received = -1.
 
@@ -43,26 +46,45 @@ class FrameHistory:
         if now < self.last:
             self.preview.clear()
             self.recognition.clear()
+            self.shutters.clear()
+            self.closed_at = None
+            self.tracking_since = None
             self.received = -1.
         self.last = now
+
+    def shutter(self, now, closed):
+        """仅记录已确认的遮蔽边界。重新探测本身不代表镜头已开启。"""
+        self._advance(now)
+        if closed:
+            if self.closed_at is None:
+                self.closed_at = now
+            self.clear(now)
+        elif self.closed_at is not None:
+            if self.closed_at < now:
+                _append(self.shutters, self.closed_at, now)
+            self.closed_at = None
 
     def clear(self, now, *, preview=True):
         self._advance(now)
         _cut(self.recognition, now)
         if preview:
             _cut(self.preview, now)
+            self.tracking_since = None
             self.received = -1.
 
     def show(self, now, stamp):
         self._advance(now)
-        if valid_number(stamp) and 0 <= now - stamp < PREVIEW_FRESH:
+        if self.closed_at is None and valid_number(stamp) and 0 <= now - stamp < PREVIEW_FRESH:
             _append(self.preview, now, stamp + PREVIEW_FRESH)
 
     def publish(self, now, stamp, view, regions):
         self._advance(now)
-        if not valid_number(stamp) or not 0 <= now - stamp < FRESH or stamp <= self.received:
+        if (self.closed_at is not None or not valid_number(stamp)
+                or not 0 <= now - stamp < FRESH or stamp <= self.received):
             return False
         self.received = stamp
+        if self.tracking_since is None:
+            self.tracking_since = now
         if view not in VIEWS:
             view = "unknown"
         areas = {k: regions[k] for k in CARE_REGIONS if regions.get(k) in ("visible", "partial")} if (
@@ -82,4 +104,11 @@ class FrameHistory:
             while rows and rows[0][1] <= now - HISTORY_SECONDS:
                 rows.popleft()
             return [row.copy() for row in rows]
-        return dict(at=now, preview=recent(self.preview), recognition=recent(self.recognition))
+        result = dict(at=now, preview=recent(self.preview), recognition=recent(self.recognition))
+        if self.tracking_since is not None:
+            result["tracking_since"] = self.tracking_since
+        if spans := recent(self.shutters):
+            result["shutters"] = spans
+        if self.closed_at is not None:
+            result["shutter_since"] = self.closed_at
+        return result

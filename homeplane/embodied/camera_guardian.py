@@ -12,7 +12,7 @@ import threading
 import time
 
 from .paths import PRIVATE, configuration
-from .camera_state import read_lease
+from .camera_state import RELEASED, read_lease
 from .ptz_control import restore_camera
 
 
@@ -68,7 +68,7 @@ async def recover_owned(owner_token, cameras, *, root=PRIVATE, repair=restore_ca
                     pending.remove(camera_id)
                     return
                 record = read_lease(path)
-                if record.get('owner_token') != owner_token or record.get('status') == 'restored':
+                if record.get('owner_token') != owner_token or record.get('status') in RELEASED:
                     pending.remove(camera_id)
                     return
                 if released_only and record.get('status') not in {'restoring', 'restore_pending'}:

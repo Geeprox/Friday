@@ -558,7 +558,8 @@ def test_primary_controller_receives_the_actual_game_state():
 
 
 @pytest.mark.asyncio
-async def test_background_preserves_privacy_and_restores_vendor_tracking(tmp_path):
+@pytest.mark.parametrize('closed', [True, False])
+async def test_background_yields_to_privacy_or_restores_vendor_tracking_while_open(tmp_path, closed):
     values=dict(camera_power=False,cruise=True,human_tracking=True,pet_tracking=True,
                 human_close_up=False,active_preset=1,presets=[])
     writes=[]
@@ -571,12 +572,19 @@ async def test_background_preserves_privacy_and_restores_vendor_tracking(tmp_pat
     values['camera_power']=True
     await lease.acquire()
     assert all(values[k] is False for k in FLAGS)
-    values['camera_power']=False
+    values['camera_power'] = not closed
     writes.clear()
     assert await lease.release()
-    assert values['cruise'] and values['human_tracking'] and values['pet_tracking']
-    assert values['human_close_up'] is False
-    assert not any(k=='active_preset' or (k=='camera_power' and v) for k,v in writes)
+    if closed:
+        assert not writes
+        assert all(values[k] is False for k in FLAGS)
+        assert lease.snapshot["status"] == "privacy_released"
+    else:
+        assert values['cruise'] and values['human_tracking'] and values['pet_tracking']
+        assert values['human_close_up'] is False
+        assert lease.snapshot["status"] == "restored"
+    assert values["camera_power"] is not closed
+    assert not any(k in ("active_preset", "camera_power") for k, _ in writes)
 
 
 def test_bare_wake_word_retains_quality_gate_without_becoming_device_command():

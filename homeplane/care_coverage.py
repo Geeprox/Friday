@@ -29,6 +29,7 @@ class Signal(NamedTuple):
 
 
 UNSAMPLED = Signal("unknown", "unknown", "unknown", "unsampled")
+SHUTTER = Signal("paused", "paused", "unknown", "shutter_closed")
 CAPTURE_LOST = Signal("lost", "stopped", "unknown", "stream_unavailable")
 CAPTURE_PREVIEW = Signal("live", "stale", "unknown", "recognition_delayed")
 CAPTURE_RECOVERED = Signal("live", "running", "unknown", "view_unverified")
@@ -88,7 +89,7 @@ def camera_signal(status, session, source_context, *, at):
         return Signal("unknown", "unknown", "unknown", "worker_unreadable")
     state = session.get("state")
     if state == "shutter_closed":
-        return Signal("paused", "paused", "unknown", "shutter_closed")
+        return SHUTTER
     recognized = session.get("recognition") == "running" and state == "live"
     running = recognized and _fresh_stamp(session, "recognition_at", at, RECOGNITION_FRESH_SECONDS)
     preview = session.get("preview_fresh") is True and _fresh_stamp(session, "preview_at", at, 2)
@@ -291,11 +292,19 @@ class CareCoverage:
                 serialized = json.dumps(regions)
                 before = self.previous.get(key)
                 captures[key] = evidence = CaptureEvidence((), None)
-                if status.get("owned") and session.get("source_context") == key[1] and signal.feed != "paused":
+                if status.get("owned") and session.get("source_context") == key[1]:
                     before_known = before and before[2].reason not in (
                         "policy_paused", "shutter_closed", "worker_unreadable", "worker_stopped")
                     after = before[0] if elapsed and before_known else at
-                    captures[key] = evidence = capture_evidence(session, signal, at, after)
+                    if signal.feed != "paused":
+                        evidence = capture_evidence(session, signal, at, after)
+                    elif signal == SHUTTER and isinstance(history := session.get("frame_history"), dict):
+                        # 遮蔽前已经完整发生和恢复的中断仍属于本次观察。
+                        closed = history.get("shutter_since")
+                        if type(closed) in (float, int) and after < closed <= at:
+                            prior = capture_evidence(session, signal, closed, after)
+                            evidence = CaptureEvidence(prior.completed, None)
+                    captures[key] = evidence
                 self.db.execute("""
                     INSERT INTO care_cameras VALUES (?,?,?,?,?,NULL)
                     ON CONFLICT(camera,source) DO UPDATE SET
@@ -362,35 +371,36 @@ class CareCoverage:
             self._extend(key, start, at, UNSAMPLED, "{}")
             return evidence
 
-        interruptions = []
-        active = None
+        interruptions = list(evidence.completed)
+        active = evidence.active
+        boundary = (signal.recognition == "running" and bool(history["recognition"])
+                    and history["recognition"][-1][0] == at)
+        for left, right, finished in care_frames.recognition_gaps(
+            parts, history, previously_recognizing=before.recognition == "running" or before.reason == "recognition_delayed",
+            recognized_at_end=boundary, delayed_at_end=signal.reason == "recognition_delayed",
+        ):
+            gap = CaptureGap(left, right, None, "recognition")
+            if finished:
+                interruptions.append(gap)
+            elif active is None:
+                active = gap
         for i, (left, right, kind, areas) in enumerate(parts):
             if kind in VIEWS:
                 part = CAPTURE_RECOVERED if kind == "unknown" else Signal("live", "running", kind, kind)
             elif kind in ("preview", "restarting"):
                 part = CAPTURE_PREVIEW
-                # 有预览而无新识别，且两端有明确的识别依据。不能把初次等待或隐私遮蔽当故障。
-                if kind == "preview" and not gaps and before.feed != "paused" and signal.feed != "paused":
-                    entered = (parts[i-1][2] in VIEWS if i else
-                               before.recognition == "running" or before.reason == "recognition_delayed")
-                    if entered and i + 1 < len(parts) and parts[i+1][2] in VIEWS:
-                        interruptions.append(CaptureGap(left, right, left, "recognition"))
-                    elif entered and right == at and signal.reason == "recognition_delayed":
-                        active = CaptureGap(left, right, left, "recognition")
             elif kind == "lost":
                 part = CAPTURE_LOST
-            elif before.feed == signal.feed == "paused":
+            elif kind == "shutter":
+                part = SHUTTER
+            elif before.feed == signal.feed == "paused" and "shutter_since" not in history:
                 part = before
-            elif signal.feed == "paused" and right == at:
-                part = signal
-            elif not i and before.feed != "live":
+            elif not i and before.feed not in ("live", "paused"):
                 part = before
             else:
                 part = UNSAMPLED
             self._extend(key, left, right, part, json.dumps(areas, sort_keys=True))
-        if interruptions or active:
-            return CaptureEvidence(tuple(interruptions), active)
-        return evidence
+        return CaptureEvidence(tuple(sorted(interruptions, key=lambda gap: gap.start)), active)
 
     def _record_interval(self, key, previous, at, signal, evidence):
         cursor, _, before, regions, _ = previous

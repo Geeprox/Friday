@@ -273,7 +273,7 @@ def close_primary_view():
     state.update(status='shutter_closed',recognition='waiting',reason='privacy_shutter_closed',people=[],hands=[],frame=None,
                  animals=[],animals_current=False,scene={'objects': []},_patrol_view=None)
     pet_tracks.clear()
-    wall.clear(SELECTED['id'], primary_wall_epoch, interrupted=False)
+    wall.clear(SELECTED['id'], primary_wall_epoch, interrupted=False, shutter_closed=True)
     clear_camera(SELECTED['id'])
     identities.discard()
     games.suspend_source()
@@ -298,7 +298,8 @@ async def primary_capture_closed(my_generation, wall_epoch, reason, error_class=
         state.update(status='unavailable', reason=reason, error_class=error_class, error_stage=stage)
     home.armed = False
     pet_tracks.clear()
-    wall.clear(SELECTED['id'], wall_epoch, interrupted={'live': True, 'shutter_closed': False}.get(source_state))
+    wall.clear(SELECTED['id'], wall_epoch, interrupted={'live': True, 'shutter_closed': False}.get(source_state),
+               shutter_closed=source_state == 'shutter_closed')
     clear_camera(SELECTED['id'])
     identities.discard()
     for future in tuple(motor_waiters.values()):
@@ -644,7 +645,10 @@ async def camera_search():
             try:
                 await reap(capture)
             finally:
-                restored = await lease.release()
+                if state.get("status") == "shutter_closed":
+                    restored = await lease.release(shutter_closed=True)
+                else:
+                    restored = await lease.release()
                 released = dict(owner='none', phase='restored' if restored else 'restore_pending',
                                 reason='镜头已释放' if restored else '镜头待释放')
                 state['camera_control'] = dict(state['camera_control'], **released) if survey_ended else released
@@ -843,7 +847,9 @@ async def run_source(my_generation):
                      reason='recognition_recovering', error_stage='vision_request', error_class=error_class)
     try:
         stage = 'shutter_readback'
-        if not await camera_is_open(SELECTED):
+        is_open = await camera_is_open(SELECTED)
+        wall.shutter_readback(SELECTED['id'], wall_epoch, closed=not is_open)
+        if not is_open:
             state.update(status='shutter_closed', reason='privacy_shutter_closed')
             await notify()
             return
@@ -861,6 +867,7 @@ async def run_source(my_generation):
             await asyncio.sleep(0.1)
         stage = 'shutter_readback'
         if not await camera_is_open(SELECTED):
+            wall.shutter_readback(SELECTED['id'], wall_epoch, closed=True)
             state.update(status='shutter_closed', reason='privacy_shutter_closed')
             await notify()
             return

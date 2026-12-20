@@ -45,11 +45,20 @@ class CameraWall:
         self.labels[camera]={}
         return self.epochs[camera]
 
-    def clear(self, camera, epoch, *, interrupted=None):
+    def shutter_readback(self, camera, epoch, *, closed):
+        if closed:
+            self.clear(camera, epoch, interrupted=False, shutter_closed=True)
+        elif self.epochs[camera] == epoch:
+            self.history[camera].shutter(self.clock(), False)
+
+    def clear(self, camera, epoch, *, interrupted=None, shutter_closed=False):
         if self.epochs[camera] == epoch:
             if self.windows:
                 self.windows.retire(camera)
-            self.history[camera].clear(self.clock())
+            now = self.clock()
+            self.history[camera].shutter(now, shutter_closed)
+            if not shutter_closed:
+                self.history[camera].clear(now)
             # 暂停清掉待恢复状态。连续重连失败沿用第一次已确认的断流时间。
             if interrupted is True:
                 self.capture_interrupted_at.setdefault(camera, self.clock())
@@ -96,7 +105,8 @@ class CameraWall:
         self.labels[camera] = {}
 
     def offer(self, camera, epoch, packet):
-        if self.epochs[camera] != epoch:return
+        if self.epochs[camera] != epoch or self.history[camera].closed_at is not None:
+            return
         if packet.get('type')=='video':
             self.video[camera].offer(packet)
             return
@@ -131,7 +141,7 @@ class CameraWall:
         self.toasts[camera]=dict(id=self.toast_sequence,text=text,at_ms=int(self.clock()*1000))
 
     def observe(self, camera, session, people, at, *, moving=False, hands=()):
-        if moving or not 0 <= self.clock()-at <= 1.5:
+        if self.history[camera].closed_at is not None or moving or not 0 <= self.clock()-at <= 1.5:
             self.observations.pop(camera,None);self.gestures.pop(camera,None);self.toasts.pop(camera,None);return
         from .interaction import body_gestures,GESTURES
         from .gestures import BINDABLE_HAND_LABELS

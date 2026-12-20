@@ -27,7 +27,7 @@ def _rows(rows, sampled, ttl, *, views):
 
 
 def split(history, start, end, gaps):
-    """同一时刻以采集中断、识别、预览的顺序判定；没有帧的区间单列。"""
+    """先核对遮蔽和采集中断，再按识别与预览的各自时限计算覆盖。"""
     changes = {start: {}, end: {}}
 
     def layer(rank, left, right, kind, areas):
@@ -43,16 +43,30 @@ def split(history, start, end, gaps):
             layer(rank, *span)
     cursor = start
     for gap in gaps:
-        received = gap.preview_at if gap.preview_at is not None else gap.end
-        layer(3, max(cursor, gap.start), received, "lost", {})
-        layer(3, max(cursor, received), gap.end, "restarting", {})
+        # 重连可能失败多次。各次收到的预览只在实际交付且未失效的区间有效。
+        layer(3, max(cursor, gap.start), gap.end, "restarting", {})
         cursor = max(cursor, gap.end)
+    if "tracking_since" in history:
+        since = history["tracking_since"]
+        if not valid_number(since) or since > history["at"]:
+            raise ValueError("invalid_tracking_time")
+    shutter_end = 0
+    for left, right, _, _ in _rows(history.get("shutters", []), history["at"], 0, views=False):
+        layer(4, left, right, "shutter", {})
+        shutter_end = right
+    if "shutter_since" in history:
+        closed = history["shutter_since"]
+        if not valid_number(closed) or not shutter_end <= closed <= history["at"]:
+            raise ValueError("invalid_shutter_time")
+        layer(4, closed, end, "shutter", {})
     active = {0: ("unseen", {})}
     parts = []
     left = start
     for right, events in sorted(changes.items()):
         if left < right:
             kind, areas = active[max(active)]
+            if kind == "restarting" and 1 not in active:
+                kind = "lost"
             if parts and parts[-1][2:] == (kind, areas):
                 parts[-1] = (parts[-1][0], right, kind, areas)
             else:
@@ -64,3 +78,25 @@ def split(history, start, end, gaps):
                 active[rank] = value
         left = right
     return parts
+
+
+def recognition_gaps(parts, history, *, previously_recognizing, recognized_at_end, delayed_at_end):
+    """只合并同一次采集中的识别缺口，保留画面时效和故障时长各自的依据。"""
+    since = history.get("tracking_since")
+    left = None
+    entered = previously_recognizing
+    for start, end, kind, _ in parts:
+        if kind in VIEWS:
+            if left is not None:
+                yield left, start, True
+            left = None
+            entered = True
+        elif kind == "preview" or (kind == "unseen" and since is not None and since <= start):
+            if entered and left is None:
+                left = start
+        else:
+            # 遮蔽、换源与采集重连均有独立的处理，不把恢复前的等待当作识别故障。
+            left = None
+            entered = False
+    if left is not None and (recognized_at_end or delayed_at_end):
+        yield left, end, recognized_at_end

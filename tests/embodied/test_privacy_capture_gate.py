@@ -19,6 +19,7 @@ from homeplane.people.live import close_identity
 @pytest.mark.parametrize('reply,expected', [
     ([{'code': 0, 'value': False, 'did':'SYNTHETIC', 'siid':7, 'piid':9}], False),
     ([{'code': 0, 'value': True, 'did':'SYNTHETIC', 'siid':7, 'piid':9}], True),
+    ([{'code': False, 'value': True, 'did':'SYNTHETIC', 'siid':7, 'piid':9}], None),
     ([{'code': 0, 'value': True, 'did':'OTHER', 'siid':7, 'piid':9}], None),
     ([{'code': 0, 'value': True, 'did':'SYNTHETIC', 'siid':7, 'piid':8}], None),
     ([{'code': 0, 'value': True}], None),

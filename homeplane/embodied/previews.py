@@ -37,7 +37,10 @@ async def camera_is_open(selected, *, client_factory=None, parameter_factory=Non
     from .paths import PRIVATE
     from .miot_session import MiSession
     login = await MiSession(PRIVATE).current()
-    api = client_factory(cloud_server=selected.get('region', 'cn'), access_token=login["access_token"])
+    region = selected.get('region', 'cn')
+    if login.get("cloud_server", region) != region:
+        raise RuntimeError("camera_authorization_changed")
+    api = client_factory(cloud_server=region, access_token=login["access_token"])
     try:
         rows = await asyncio.wait_for(api.get_props_async(
             [parameter_factory(did=selected["device"]["did"], siid=siid, piid=piid)]), 12)
@@ -46,7 +49,8 @@ async def camera_is_open(selected, *, client_factory=None, parameter_factory=Non
     rows = [row for row in rows if isinstance(row, dict)
             and str(row.get('did')) == str(selected['device']['did'])
             and (row.get('siid'), row.get('piid')) == (siid, piid)]
-    if len(rows) != 1 or rows[0].get("code") != 0 or type(rows[0].get("value")) is not bool:
+    if (len(rows) != 1 or type(rows[0].get("code")) is not int or rows[0]["code"] != 0
+            or type(rows[0].get("value")) is not bool):
         raise RuntimeError("camera_state_unavailable")
     return rows[0]["value"]
 
@@ -317,7 +321,8 @@ class PreviewPool:
                     future.exception()
             if self.wall:
                 interrupted = {'live': True, 'shutter_closed': False, 'stopped': False}.get(previous_state)
-                self.wall.clear(selected['id'], wall_epoch, interrupted=interrupted)
+                self.wall.clear(selected['id'], wall_epoch, interrupted=interrupted,
+                                shutter_closed=previous_state == 'shutter_closed')
             # A cancelled owner may finish after start() installed a replacement.
             owner = self.sessions.get(selected['id'])
             if self.on_clear and (owner is None or owner is item):
@@ -339,6 +344,8 @@ class PreviewPool:
         try:
             stage='shutter_readback'
             is_open = await camera_is_open(selected)
+            if self.wall:
+                self.wall.shutter_readback(selected['id'], wall_epoch, closed=not is_open)
             if not is_open:
                 item['state'] = 'shutter_closed'
                 return
@@ -760,7 +767,10 @@ class PreviewPool:
             finally:
                 try:
                     if lease is not None:
-                        item['restored'] = await lease.release()
+                        if item.get('privacy_closed') or item.get('state') == 'shutter_closed':
+                            item['restored'] = await lease.release(shutter_closed=True)
+                        else:
+                            item['restored'] = await lease.release()
                         released = dict(owner='none', phase='restored' if item['restored'] else 'restore_pending',
                                         reason='镜头已释放' if item['restored'] else '镜头待释放',
                                         view_usable=False, target_locked=False)

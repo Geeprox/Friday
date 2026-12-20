@@ -19,9 +19,11 @@ class Replay:
         self.epochs = {row["id"]: self.wall.begin(row["id"]) for row in CAMERAS}
         self.last = {}
 
-    def publish(self, at, *, skip=False, view="usable", latency=0.):
+    def publish(self, at, *, skip=False, view="usable", latency=0., absent=False):
         self.now = at
         for i, row in enumerate(CAMERAS):
+            if absent and i == 0:
+                continue
             camera = row["id"]
             self.wall.offer(camera, self.epochs[camera], dict(type="frame", preview=base64.b64encode(b"\xff\xd8test\xff\xd9"), preview_at=at))
             if i or not skip:
@@ -100,7 +102,7 @@ async def test_privacy_retires_epoch_without_extending_frames_or_raising_alarm(t
         replay.publish(100)
         replay.sample(100)
         replay.now = 100.25
-        replay.wall.clear(camera, replay.epochs[camera], interrupted=False)
+        replay.wall.clear(camera, replay.epochs[camera], interrupted=False, shutter_closed=True)
         for second in range(101, 106):
             replay.publish(second)
         replay.sample(105, dict(state="shutter_closed", recognition="waiting", recognition_at=None, preview_fresh=False))

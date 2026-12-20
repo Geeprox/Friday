@@ -531,7 +531,7 @@ class EmbodiedService:
         return dict(status="stopped", restored=True)
 
     async def _recover_pending(self, worker_pid=None):
-        from .camera_state import read_lease
+        from .camera_state import RELEASED, read_lease
         try:cameras = configuration()['cameras']
         except FileNotFoundError:return
         except (ValueError, OSError, KeyError):
@@ -541,7 +541,7 @@ class EmbodiedService:
             lease = PRIVATE / "cameras" / selected / "ptz-lease.json"
             try:record = read_lease(lease) if lease.exists() else {}
             except (OSError, ValueError):return False
-            if record and record.get('status') != 'restored' and (worker_pid is None or record.get('pid') == worker_pid):
+            if record and record.get('status') not in RELEASED and (worker_pid is None or record.get('pid') == worker_pid):
                 environment = dict(
                     os.environ,
                     FRIDAY_CAMERA_ID=selected,
@@ -563,7 +563,7 @@ class EmbodiedService:
                 except asyncio.TimeoutError:
                     repair.kill()
                     await repair.wait()
-                try:return read_lease(lease).get('status') == 'restored'
+                try:return read_lease(lease).get('status') in RELEASED
                 except (ValueError, OSError):return False
             return True
         results = await asyncio.gather(*(recover(c['id']) for c in cameras), return_exceptions=True)
