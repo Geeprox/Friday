@@ -47,8 +47,8 @@ body { -webkit-user-select: none; user-select: none; }
 @media (prefers-reduced-motion: no-preference) {
   .topbar button[aria-busy='true'] .icon { animation: refresh-state .85s linear infinite; }
   @keyframes refresh-state { to { transform: rotate(1turn); } }
-  button:is(.quick-power, .device-command, .model-quick, .spatial-position):enabled:active { scale: .96; }
-  button:is(.quick-power, .device-command, .model-quick, .spatial-position) { transition: scale var(--motion-press) ease-out, background-color var(--motion-state) ease-out; }
+  button:is(.quick-power, .device-command, .spatial-position):enabled:active { scale: .96; }
+  button:is(.quick-power, .device-command, .spatial-position) { transition: scale var(--motion-press) ease-out, background-color var(--motion-state) ease-out; }
 }
 .product-dialog[open], .product-inspector:not([hidden]), #home-toast:not([hidden]) {
   opacity: 1;
@@ -208,9 +208,6 @@ body :is(.caption,.muted,.meta,.tile-room,.tile-state,.device-time,.model-hint) 
 .experience .model-hint { left: 16px; bottom: 16px; padding: 4px 8px; border-radius: 6px; background: var(--surface); font-size: .75rem; }
 .experience .model-room-name { font-size: .75rem; min-height: 28px; padding: 5px 9px; color: var(--ink); background: var(--surface); }
 .experience .model-room-anchor { backdrop-filter: none; }
-.experience .model-quick { width: 36px; height: 36px; min-height: 36px; box-shadow: none; border-color: var(--line); background: var(--surface); }
-.experience .model-quick.on { background: var(--accent-soft); border-color: var(--field-line); }
-.experience .model-room-more { min-height: 36px; width: 28px; background: var(--surface); }
 .experience .device-label { min-height: 32px; padding: 6px 9px; font-size: .75rem; background: var(--surface); border: 1px solid var(--line); color: var(--ink); opacity: 1; }
 .experience .spatial-panel { width: 320px; top: 68px; right: 16px; bottom: 52px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: none; }
 .with-spatial-panel .house-canvas { width: calc(100% - 336px); }
@@ -704,7 +701,6 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
  .home-space-footer { flex-wrap: wrap; }
 }
 /* A room opens its controls; overview annotations do not duplicate those controls. */
-.experience .home-space .model-room-actions { display: none; }
 .experience .home-space .model-room-name { font-size: .8125rem; font-weight: 550; min-height: 36px; padding: 8px 13px; border: 1px solid #d3d5cb; background: var(--surface); color: var(--ink); border-radius: 8px; box-shadow: none; }
 .experience .home-space .model-room-anchor.lit .model-room-name { background: var(--warn-bg); color: var(--warn); border-color: #d9cb9c; }
 .experience .home-space .device-label, .experience .home-space .house-scene:hover .device-label { opacity: 0; pointer-events: none; }

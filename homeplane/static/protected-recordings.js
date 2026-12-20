@@ -71,7 +71,15 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
     else if(folderValue)query.set('folder',folderValue);
     if(dateValue)query.set('date',dateValue.replaceAll('-',''));
     try{
-      const listing=await api('/api/home/recordings?'+query,undefined,{signal:controller.signal});
+      const read=()=>api('/api/home/recordings?'+query,undefined,{signal:controller.signal});
+      let listing=await read();
+      if(!current()||version!==listingGeneration)return;
+      // 清单已经核对挂载和来源。仅缺失挂载才请求恢复，切换筛选后不得重放旧查询。
+      if(!listing.connected&&listing.code==='recordings_mount_required'){
+        const storage=await api('/api/home/storage/prepare',{},{signal:controller.signal}).catch(()=>null);
+        if(!current()||version!==listingGeneration)return;
+        if(storage?.readable)listing=await read();
+      }
       if(!current()||version!==listingGeneration)return;
       listingContext=listing.context_fingerprint??null;
       if(camera&&['recording_camera_mapping_required','recording_camera_folder_unavailable'].includes(listing.code)){

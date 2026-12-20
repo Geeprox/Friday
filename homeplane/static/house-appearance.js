@@ -35,18 +35,6 @@ export function roomDeviceSummary(devices,room){
  const parts=[[counts.on,'运行'],[counts.off,'关闭'],[counts.idle,'待机'],[counts.unavailable,'离线'],[counts.unknown,'待更新']].filter(([n])=>n).map(([n,label])=>n+' '+label);
  return{...counts,text:parts.join(' · ')||counts.total+' 个设备',label:counts.total+' 个设备'+(parts.length?'，'+parts.join('，'):'')};
 }
-// Room anchors are grouped controls, not invented fixture coordinates.
-export function roomQuickControls(devices,room){
- const list=devices.filter(d=>inLayoutRoom(d,room)),result=[];
- const lamps=list.flatMap(d=>(d.controls||[]).filter(c=>c.presentation?.emits_light&&powerOperation(c)).map(c=>({device:d,control:c})))
-  .sort((a,b)=>Number(b.control.available)-Number(a.control.available)||Number(b.control.presentation.lighting_role==='main')-Number(a.control.presentation.lighting_role==='main'));
- if(lamps[0])result.push({device:lamps[0].device.id,control:lamps[0].control.id,kind:'light',name:lamps[0].control.name,on:lamps[0].control.value==='on',available:lamps[0].control.available});
- for(const kind of ['cover','climate','camera','lock']){
-  const d=list.find(d=>d.kind===kind);
-  if(d)result.push({device:d.id,kind,name:d.name,on:d.controls.some(c=>c.available&&!['off','closed','unavailable','unknown'].includes(c.value)),available:d.available!==false});
- }
- return result;
-}
 // Resolve projected room annotations without changing source coordinates.
 export function arrangeRoomControls(items,width,height,topInset=54){
  const rows=items.map(p=>({...p,x:p.anchorX,y:p.anchorY}));

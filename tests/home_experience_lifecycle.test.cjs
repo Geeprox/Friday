@@ -13,7 +13,7 @@ function fixture(){
  const h=(tag,text,attrs={})=>({tag,text,attrs,children:[],append(node){this.children.push(node);}});
  const context=vm.createContext({alive:true,busy:false,page:'Home',spatialRoom:null,handoff:null,placementSaving:false,performance:{now:()=>now},loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
   entityLabel:d=>d.name==='Hall light'?'玄关灯':d.name,roomName:r=>r==='hall'?'玄关':r,
-  requestedPositions:new Map(),view,h,add:(node,...children)=>{node.children.push(...children);return node;},
+  requestedPositions:new Map(),cameraStates:new Map(),room:'全部',category:'全部',query:'',view,h,add:(node,...children)=>{node.children.push(...children);return node;},
   homeStatus:null,connectionSetup:null,layoutDialog:null,speechOutput:null,timer:null,setInterval(fn){tick=fn;return 1;},clearInterval(){tick=null;},stopPreview(){},recordingsView:null,cameraPrivacy:null,cameraConnection:null,recognitionDebug:null,automationView:null,model:null,thumbnails:null,interactions:null,
   ico:name=>h('i',name),btn:(text,run)=>({...h('button',text),run}),go(){},
   document:{addEventListener(k,f){this[k]=f;},removeEventListener(k,f){if(this[k]===f)delete this[k];},dispatchEvent:event=>events.push(event)},CustomEvent:class{constructor(type,opts){this.type=type;Object.assign(this,opts);}},
@@ -233,6 +233,31 @@ test('自动化首屏只识别家庭来源，不依赖概览回包',async()=>{
  f.dispose();
 });
 
+test('目录变化后移除失效详情、筛选和镜头状态，迟到的旧回包不触发动作',async()=>{
+ const f=fixture();
+ f.context.page='Devices';await f.ready();
+ Object.assign(f.context,{selected:'lamp',room:'玄关',category:'light'});
+ const start=source.indexOf(' async function readCamera(');
+ vm.runInContext(source.slice(start,source.indexOf(' const toast=',start)),f.context);
+ const api=f.context.api;
+ let finish,writes=0;
+ f.context.api=(url,body,...args)=>{
+  if(!url.endsWith('/power'))return api(url,body,...args);
+  if(body){writes++;return;}
+  return new Promise(resolve=>{finish=resolve;});
+ };
+ const wake=f.context.wakeCamera('synthetic');
+ const pending=f.load();
+ f.reads.at(-1).resolve({...f.overview('on',2),devices:[],rooms:[]});await pending;
+ assert.equal(f.draws.length,2);
+ assert.equal(f.context.selected,null);
+ assert.equal(f.context.room,'全部');assert.equal(f.context.category,'全部');
+ finish({enabled:false,revision:7});
+ await assert.rejects(wake,/camera_source_changed/);
+ assert.equal(writes,0);assert.equal(f.context.cameraStates.size,0);
+ f.dispose();
+});
+
 test('空增量保留焦点和卡片，设备推送只替换变化项，主动刷新不用旧版本',async()=>{
  const f=fixture(),first=f.load(true);
  const overview={...f.overview('on',1),simulated:false,display_token:'a',display_revision:'r1'};
@@ -254,19 +279,66 @@ test('空增量保留焦点和卡片，设备推送只替换变化项，主动�
  f.reads.at(-1).resolve(f.overview('on',4));await manual;f.dispose();
 });
 
-test('回看刷新和离开页面会取消旧的录像列表请求',async()=>{
- const pending=[];
+test('回看独立于家庭总览，旧控制台仍有自己的读取入口',async()=>{
+ const f=fixture();let mounted=0;
+ Object.assign(f.context,{page:'Activity',drawRecordings(){mounted++;}});
+ f.startPolling();
+ assert.equal(mounted,1);
+ assert.equal(f.reads.length,0);
+ f.dispose();
+ const shell=fs.readFileSync('homeplane/static/app.js','utf8');
+ const route=shell.slice(shell.indexOf('function startsWithOverview()'),shell.indexOf('function renderSourceStatus()'));
+ for(const [surface,expected] of [['product',true],['legacy',false]]){
+  const ctx={page:'Activity',basicExperiencePage:null,document:{body:{dataset:{consoleSurface:surface}}}};
+  assert.equal(vm.runInNewContext(route+'independentPage()',ctx),expected);
+ }
+});
+
+function recordingsFixture(api){
  const element=()=>({append(){},setAttribute(){},replaceChildren(){},remove(){},addEventListener(){}});
- const api=(url,body,{signal})=>new Promise((resolve,reject)=>{
-  pending.push({signal,url});
-  signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true});
- });
  const code=fs.readFileSync('homeplane/static/protected-recordings.js','utf8')
   .replace(/^import .*$/m,'').replaceAll('export function','function');
  const context=vm.createContext({document:{createElement:element,getElementById:()=>true},AbortController,URLSearchParams,
   setInterval:()=>1,clearInterval(){}});
  vm.runInContext(code,context);
- const view=context.mountRecordings(element(),{api,camera:'cam_0000000000'});
+ return context.mountRecordings(element(),{api,camera:'cam_0000000000'});
+}
+
+test('录像列表只在缺失挂载时尝试恢复，重试一次且保留摄像头与筛选条件',async()=>{
+ const path='/api/home/recordings?camera=cam_0000000000',prepare='/api/home/storage/prepare';
+ for(const code of [null,'recordings_mount_required','recording_camera_mapping_required','recordings_temporarily_unavailable']){
+  const calls=[];
+  const view=recordingsFixture(async(url,body,{signal})=>{
+   calls.push([url,body!==undefined,signal]);
+   if(url===prepare)return {readable:true};
+   return code?{connected:false,code}:{connected:true,camera:{id:'cam_0000000000'},files:[]};
+  });
+  await settle();
+  assert.deepEqual(calls.map(x=>x.slice(0,2)),code==='recordings_mount_required'?
+   [[path,false],[prepare,true],[path,false]]:[[path,false]]);
+  assert.ok(calls.every(x=>x[2]===calls[0][2]));
+  view.dispose();
+ }
+});
+
+test('离开回看时即使挂载稍后成功也不能重新枚举',async()=>{
+ let finish;const calls=[];
+ const view=recordingsFixture((url,body,{signal})=>{
+  calls.push(signal);
+  if(body)return new Promise(resolve=>{finish=resolve;});
+  return Promise.resolve({connected:false,code:'recordings_mount_required'});
+ });
+ await settle();assert.equal(calls.length,2);
+ view.dispose();assert.ok(calls[1].aborted);
+ finish({readable:true});await settle();assert.equal(calls.length,2);
+});
+
+test('回看刷新和离开页面会取消旧的录像列表请求',async()=>{
+ const pending=[];
+ const view=recordingsFixture((url,body,{signal})=>new Promise((resolve,reject)=>{
+  pending.push({signal,url});
+  signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true});
+ }));
  assert.equal(pending[0].url,'/api/home/recordings?camera=cam_0000000000');
  const refresh=view.refresh();
  assert.equal(pending[0].signal.aborted,true);

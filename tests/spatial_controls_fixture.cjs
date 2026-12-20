@@ -9,6 +9,9 @@ class Element{
  append(...cs){cs.forEach(c=>{this.children.push(c);c.parent=this;});}replaceChildren(...cs){this.children=[];this.append(...cs);}
  addEventListener(t,cb){(this.events[t]??=[]).push(cb);}remove(){if(this.parent)this.parent.children=this.parent.children.filter(c=>c!==this);}
  contains(n){return n===this||this.children.some(c=>c.contains(n));}
+ insertBefore(node,before){this.children.splice(this.children.indexOf(before),0,node);node.parent=this;}
+ replaceWith(node){this.parent.children[this.parent.children.indexOf(this)]=node;node.parent=this.parent;this.parent=null;}
+ closest(selector){return this.matches(selector)?this:this.parent?.closest(selector);}
  matches(s){if(s.startsWith('.'))return this.classList.contains(s.slice(1));if(s.startsWith('['))return this.getAttribute(s.slice(1,-1))!=null;return this.tagName===s;}
  querySelectorAll(s){const parts=s.split(' '),tail=parts.pop(),all=this.children.flatMap(c=>[c,...c.querySelectorAll('*')]);return all.filter(c=>(tail==='*'||c.matches(tail))&&(!parts.length||(()=>{for(let p=c.parent;p;p=p.parent)if(p.matches(parts[0]))return true;return false;})()));}
  querySelector(s){return this.querySelectorAll(s)[0]||null;}
@@ -43,19 +46,44 @@ class Element{
  vm.runInContext(source,context);context.root=root;
  const owner=vm.runInContext("mountExperience(root,{page:'Home',go(){},snapshot:{}})",context);
  await new Promise(setImmediate);assert.ok(hooks);
- const pending=hooks.onQuick({control:'lamp'});hooks.onQuick({control:'lamp'});await pending;await new Promise(setImmediate);
+ const pending=hooks.onDevice(lamp);hooks.onDevice(lamp);await pending;await new Promise(setImmediate);
  assert.equal(writes.length,1,'double click must not send a second command');
  assert.equal(writes[0].target,'lamp');assert.equal(writes[0].operation,'light.set');assert.equal(writes[0].desired.power,'on');assert.equal(writes[0].expected_state_version,'version-1');
  assert.equal(latest.find(d=>d.id==='lamp-owner').controls[0].value,'on');
- await hooks.onQuick({control:'lamp'});assert.equal(writes.length,2);assert.equal(writes[1].desired.power,'off');assert.equal(writes[1].expected_state_version,'version-2');
- await hooks.onQuick({control:'not-registered'});assert.equal(writes.length,2);
+ await hooks.onDevice(lamp);assert.equal(writes.length,2);assert.equal(writes[1].desired.power,'off');assert.equal(writes[1].expected_state_version,'version-2');
+ await hooks.onDevice({id:'not-registered'});assert.equal(writes.length,2);
  hooks.onDevice(panel);assert.equal(writes.length,2,'multi-circuit panel click must open controls without actuating both');
  const inspector=root.querySelector('.spatial-panel');assert.equal(inspector.hidden,false);assert.equal(inspector.querySelectorAll('.type-control').length,2);
- hooks.onRoomDevices('客厅');assert.equal(inspector.querySelectorAll('.spatial-device-row').length,2);
+ hooks.onRoom('客厅');assert.equal(inspector.querySelectorAll('.spatial-device-row').length,2);
  overview.layout_scope='other-home';
  overview.devices=[{...lamp,id:'other-device',layout_ids:[],room_id:null,controls:[{...lamp.controls[0],id:'other-control'}]}];
- await owner.refresh();hooks.onRoomDevices('客厅','room');
+ await owner.refresh();hooks.onRoom('客厅','room');
  assert.equal(root.querySelector('.spatial-panel').querySelectorAll('.spatial-device-row').length,0);
- await hooks.onQuick({control:'lamp'});assert.equal(writes.length,2);
- owner.dispose();console.log('spatial controls: single command, fresh state, synchronized readback, unknown target, multi-circuit selection OK');
+ await hooks.onDevice(lamp);assert.equal(writes.length,2);
+ owner.dispose();
+ // 设备列表的单项更新、版本更新、滑块编辑与切换来源相互独立。
+ overview.devices=[lamp,panel];
+ const browser=context.mountExperience(root,{page:'Devices',go(){}});
+ await new Promise(setImmediate);
+ const rows=()=>root.querySelectorAll('.device-list-row');
+ const [first,second]=rows();
+ assert.equal(rows().length,2);
+ const range=new Element('input');range.type='range';second.append(range);doc.activeElement=range;
+ panel.controls[0].value='on';
+ lamp.controls[0].state_version='version-4';
+ await browser.refresh();
+ assert.notEqual(rows()[0],first);assert.equal(rows()[1],second);
+ doc.activeElement=null;
+ await browser.refresh();
+ assert.notEqual(rows()[1],second);
+ const stable=rows()[1];
+ await browser.refresh();assert.equal(rows()[1],stable);
+ await rows()[0].querySelector('.device-power-button').events.click[0]();
+ assert.equal(writes.length,3);assert.equal(writes.at(-1).expected_state_version,'version-4');
+ const prior=rows();
+ overview.layout_scope='new-home';await browser.refresh();
+ assert.ok(rows().every(n=>!prior.includes(n)));
+ overview.devices=[panel];await browser.refresh();
+ assert.equal(rows().length,1);assert.equal(rows()[0].getAttribute('data-device'),panel.id);
+ browser.dispose();console.log('spatial controls: single command, fresh state, synchronized readback, unknown target, multi-circuit selection OK');
 })().catch(e=>{console.error(e);process.exitCode=1;});

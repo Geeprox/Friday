@@ -249,7 +249,8 @@ function startsWithOverview(){
   return document.body.dataset.consoleSurface!=='legacy' && page!==basicExperiencePage && ['Home','Devices','Cameras','Interaction','Activity','Automations'].includes(page);
 }
 function independentPage(){
-  return ['Mijia','Games','Safety','Care','People','Files'].includes(page);
+  return ['Mijia','Games','Safety','Care','People','Files'].includes(page)||
+    page==='Activity'&&startsWithOverview();
 }
 function showConnection(state){
     const mode=$('mode');
