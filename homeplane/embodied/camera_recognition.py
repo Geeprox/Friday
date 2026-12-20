@@ -60,10 +60,12 @@ class CameraRecognition:
 
     async def observe(self, packet, *, source_current=None, on_vision_failure=None):
         motion_generation = self.motion_generation
+
+        def active():
+            return motion_generation == self.motion_generation and (source_current is None or source_current())
+
         def current():
-            return (motion_generation == self.motion_generation
-                    and (source_current is None or source_current())
-                    and 0 <= time.time()-packet['received_at'] <= 1.5)
+            return active() and 0 <= time.time()-packet['received_at'] <= 1.5
 
         if not current():
             self.identities.discard()
@@ -98,9 +100,7 @@ class CameraRecognition:
         if now < self.motion_until:
             self.room.expect_motion(now, self.motion_until-now)
         masks = registration_masks(detection)
-        registered = await self.room.register(picture, masks, now, current=current,
-            active=lambda: motion_generation == self.motion_generation
-                and (source_current is None or source_current()))
+        registered = await self.room.register(picture, masks, now, current=current, active=active)
         if not current():
             self.identities.discard()
             self.last = None
@@ -112,7 +112,7 @@ class CameraRecognition:
                                         transform=self.room.registration, camera_moving=moving)
         hands = detection.get('hands', [])
         layout = (await self.room.update(picture, people, hands, now,
-                                        packet['width'], packet['height'], [], current=current,
+                                        packet['width'], packet['height'], [], current=current, active=active,
                                         hands_sampled=detection.get('hands_sampled', True))) if registered else None
         if layout is None:
             self.tracks.invalidate();self.pet_tracks.clear();self.identities.discard()

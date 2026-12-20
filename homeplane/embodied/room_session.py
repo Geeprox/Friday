@@ -92,13 +92,15 @@ class RoomSession:
             or reply["nonce"] != self.nonce
             or reply["action"] != action
             or reply["frame"] != frame
+            or not isinstance(reply["result"], dict)
         ):
             raise ValueError("room_protocol_invalid")
         return reply["result"]
 
     async def _perform(self, action, value, frame, picture, current):
         if not self.ready:
-            self.owner = LocalChild(self.command, _SLOTS, limit=MAX_REPLY)
+            if self.owner is None or self.owner.closed:
+                self.owner = LocalChild(self.command, _SLOTS, limit=MAX_REPLY)
             self.nonce, self.sequence = secrets.token_hex(16), 0
             async with asyncio.timeout(self.startup_timeout):
                 await self.owner.start()
@@ -110,7 +112,7 @@ class RoomSession:
         async with asyncio.timeout(self.timeout):
             return await self._exchange(action, value, frame, picture if action == "register" else b"")
 
-    def _retire(self, reason, operation=None):
+    def _clear_frame(self, reason):
         self.ready = False
         self.reason = reason
         self.registration = None
@@ -119,6 +121,9 @@ class RoomSession:
         self.scene_visible = False
         self.draft = None
         self.frame = None
+
+    def _retire(self, reason, operation=None):
+        self._clear_frame(reason)
         self.failures = min(5, self.failures + 1)
         self.retry_at = time.monotonic() + min(30, self.retry_delay * 2 ** (self.failures - 1))
         if operation is not None:
@@ -148,9 +153,12 @@ class RoomSession:
             return None
         epoch = self.epoch
         original = current
+        expired = False
 
         def current():
-            return epoch == self.epoch and original()
+            nonlocal expired
+            expired = expired or epoch != self.epoch or not original()
+            return not expired
 
         active = active or current
         if not isinstance(picture, bytes) or not 0 < len(picture) <= MAX_JPEG:
@@ -161,19 +169,21 @@ class RoomSession:
         try:
             while not operation.done():
                 await asyncio.wait({operation}, timeout=0.04)
-                if (
-                    self.closed
-                    or epoch != self.epoch
-                    or not active()
-                    or (self.ready and not operation.done() and not current())
-                ):
+                if self.closed or epoch != self.epoch or not active():
                     raise ValueError("room_source_retired")
+                # 换源立即退出。同源旧帧在原有截止时间内收完回包，过期后不再恢复资格。
+                current()
             result = await operation
             if self.closed or epoch != self.epoch or not active():
                 raise ValueError("room_source_retired")
             if not current():
                 if result is not None:
-                    self._retire("room_source_retired", operation)
+                    self._clear_frame("room_frame_expired")
+                    operation = self.operation = owned(asyncio.create_task(self._exchange("discard", {}, frame)))
+                    if await asyncio.wait_for(operation, self.timeout) != {}:
+                        raise ValueError("room_protocol_invalid")
+                    if self.closed or epoch != self.epoch or not active():
+                        raise ValueError("room_source_retired")
                 return None
             return result
         except asyncio.CancelledError:
@@ -237,11 +247,11 @@ class RoomSession:
         self.reason = None
         return True
 
-    async def update(self, picture, people, hands, now, width, height, objects, *, current=lambda: True, hands_sampled=True):
+    async def update(self, picture, people, hands, now, width, height, objects, *, current=lambda: True, active=None, hands_sampled=True):
         if not self.ready or self.frame is None:
             return None
         value = dict(people=people, hands=hands, now=now, width=width, height=height, objects=objects, hands_sampled=hands_sampled)
-        result = await self._call("layout", value, self.frame, picture, current, None)
+        result = await self._call("layout", value, self.frame, picture, current, active)
         if result is None:
             return None
         try:

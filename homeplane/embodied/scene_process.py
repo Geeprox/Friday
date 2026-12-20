@@ -130,17 +130,19 @@ class SceneProcess(LocalChild):
         async with self.lock:
             operation = self.operation = owned(asyncio.create_task(self._perform(jpeg, context, current, active)))
             try:
+                expired = False
                 while not operation.done():
                     await asyncio.wait({operation}, timeout=.04)
-                    if not active() or self.closed or (
-                            not operation.done() and self.state == 'detecting' and not current()):
+                    if not active() or self.closed:
                         raise ValueError('scene_source_retired')
+                    # 场景推理无跨帧状态。同源迟到结果仅作协议校验，保留已预热的模型。
+                    expired = expired or not current()
                 result = await operation
                 if not active() or self.closed:
                     raise ValueError('scene_source_retired')
                 self.state, self.reason = 'ready', None
                 self.failures = 0
-                return result if current() else None
+                return result if not expired and current() else None
             except asyncio.CancelledError:
                 operation.cancel()
                 self._retire('scene_cancelled')

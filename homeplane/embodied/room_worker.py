@@ -12,9 +12,12 @@ from .room_protocol import MAX_JPEG, MAX_REPLY, MAX_REQUEST, packet
 
 def open_room(folder, picture):
     os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(4096 * 4096)
+    import cv2
     from .camera_view_reference import ViewReferenceProbe
     from .room_engine import load_room
 
+    # 每路独立进程并行，限制单个匹配器抢占其他镜头的计算时间。
+    cv2.setNumThreads(2)
     room = load_room(folder, picture)
     room.view_reference = ViewReferenceProbe(folder)
     return room
@@ -69,6 +72,10 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
             if action == "open" and room is None and sequence == 1 and set(value) == {"jpeg_bytes"}:
                 room = factory(folder, picture)
                 result = {}
+            elif action == "discard" and room is not None and request["frame"] == frame and not value:
+                # 已处理的迟到帧可能改过座位、手势和背景。只留进程，不留房间状态。
+                room, frame, scene_visible = None, None, False
+                result = {}
             elif (
                 action == "register"
                 and room is not None
@@ -120,6 +127,7 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
                     hands_sampled=value.get("hands_sampled", True)
                 )
                 result = dict(layout=layout, people=people, hands=hands, draft=draft_factory(room))
+                del people, hands, layout
             else:
                 return
             writer.write(
@@ -136,6 +144,8 @@ def serve(reader, writer, folder, *, factory=open_room, draft_factory=draft):
                 )
             )
             writer.flush()
+            if action == "discard":
+                nonce, sequence = None, 0
             # The image is an ephemeral input, not an idle worker cache.
             if action in {"open", "register"}:
                 del picture

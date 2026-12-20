@@ -1096,9 +1096,9 @@ async def run_source(my_generation):
                     if not primary_frame_current(my_generation, frame_motion_generation, item['received_at']):
                         continue
                     masks = registration_masks(detection)
-                    registered = await frame_room.register(picture, masks, now, current=frame_current,
-                        active=lambda: scene_frame_current(my_generation, wall_epoch, item,
-                            frame_motion_generation, latest_item, warming=True))
+                    source_active = lambda: scene_frame_current(my_generation, wall_epoch, item,
+                        frame_motion_generation, latest_item, warming=True)
+                    registered = await frame_room.register(picture, masks, now, current=frame_current, active=source_active)
                     if not primary_frame_current(my_generation, frame_motion_generation, item['received_at']):
                         continue
                     people = tracks.update(detection, now, transform=frame_room.registration,
@@ -1112,7 +1112,8 @@ async def run_source(my_generation):
                                                frame_motion_generation, item):
                         current_scene = {'objects': []}
                     layout = (await frame_room.update(picture, people, hands, now, item['width'], item['height'],
-                        current_scene['objects'], current=frame_current, hands_sampled=detection.get('hands_sampled', True))) if registered else None
+                        current_scene['objects'], current=frame_current, active=source_active,
+                        hands_sampled=detection.get('hands_sampled', True))) if registered else None
                     if layout is None:
                         if room_ok:games.suspend_source()
                         room_ok=False

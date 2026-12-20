@@ -417,3 +417,52 @@ async def test_cached_hand_flag_reaches_layout_process(tmp_path):
         assert layout["registration"]["status"] == "locked"
     finally:
         assert await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, bad_ack", [("register", False), ("layout", False), ("layout", True)])
+async def test_late_room_reply_is_discarded_before_reusing_child(tmp_path, action, bad_ack):
+    session = fake(tmp_path)
+    observed = asyncio.Event()
+    original = session._exchange
+    stale = False
+
+    def current():
+        if stale:
+            observed.set()
+        return not stale
+
+    async def exchange(name, *args):
+        nonlocal stale
+        reply = await original(name, *args)
+        if name == action:
+            stale = True
+            await observed.wait()
+            stale = False
+        if name == "discard" and bad_ack:
+            return {"unexpected": True}
+        return reply
+
+    try:
+        assert await session.register(b"FIRST", [], time.monotonic())
+        owner, nonce = session.owner, session.nonce
+        session._exchange = exchange
+        if action == "register":
+            assert not await session.register(b"LATE", [], time.monotonic(), current=current, active=lambda: True)
+        else:
+            assert await session.update(b"FIRST", [], [], time.monotonic(), 640, 360, [],
+                                        current=current, active=lambda: True) is None
+        assert observed.is_set() and not session.ready
+        assert session.frame is session.registration is session.draft is session.patrol_view is None
+        if bad_ack:
+            assert session.failures and session.retry_at > time.monotonic()
+            await session.finisher
+            assert owner.closed
+        else:
+            assert session.reason == "room_frame_expired" and not session.failures
+            session._exchange = original
+            assert await session.register(b"NEXT", [], time.monotonic())
+            assert session.owner is owner and session.nonce != nonce
+            assert await session.update(b"NEXT", [], [], time.monotonic(), 640, 360, [])
+    finally:
+        assert await session.close()

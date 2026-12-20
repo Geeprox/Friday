@@ -255,7 +255,7 @@ macOS 上的系统资源采样通过同一个 Mach 主机端口读取 CPU 和内
 
 多个窗口可以共同读取，但每个窗口取走响应时都用当前挂钟和单调时钟复核本帧用到的样本。先判断同一设备所有样本的有效区间，越界后再逐项撤下过期值，对应控制显示待更新。未过期的其他服务保留。增量摘要对复核过的结果计算，新事件不延长旧值的展示期。已切换的家庭会话不能送出旧帧。
 
-展示阶段有六个慢操作计时。目录排队 `miloco.catalog.wait`、设备投影 `miloco.project`、事件登记 `miloco.registry`、权限读取 `home.grants`、装配控制 `home.decorate` 和响应编码 `home.delivery`。仅成功耗时达到 100 毫秒才追加一条结果，异常由外层记录。`home.delivery` 在 `home.passive` 内、共享的 `home.overview` 之外。
+展示操作分别记录慢阶段。目录排队 `miloco.catalog.wait`、设备投影 `miloco.project`、事件登记 `miloco.registry`、权限读取 `home.grants`、装配控制 `home.decorate` 和响应编码 `home.delivery`。目录内部另计客户端准备 `miloco.client`、目录指纹核验 `miloco.proof`、家庭与设备列表 `miloco.directory`、能力协商 `miloco.features` 和授权视图 `miloco.grants`。指纹超时后回退到列表时分开计时，两者均包含在目录总耗时中。本机 HTTP 只在服务实例内复用证书库初始化，保留 HTTPS 默认验证，逐次读取令牌并新建客户端，禁止重定向。仅成功耗时达到 100 毫秒才追加一条结果，异常由外层记录。`home.delivery` 在 `home.passive` 内、共享的 `home.overview` 之外。
 
 日志沿用请求关联号，通过固定的 `home.passive`、`home.overview`、`home.layout`、`miloco.catalog`、`miloco.batch`、`miloco.reconcile` 区分展示等待、总览、户型、目录、上游属性批读与后台补读，不记录 URL、请求体、设备标识或画面。被动总览中的 `home.display` 记录目录、读数投影和授权核对的总耗时，包含 `miloco.catalog`。展示批读中的 `miloco.display.local` 是本地优先的整组耗时，可能包含云端回退。`miloco.display.sync` 是云端优先的整组耗时，可能包含本地复核。`archive.listing` 包含等待列表锁、定位录像共享、枚举和文件核对，取消等待按取消记录。索引淘汰不计入列表读取。`home.updates` 记录首页事件订阅的持续时间，单独统计以免普通 `http.request` 延迟包含正常长连接。各阶段存在包含关系，耗时不能直接相加。身份库对账在后台线程完成，每轮查询实际别名和标签，内容相同则不写入。外部变更和丢失仍在下一轮修复。
 
@@ -278,6 +278,8 @@ macOS 上的系统资源采样通过同一个 Mach 主机端口读取 CPU 和内
 判定主路画面时同时核对帧到达时间和单调时钟，未来时间和超过 1.5 秒的帧不作为当前帧。已读回关闭的镜头在复查期间保留上次状态，读取失败后显示不可用。原生识别首帧使用 12 秒初始化期限，成功后单次交互若超过两个新鲜窗口，即 3 秒，先回收这一条识别进程。未确认退出前不会创建替代进程。持续采集、预览和其他镜头有各自的生命周期。
 
 用 `tests/embodied/test_status_projection.py` 验证每次完整查询每路只取一次语音状态，精简查询不导出语音诊断。用 `tests/embodied/test_vision_pipe.py` 验证读写停滞、替换及恢复后重新初始化的期限。
+
+房间配准和布局处理各路独立运行，OpenCV 每路使用两个线程。若来源、运动代次仍有效而单帧在处理中过期，在原有超时内接收应答并丢弃。无跨帧状态的场景模型留待下一帧。房间进程还需确认清空旧帧所属的整个房间对象和协议序号，下一帧以新随机标识重新初始化，不能继承旧位置、座位、手势或校准草稿。换源、协议失败、清空未获确认或请求超时仍回收进程。
 
 场景识别和语音通过 `LocalChild` 管理各自的进程名额、启动句柄和退出回收。调用者取消启动后仍追踪迟到的进程。回收时排空标准输出，终止超时后强制结束，等到进程退出才归还名额。场景协议、来源代次、超时和退避由 `SceneProcess` 管理。选框和外观跟随共用 `camera_follow_frame.follow_jpeg`，明确提供的副路图片无效时不回退到其他画面。只在选框输出时额外检查 JPEG 首尾标记。
 

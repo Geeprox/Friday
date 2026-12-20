@@ -16,7 +16,7 @@ from pydantic_core import to_json
 from .miloco_protocol import MilocoError, index_rows, miloco_digest, service_token, valid_miot_value
 from .miloco_scope import active_home
 from .settings import SettingsService
-from .runtime_log import observe, stage_span
+from .runtime_log import observe, slow_stage, stage_span
 
 IID = re.compile(r"(prop|action)\.([1-9]\d*)\.([1-9]\d*)", re.ASCII)
 FIELDS = ("description", "format", "readable", "writeable", "notify", "type_name", "service_type_name",
@@ -84,6 +84,7 @@ class MilocoDevices:
         self.settings = settings
         self._clear_catalog()
         self._catalog_lock = asyncio.Lock()
+        self._local_http_context = None
 
     @asynccontextmanager
     async def _client(self, *, expected_origin=None):
@@ -92,10 +93,18 @@ class MilocoDevices:
             raise MilocoError("miloco_not_configured")
         if expected_origin is not None and expected_origin != origin:
             raise MilocoError("miloco_scope_changed")
-        token = service_token(self.settings.miloco_config_path)
-        async with httpx.AsyncClient(base_url=origin, transport=self.settings.transport, timeout=15,
-                                     follow_redirects=False, trust_env=False,
-                                     headers={"Authorization": "Bearer " + token}) as client:
+        with slow_stage('miloco.client'):
+            token = service_token(self.settings.miloco_config_path)
+            # HTTPX 访问本机明文端点也会重载证书库。只复用这部分初始化，令牌和会话逐次隔离。
+            verify = True
+            if origin.startswith("http://") and self.settings.transport is None:
+                if self._local_http_context is None:
+                    self._local_http_context = httpx.create_ssl_context(trust_env=False)
+                verify = self._local_http_context
+            client = httpx.AsyncClient(base_url=origin, transport=self.settings.transport, timeout=15,
+                                       follow_redirects=False, trust_env=False, verify=verify,
+                                       headers={"Authorization": "Bearer " + token})
+        async with client:
             yield client
 
     @staticmethod
@@ -154,12 +163,13 @@ class MilocoDevices:
 
     async def _unchanged(self, client):
         params, digest = self._catalog_check
-        try:
-            proof = await self._request(client, "GET", "friday/device/catalog", params=params, timeout=1)
-        except MilocoError as exc:
-            if str(exc) == "miloco_authorization_required":
-                raise
-            proof = None
+        with slow_stage('miloco.proof'):
+            try:
+                proof = await self._request(client, "GET", "friday/device/catalog", params=params, timeout=1)
+            except MilocoError as exc:
+                if str(exc) == "miloco_authorization_required":
+                    raise
+                proof = None
         if (self._origin != self.settings.miloco_origin or
                 client.headers["Authorization"] != "Bearer " + service_token(self.settings.miloco_config_path)):
             raise MilocoError("miloco_scope_changed")
@@ -177,13 +187,14 @@ class MilocoDevices:
                     if (passive and self._catalog_check and self._origin == origin
                             and credential == self._catalog_credential and await self._unchanged(client)):
                         return self._view_with_grants(self._catalog_view)
-                    home, roster, user = await asyncio.gather(*(
-                        self._request(client, "GET", route, fingerprints=fingerprints)
-                        for route in ("home", "device_list", "user_info")
-                    ))
-                    empty_home = None
-                    if roster == []:
-                        empty_home = active_home(await self._request(client, "GET", "scope/homes"), allow_empty=True)
+                    with slow_stage('miloco.directory'):
+                        home, roster, user = await asyncio.gather(*(
+                            self._request(client, "GET", route, fingerprints=fingerprints)
+                            for route in ("home", "device_list", "user_info")
+                        ))
+                        empty_home = None
+                        if roster == []:
+                            empty_home = active_home(await self._request(client, "GET", "scope/homes"), allow_empty=True)
                 if self.settings.miloco_origin != origin:
                     raise MilocoError("miloco_scope_changed")
                 devices = index_rows(home["devices"], "did")
@@ -211,13 +222,14 @@ class MilocoDevices:
                     async with self._client(expected_origin=origin) as client:
                         if sha256(client.headers["Authorization"].encode()).digest() != credential:
                             raise MilocoError("miloco_scope_changed")
-                        try:
-                            features = await self._request(client, "GET", "friday/device/features",
-                                                           params=params, fingerprints=fingerprints)
-                        except MilocoError as exc:
-                            if str(exc) == "miloco_authorization_required":
-                                raise
-                            features = {}
+                        with slow_stage('miloco.features'):
+                            try:
+                                features = await self._request(client, "GET", "friday/device/features",
+                                                               params=params, fingerprints=fingerprints)
+                            except MilocoError as exc:
+                                if str(exc) == "miloco_authorization_required":
+                                    raise
+                                features = {}
                     if self.settings.miloco_origin != origin:
                         raise MilocoError("miloco_scope_changed")
                     if isinstance(features, dict) and features.get("scope") == scope:
@@ -275,14 +287,15 @@ class MilocoDevices:
             return self._view_with_grants(self._catalog_view)
 
     def _view_with_grants(self, view):
-        granted = self.authorized_operations()
-        if granted != self._catalog_grants:
-            devices = deepcopy(list(self._devices.values()))
-            for device in devices:
-                for iid, spec in device["spec"].items():
-                    spec["authorized"] = (device["did"], iid) in granted
-            self._catalog_view = {**view, "devices": devices}
-            self._catalog_grants = granted
+        with slow_stage('miloco.grants'):
+            granted = self.authorized_operations()
+            if granted != self._catalog_grants:
+                devices = deepcopy(list(self._devices.values()))
+                for device in devices:
+                    for iid, spec in device["spec"].items():
+                        spec["authorized"] = (device["did"], iid) in granted
+                self._catalog_view = {**view, "devices": devices}
+                self._catalog_grants = granted
         return self._catalog_view
 
     def authorized_operations(self) -> set[tuple[str, str]]:

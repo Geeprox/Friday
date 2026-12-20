@@ -437,3 +437,38 @@ async def test_original_frame_rechecks_scene_age_after_slow_downstream_work(tmp_
     await frame_continuation(scope)()
     assert update.call_args.args[6] == ([] if stage == 'registration' else RESULT['objects'])
     assert scope['state']['scene'] == {'objects': []} and published == ['live']
+
+
+@pytest.mark.asyncio
+async def test_same_source_late_scene_reply_never_publishes_or_reloads_model():
+    service = child()
+    observed = asyncio.Event()
+    original = service._exchange
+    stale = False
+
+    def current():
+        if stale:
+            observed.set()
+        return not stale
+
+    async def exchange(name, *args, **kwargs):
+        nonlocal stale
+        reply = await original(name, *args, **kwargs)
+        if name == 'frame':
+            stale = True
+            await observed.wait()
+            stale = False
+        return reply
+
+    try:
+        assert await service.analyze(b'FIRST', context=CONTEXT) == RESULT
+        process = service.process
+        service._exchange = exchange
+        async with asyncio.timeout(2):
+            assert await service.analyze(b'LATE', context=CONTEXT, current=current, active=lambda: True) is None
+        assert observed.is_set() and not service.failures
+        service._exchange = original
+        assert await service.analyze(b'NEXT', context=CONTEXT) == RESULT
+        assert service.process is process
+    finally:
+        assert await service.close()

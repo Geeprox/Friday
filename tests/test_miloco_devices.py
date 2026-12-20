@@ -412,3 +412,29 @@ async def test_query_device_reuses_verified_catalog_only_while_bridge_matches(ap
     restored = await api.devices.snapshot_catalog()
     assert restored['devices'][0]['addressable'] and api.devices.property_channel
     assert len(probes) == api.requests.count('user_info') == 4
+
+
+@pytest.mark.asyncio
+async def test_local_http_setup_reuses_only_certificate_context(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    settings = SimpleNamespace(transport=None, miloco_config_path=tmp_path / "synthetic",
+                               miloco_origin="http://127.0.0.1:1810")
+    create = Mock(wraps=httpx.create_ssl_context)
+    monkeypatch.setattr(httpx, "create_ssl_context", create)
+    monkeypatch.setattr("homeplane.miloco_devices.service_token", Mock(side_effect=["first", "next", "secure"]))
+    devices = MilocoDevices(settings)
+    async with devices._client() as first:
+        first.cookies.set("session", "local")
+        assert first.headers["Authorization"] == "Bearer first"
+    async with devices._client() as second:
+        assert first.is_closed and not second.cookies
+        assert second.headers["Authorization"] == "Bearer next"
+    create.assert_called_once_with(trust_env=False)
+    settings.miloco_origin = "https://127.0.0.1:1810"
+    client = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    async with devices._client() as secure:
+        assert second.is_closed and not secure.cookies
+        assert secure.headers["Authorization"] == "Bearer secure"
+    assert client.call_args.kwargs["verify"] is True
