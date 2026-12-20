@@ -7,7 +7,7 @@ import re
 import stat
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from itertools import chain, count
 
@@ -32,7 +32,7 @@ def directory_seal(stamps):
     return hashlib.sha256(repr(sorted(stamps.items())).encode()).hexdigest()
 
 
-def listing(root, selected=None, date=None, limit=80, *, only_selected=False, directory_index=None, recent=None):
+def listing(root, selected=None, date=None, limit=80, *, only_selected=False, directory_index=None, recent=None, preview=None):
     with ExitStack() as stack:
         fd = root_handle(root)
         stack.callback(os.close, fd)
@@ -115,7 +115,20 @@ def listing(root, selected=None, date=None, limit=80, *, only_selected=False, di
                     verified = list(pool.map(metadata, check))
                     if all(row and row["revision"] == old[2] for row, old in zip(verified, prior)) and unchanged():
                         return dict(folders=folders, files=verified, visited=limit, partial=False, rechecked=True)
-            newest = heapq.nlargest(limit, chain.from_iterable(pool.map(latest, handles)))
+            scans = [pool.submit(latest, name) for name in handles]
+            if preview and len(scans) > 1:
+                # 快速返回时只交付最终页。慢目录仍在读取时，先核验已就绪的少量片段。
+                ready, pending = wait(scans, timeout=.3)
+                while pending:
+                    if ready:
+                        first = heapq.nlargest(min(12, limit), chain.from_iterable(job.result() for job in ready))
+                        verified = [row for row in pool.map(metadata, first) if row]
+                        if verified:
+                            if any(not job.done() for job in pending):
+                                preview(dict(folders=folders, files=verified, provisional=True))
+                            break
+                    ready, pending = wait(pending, return_when=FIRST_COMPLETED)
+            newest = heapq.nlargest(limit, chain.from_iterable(job.result() for job in scans))
             files = [row for row in pool.map(metadata, newest) if row]
         visited = min(20001, next(counter) - 1)
         if directory_index is not None:
@@ -131,9 +144,12 @@ if __name__ == "__main__":
     try:
         request = json.loads(sys.stdin.read(INDEX_MESSAGE_LIMIT))
         index = request.get("index", {})
+        def emit(page):
+            print(json.dumps(page, separators=(",", ":")), flush=True)
+
         result = listing(request["root"], request.get("folder"), request.get("date"),
                          only_selected=request.get("only_selected") is True, directory_index=index,
-                         recent=request.get("recent"))
-        print(json.dumps(dict(result, index=index), separators=(",", ":")))
+                         recent=request.get("recent"), preview=emit if request.get("preview") else None)
+        emit(dict(result, index=index))
     except (OSError, ValueError, KeyError, TypeError):
         sys.exit(1)

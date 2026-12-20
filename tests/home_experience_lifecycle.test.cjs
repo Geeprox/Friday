@@ -372,3 +372,27 @@ test('首页沿用同一份户型，跨页交接先重新确认，户型删除�
  again.reads.at(-1).resolve({...full,display_token:'other',layout:null});
  await returned;assert.equal(again.context.data.layout,null);again.dispose();
 });
+
+test('跨块读取回看列表，首批和最终结果分离，断流时不能报告完成',async()=>{
+ const code=fs.readFileSync('homeplane/static/protected-recordings.js','utf8')
+  .replace(/^import .*$/m,'').replaceAll('export function','function');
+ const first={provisional:true,files:[{name:'合成片段'}]},last={files:[{},{}]};
+ for(const complete of [true,false]){
+  const bytes=new TextEncoder().encode([first,...(complete?[last]:[])].map(v=>JSON.stringify(v)+'\n').join(''));
+  const chunks=Array.from(bytes,v=>Uint8Array.of(v));
+  const received=[];
+  let closed=false;
+  const context=vm.createContext({TextDecoder,fetch:async(_,options)=>{
+   assert.equal(options.headers.Accept,'application/x-ndjson');
+   return {ok:true,headers:{get:()=>options.headers.Accept},body:{getReader:()=>({
+    read:async()=>({done:!chunks.length,value:chunks.shift()}),cancel:async()=>{closed=true;}
+   })}};
+  }});
+  vm.runInContext(code,context);
+  const result=context.readPages('synthetic',null,row=>received.push(row));
+  if(complete)assert.equal(JSON.stringify(await result),JSON.stringify(last));
+  else await assert.rejects(result,/recordings_incomplete/);
+  assert.equal(JSON.stringify(received),JSON.stringify([first]));
+  assert.ok(closed);
+ }
+});

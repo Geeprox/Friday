@@ -514,3 +514,155 @@ async def test_recheck_uses_only_last_visible_files_and_rechecks_source_each_tim
     finally:
         await owner.close()
     assert not owner._recent and not owner.files and not owner._directory_index
+
+
+def test_slow_folder_releases_checked_clips_before_global_order(tmp_path, monkeypatch):
+    import os
+    import threading
+    from homeplane import recording_index
+
+    root = tmp_path.resolve()
+    folders = [root / f"XiaomiCamera_0{i}_AABBCCDDEE0{i}" for i in range(2)]
+    for i, folder in enumerate(folders):
+        folder.mkdir()
+        for n in range(85):
+            stamp = f"2026111{i}{n:06}"
+            (folder / f"00_{stamp}_{stamp}.mp4").write_bytes(b"synthetic")
+    (folders[0]/"00_20261110111111_20261110111112.mp4").symlink_to(next(folders[1].iterdir()))
+    (folders[0]/"00_20261110222222_20261110222223.mp4").touch()
+    slow = folders[1].stat().st_ino
+    release = threading.Event()
+    real = os.scandir
+    calls, first = [], []
+
+    def scan(fd):
+        if isinstance(fd, int):
+            inode = os.fstat(fd).st_ino
+            calls.append(inode)
+            if inode == slow:
+                assert release.wait(4)
+        return real(fd)
+
+    def publish(page):
+        first.append(page)
+        release.set()
+
+    monkeypatch.setattr(os, "scandir", scan)
+    result = recording_index.listing(str(root), preview=publish)
+    assert len(calls) == len(set(calls)) == 3
+    assert len(first) == 1 and first[0]["provisional"]
+    assert 0 < len(first[0]["files"]) <= 12
+    assert all(row["folder"] == folders[0].name and row["size"] == 9 for row in first[0]["files"])
+    assert len(result["files"]) == 80 and not result["partial"]
+    assert all(row["folder"] == folders[1].name for row in result["files"])
+
+
+def test_stream_keeps_protected_refs_private_and_rechecks_files(session, monkeypatch):
+    import json
+    import sys
+    from homeplane import recordings
+
+    client, app, source = session
+    owner = app.state.home_experience.recordings
+    route = "/api/home/recordings"
+    previous = listed(client)
+    # 隔离进程在两次核验间模拟目录迟到，可替换原文件，首批引用不能绕过再次核对。
+    worker = """
+import json,sys,time,os
+from homeplane.recording_index import listing
+q=json.load(sys.stdin)
+a=listing(q['root'])
+if q.get('preview'):
+    print(json.dumps(dict(a, provisional=True)),flush=True)
+    time.sleep(.15)
+    if sys.argv[1] == 'True':
+        row=a['files'][0]
+        p=os.path.join(q['root'],row['folder'],row['name'])
+        os.utime(p,ns=(1_000_000_000,2_000_000_000))
+print(json.dumps(dict(listing(q['root']), index={})))
+"""
+    headers = {"Accept": "application/x-ndjson"}
+    for refresh in (False, True):
+        monkeypatch.setattr(recordings, "module_command",
+                            lambda _, flag=str(refresh): [sys.executable, "-B", "-c", worker, flag])
+        response = client.get(route, headers=headers, params={"refresh": refresh})
+        assert response.headers["cache-control"] == "no-store"
+        early, final = [json.loads(line) for line in response.iter_lines()]
+        assert early["provisional"] and "provisional" not in final
+        assert all("index" not in page and str(source.parent.parent) not in json.dumps(page)
+                   for page in (early, final))
+        ref = early["files"][0]["id"]
+        current = final["files"][0]["id"]
+        if refresh:
+            assert previous != ref and ref != current and owner._lookup(ref) is None
+        else:
+            assert previous == ref == current
+        assert not owner._subscribers and not owner._early and owner._lookup(current)
+    filtered = client.get(route, headers=headers, params={"folder": source.parent.name})
+    assert filtered.headers["content-type"].startswith("application/json")
+    assert filtered.json()["files"][0]["id"] == current
+
+
+@pytest.mark.asyncio
+async def test_cancel_last_stream_while_reading_final_page(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from homeplane.recordings import Recordings
+
+    archive = SimpleNamespace(context=lambda: {"fingerprint": "current"},
+                              _root=AsyncMock(return_value="nas"), _check=Mock())
+    owner = Recordings(archive, directory=tmp_path)
+    pipe = asyncio.StreamReader()
+    pipe.feed_data(b'{"provisional":true,"files":[{"name":"first","folder":"test"}]}\n')
+    proc = SimpleNamespace(stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock()),
+                           stdout=pipe, returncode=None, kill=Mock(), wait=AsyncMock())
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    previews = [asyncio.get_running_loop().create_future() for _ in range(2)]
+    tasks = [asyncio.create_task(owner.browse(preview=f)) for f in previews]
+    try:
+        first, second = await asyncio.wait_for(asyncio.gather(*previews), 2)
+        assert first == second and len(owner._early) == 1
+        tasks[0].cancel()
+        await asyncio.gather(tasks[0], return_exceptions=True)
+        proc.kill.assert_not_called()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await owner.close()
+    assert launch.await_count == 1 and not owner._subscribers and not owner._early
+    proc.kill.assert_called_once()
+    proc.wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stalled_worker_does_not_hold_lock_or_spawn_more_scans(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from homeplane.recordings import Recordings
+
+    archive = SimpleNamespace(context=lambda: {"fingerprint": "current"},
+                              _root=AsyncMock(return_value="nas"), _check=Mock())
+    owner = Recordings(archive, directory=tmp_path)
+    reaped = asyncio.Event()
+    stalled = SimpleNamespace(communicate=AsyncMock(side_effect=TimeoutError), returncode=None,
+                              kill=Mock(), wait=reaped.wait)
+    normal = SimpleNamespace(communicate=AsyncMock(return_value=(b'{"files":[],"folders":[],"index":{}}', None)),
+                             returncode=0)
+    launch = AsyncMock(side_effect=[stalled, normal])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    try:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(3) as deadline:
+                await owner.browse()
+        assert not deadline.expired() and not owner.lock.locked()
+        with pytest.raises(ValueError, match="recordings_unavailable"):
+            await owner.browse()
+        assert launch.await_count == 1
+        reaped.set()
+        await owner._reaping
+        assert (await owner.browse())["connected"] and launch.await_count == 2
+    finally:
+        reaped.set()
+        await owner.close()

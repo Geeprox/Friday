@@ -29,6 +29,42 @@ class RecordingLease:
     privacy_preview_generated: bool = False
 
 
+def _references(rows, root, context, previous):
+    """严格匹配已核验的文件，准备中的保护预览也依赖对象本身保持不变。"""
+    by_path = {(v["folder"], v["name"]): k for k, v in previous.items()}
+    files = {}
+    for row in rows:
+        item = dict(row, root=root, context=context)
+        ref = by_path.get((row["folder"], row["name"]))
+        if ref and previous[ref] == item:
+            files[ref] = previous[ref]
+        else:
+            ref = secrets.token_hex(16)
+            files[ref] = item
+        row["id"] = ref
+    return files
+
+
+async def _read_listing(proc, request, publish):
+    data = json.dumps(request).encode()
+    if not request["preview"]:
+        out, _ = await proc.communicate(data)
+    else:
+        proc.stdin.write(data)
+        await proc.stdin.drain()
+        proc.stdin.close()
+        page = json.loads(await proc.stdout.readline())
+        if page.get("provisional"):
+            publish(page)
+            page = json.loads(await proc.stdout.readline())
+        if await proc.wait():
+            raise ValueError("recordings_unavailable")
+        return page
+    if len(out) > INDEX_MESSAGE_LIMIT or proc.returncode:
+        raise ValueError("recordings_unavailable")
+    return json.loads(out)
+
+
 class Recordings:
     def __init__(self, archive, *, directory=None, privacy=None, range_launcher=None):
         self.archive = archive
@@ -37,6 +73,9 @@ class Recordings:
         self._index_expiry = None
         self.lock = asyncio.Lock()
         self._listings = SharedReads()
+        self._reaping = None
+        self._subscribers = {}
+        self._early = {}
         self._recent = None
         directory = (
             Path(directory) if directory is not None else archive.settings.path.parent / "recording-previews"
@@ -70,7 +109,7 @@ class Recordings:
         self._index_scope, self._directory_index = None, {}
 
     @observe("archive.listing")
-    async def browse(self, folder=None, date=None, *, camera=None, refresh=False):
+    async def browse(self, folder=None, date=None, *, camera=None, refresh=False, preview=None):
         if self.closed:
             raise ValueError("archive_playback_expired")
         if folder is not None and not FOLDER.fullmatch(folder):
@@ -87,16 +126,29 @@ class Recordings:
         if self.closed:
             raise ValueError("archive_playback_expired")
         key = (context, root, folder, date, camera, refresh)
-        result = await self._listings.run(
-            lambda: self._browse(root, context, folder, date, capture, refresh), key=key)
-        self.archive._check(context)
-        if self.closed:
-            raise ValueError("archive_playback_expired")
-        return result
+        listeners = self._subscribers.setdefault(key, set())
+        if preview is not None and not folder and not camera:
+            listeners.add(preview)
+        try:
+            result = await self._listings.run(
+                lambda: self._browse(root, context, folder, date, capture, refresh, listeners), key=key)
+            self.archive._check(context)
+            if self.closed:
+                raise ValueError("archive_playback_expired")
+            return result
+        finally:
+            listeners.discard(preview)
+            if not listeners and self._subscribers.get(key) is listeners:
+                del self._subscribers[key]
 
-    async def _browse(self, root, context, folder, date, capture, refresh):
+    def _lookup(self, ref):
+        return self.files.get(ref) or self._early.get(ref)
+
+    async def _browse(self, root, context, folder, date, capture, refresh, listeners):
         queued = self.lock.locked()
         async with self.lock:
+            if self._reaping and not self._reaping.done():
+                raise ValueError("recordings_unavailable")
             if queued and await self.archive._root() != root:
                 raise ValueError("archive_source_changed_or_unavailable")
             self.archive._check(context)
@@ -113,21 +165,33 @@ class Recordings:
                 elif not index and not folder and not date:
                     recent = dict(at=at, seal=seal, rows=[(r["folder"], r["name"], r["revision"])
                                                          for r in self.files.values()])
+            self._early.clear()
+            prior = {} if refresh else self.files
+
+            def page(result):
+                return dict(connected=True, **result, clock_basis="recorder_filename",
+                            read_only=True, context_fingerprint=context)
+
+            def publish(result):
+                if not listeners or self.closed:
+                    return
+                self.archive._check(context)
+                self._early = _references(result["files"], root, context, prior)
+                for listener in listeners:
+                    if not listener.done():
+                        listener.set_result(page(result))
+
             proc = await asyncio.create_subprocess_exec(
                 *module_command("homeplane.recording_index"),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                limit=INDEX_MESSAGE_LIMIT,
             )
             try:
-                out, _ = await asyncio.wait_for(
-                    proc.communicate(json.dumps(dict(
-                        root=root, folder=folder, date=date, only_selected=capture is not None, index=index, recent=recent
-                    )).encode()), 25
-                )
-                if len(out) > INDEX_MESSAGE_LIMIT or proc.returncode:
-                    raise ValueError("recordings_unavailable")
-                result = json.loads(out)
+                request = dict(root=root, folder=folder, date=date, only_selected=capture is not None,
+                               index=index, recent=recent, preview=bool(listeners))
+                result = await asyncio.wait_for(_read_listing(proc, request, publish), 25)
                 self.archive._check(context)
                 if self.closed:
                     raise ValueError("archive_playback_expired")
@@ -148,30 +212,23 @@ class Recordings:
                         at = min(v["at"] for v in self._directory_index.values())
                         seal = directory_seal({k: v["stamp"] for k, v in self._directory_index.items()})
                         self._recent = scope, at, seal
-                # 其他窗口重新浏览同一录像时，保留仍严格匹配的引用及正在准备的预览。
-                prior = {} if refresh else {(v["folder"], v["name"]): k for k, v in self.files.items()}
-                files = {}
-                for row in result["files"]:
-                    item = dict(row, root=root, context=context)
-                    ref = prior.get((row["folder"], row["name"]))
-                    if ref and self.files[ref] == item:
-                        files[ref] = self.files[ref]
-                    else:
-                        ref = secrets.token_hex(16)
-                        files[ref] = item
-                    row["id"] = ref
-                self.files = files
-                return dict(
-                    connected=True,
-                    **result,
-                    clock_basis="recorder_filename",
-                    read_only=True,
-                    context_fingerprint=context,
-                )
+                self.files = _references(result["files"], root, context, prior | self._early)
+                # 首批中排在全局前 80 以外的片段仍可继续播放，不参与下一轮整页复核。
+                final = {(v["folder"], v["name"]) for v in self.files.values()}
+                self._early = {k: v for k, v in self._early.items() if (v["folder"], v["name"]) not in final}
+                return page(result)
+            except BaseException:
+                self._early.clear()
+                raise
             finally:
                 if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    # SMB 卡在系统调用时，等待回收不能无限占住请求，也不能继续堆积扫描进程。
+                    self._reaping = asyncio.create_task(proc.wait())
+                    await asyncio.wait((self._reaping,), timeout=.5)
 
     def valid(self, lease):
         if self.closed or lease.revoked or time.monotonic() >= lease.deadline:
@@ -208,7 +265,7 @@ class Recordings:
             if self.closed:
                 raise ValueError("archive_playback_expired")
             self.prune()
-            item = self.files.get(ref)
+            item = self._lookup(ref)
             if item is None or not FOLDER.fullmatch(item["folder"]) or not FILE.fullmatch(item["name"]):
                 raise ValueError("recording_refresh_required")
             context = self.archive.context()["fingerprint"]
@@ -248,7 +305,7 @@ class Recordings:
             )
             try:
                 self.archive._check(context)
-                if self.closed or self.files.get(ref) is not item:
+                if self.closed or self._lookup(ref) is not item:
                     raise ValueError("archive_context_changed")
                 preview = await self.archive.runner(
                     protected["root"],
@@ -262,7 +319,7 @@ class Recordings:
                 self.archive._check(context)
                 if (
                     self.closed
-                    or self.files.get(ref) is not item
+                    or self._lookup(ref) is not item
                     or preview.get("status") != "readable"
                     or not preview.get("media_metadata_valid")
                     or preview.get("signature") != protected["signature"]
@@ -344,6 +401,7 @@ class Recordings:
             for reader in list(self.readers):
                 await reader.close()
             self.files.clear()
+            self._early.clear()
             self._recent = None
             self._forget_index()
             await self.privacy.close()

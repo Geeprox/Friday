@@ -826,17 +826,38 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
                          camera:str|None=Query(default=None,pattern=r'^cam_[a-f0-9]{10}$')):
         if folder is not None and camera is not None:
             raise HTTPException(422, detail='invalid_recording_camera_filter')
-        try:
-            result=await prepare_for_viewer(request, lambda: owner.recordings.browse(folder,date,camera=camera,refresh=refresh))
-            return dict(**result,names=owner.preferences['recording_names'])
-        except (ValueError,OSError,TimeoutError)as exc:
-            code='recordings_temporarily_unavailable'
-            if isinstance(exc,ValueError):
-                if str(exc) in {'archive_mount_required','archive_not_configured'}:
-                    code='recordings_mount_required'
-                elif str(exc) in {'recording_camera_mapping_required','recording_camera_folder_unavailable'}:
-                    code=str(exc)
-            return dict(connected=False,files=[],folders=[],code=code,names=owner.preferences['recording_names'])
+        async def read(**options):
+            try:
+                result = await owner.recordings.browse(folder, date, camera=camera, refresh=refresh, **options)
+                return dict(**result, names=owner.preferences['recording_names'])
+            except (ValueError, OSError, TimeoutError) as exc:
+                code = 'recordings_temporarily_unavailable'
+                if isinstance(exc, ValueError):
+                    if str(exc) in {'archive_mount_required', 'archive_not_configured'}:
+                        code = 'recordings_mount_required'
+                    elif str(exc) in {'recording_camera_mapping_required', 'recording_camera_folder_unavailable'}:
+                        code = str(exc)
+                return dict(connected=False, files=[], folders=[], code=code, names=owner.preferences['recording_names'])
+
+        if camera or folder or request.headers.get('accept') != 'application/x-ndjson':
+            return await prepare_for_viewer(request, read)
+
+        async def pages():
+            # 流式响应由 Starlette 监听断开，避免与普通请求的监听器争用同一条消息。
+            first = asyncio.get_running_loop().create_future()
+            task = asyncio.create_task(read(preview=first))
+            try:
+                await asyncio.wait((first, task), return_when=asyncio.FIRST_COMPLETED)
+                if not task.done():
+                    yield _json_bytes(dict(**first.result(), names=owner.preferences['recording_names'])) + b'\n'
+                yield _json_bytes(await task) + b'\n'
+            finally:
+                first.cancel()
+                task.cancel()
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+        return StreamingResponse(pages(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store", "Vary": "Accept"})
 
     @router.get('/recordings/privacy')
     async def recording_privacy():

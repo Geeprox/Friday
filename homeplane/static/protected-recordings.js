@@ -23,6 +23,27 @@ export function protectedRecordingPlan(plan){
     &&Number.isFinite(plan.duration_seconds)&&plan.duration_seconds>0&&plan.duration_seconds<=30.15;
 }
 
+async function readPages(path,signal,show){
+  const type='application/x-ndjson';
+  const response=await fetch(path,{signal,headers:{Accept:type},cache:'no-store'});
+  if(!response.ok)throw Error('recordings_temporarily_unavailable');
+  if(!response.headers.get('content-type')?.includes(type))return response.json();
+  const reader=response.body.getReader(),decoder=new TextDecoder();
+  let buffer='';
+  try{
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)throw Error('recordings_incomplete');
+      buffer+=decoder.decode(value,{stream:true});
+      for(let end;(end=buffer.indexOf('\n'))!==-1;){
+        const page=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+        if(!page.provisional)return page;
+        show(page);
+      }
+    }
+  }finally{await reader.cancel().catch(()=>{});}
+}
+
 export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenceRecording=()=>{},
   camera=null,openArchiveSettings=()=>go('Settings')}={}){
   if(!document.getElementById('protected-recordings-style')){
@@ -70,8 +91,11 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
     if(camera)query.set('camera',camera);
     else if(folderValue)query.set('folder',folderValue);
     if(dateValue)query.set('date',dateValue.replaceAll('-',''));
+    const owns=()=>current()&&version===listingGeneration;
+    let progress=null;
     try{
-      const read=()=>api('/api/home/recordings?'+query,undefined,{signal:controller.signal});
+      const path='/api/home/recordings?'+query;
+      const read=()=>camera||folderValue?api(path,undefined,{signal:controller.signal}):readPages(path,controller.signal,show);
       let listing=await read();
       if(!current()||version!==listingGeneration)return;
       // 清单已经核对挂载和来源。仅缺失挂载才请求恢复，切换筛选后不得重放旧查询。
@@ -80,12 +104,38 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
         if(!current()||version!==listingGeneration)return;
         if(storage?.readable)listing=await read();
       }
-      if(!current()||version!==listingGeneration)return;
+      show(listing);
+    }catch(_){show({connected:false,code:'recordings_temporarily_unavailable'});}
+    finally{if(listingRequest===controller)listingRequest=null;}
+
+    function show(listing){
+      if(!owns())return;
+      if(progress){
+        const status=progress;progress=null;
+        // 键盘焦点、正在准备或播放的片段保留原位，由用户选择何时切换到完整列表。
+        if(!listing.connected&&(request||plan)){
+          status.replaceChildren(button('其他来源暂不可用，重试',()=>void load(),{class:'text-button'}));
+          return;
+        }
+        if(listing.connected&&listingContext===listing.context_fingerprint&&
+           (plan||request||recordingsRoot.contains(document.activeElement))){
+          status.replaceChildren(button('查看更新的列表',()=>{
+            if(owns()){stop();show(listing);recordingsRoot.querySelector('.recording-row')?.focus();}
+          },{class:'text-button'}));
+          return;
+        }
+        stop();
+      }
       listingContext=listing.context_fingerprint??null;
       if(camera&&['recording_camera_mapping_required','recording_camera_folder_unavailable'].includes(listing.code)){
         const title=listing.code==='recording_camera_mapping_required'?'这台镜头还没有可用的录像对应':'这台镜头的录像目录暂不可读';
         recordingsRoot.replaceChildren(recordingState('video',title,'到设置中核对这台镜头的录像目录。',
           button('设置录像对应',openArchiveSettings,{class:'primary'}),allRecordings()));
+        return;
+      }
+      if(!listing.connected&&listing.code!=='recordings_mount_required'){
+        recordingsRoot.replaceChildren(recordingState('alert-circle','暂时无法读取录像','请稍后重试，或检查存储连接。',
+          button('重新读取',()=>void load(),{class:'primary'}),button('存储设置',()=>go('Settings')),camera?allRecordings():null));
         return;
       }
       if(!listing.connected){
@@ -118,7 +168,12 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
       const player=element('section',null,{class:'recording-player','aria-label':'隐私录像播放器',tabindex:'-1',hidden:''});
       const layout=append(element('div',null,{class:'recording-layout','data-playback':'idle'}),list,player);
       recordingsRoot.replaceChildren();
-      const count=element('span',(listing.files?.length||0)+' 段录像',{class:'recording-count'});header.append(count);recordingsRoot.append(header);
+      const count=element('span',(listing.files?.length||0)+' 段录像',{class:'recording-count',role:'status'});
+      if(listing.provisional){
+        progress=count;
+        count.replaceChildren(element('span','正在读取其余来源…',{class:'recording-progress'}));
+      }
+      header.append(count);recordingsRoot.append(header);
       if(!listing.files?.length){
         if(camera){
           recordingsRoot.append(recordingState('video',dateValue?'这一天没有录像':'这台镜头暂无录像',
@@ -231,10 +286,10 @@ export function mountRecordings(root,{api,isAlive=()=>true,go=()=>{},openEvidenc
         element('p','本机逐帧生成保护预览；检测器未配置或无法判断时加强至整帧遮挡。自动识别仍可能漏检。原片单段上限 10 分钟、256 MiB；按播放位置逐段准备，每段最多 30 秒、64 MiB，五分钟后清除。'));
       if(listing.partial)recordingsRoot.append(element('p','目录条目较多，当前列表不完整。可按日期缩小范围。',{class:'caption'}));
       recordingsRoot.append(details);
-    }catch(_){if(current()&&version===listingGeneration)recordingsRoot.replaceChildren(recordingState('alert-circle','暂时无法读取录像','请检查存储连接后重试。',button('重新读取',()=>void load(),{class:'primary'}),button('存储设置',()=>go('Settings')),camera?allRecordings():null));}
-    finally{if(listingRequest===controller)listingRequest=null;}
+    }
   }
   function sourceChanged(title,detail){
+    listingGeneration++;listingRequest?.abort();
     const focused=recordingsRoot.contains(document.activeElement);
     stop();
     const retry=button('重新读取录像',()=>void load(),{class:'primary'});
