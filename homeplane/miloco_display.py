@@ -21,6 +21,14 @@ PAGE_INTERVAL = 10
 NOTIFY_REFRESH = MAX_AGE - PAGE_INTERVAL - 5
 
 
+@dataclass
+class DisplayProjection:
+    """只保留当前设备这一版。失效时同时释放卡片和编码结果。"""
+    key: tuple
+    result: tuple
+    card: object | None = None
+
+
 @dataclass(frozen=True)
 class Sample:
     row: dict
@@ -28,6 +36,11 @@ class Sample:
     accepted: float
     wall_time: datetime
     notice: tuple | None = None
+
+    def fresh(self, now, wall, interval=MAX_AGE):
+        # 单调时钟在休眠期间可能停走。两种时钟都必须支持本次展示。
+        origin = self.notice[1] if self.notice else self.wall_time
+        return 0 <= now - self.received < interval and 0 <= (wall - origin).total_seconds() < interval
 
 
 # 一个设备可以按区域重复上报几十组状态和持续时间。总览按语义选择，
@@ -183,7 +196,7 @@ class DisplayReadings:
             self.failures.get(did, {}).pop(key, None)
         self.projections.pop(did, None)
         values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
-        if (prior is None or now - prior.received >= MAX_AGE or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
+        if (prior is None or not prior.fresh(now, values[key].wall_time) or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
                 or (prior.notice is None) != (notice is None)):
             self.signal()
 
@@ -222,19 +235,19 @@ class DisplayReadings:
         if not device or not device.get("online") or did in self.blocked or not device.get("addressable"):
             return False
         values = self.samples.get(did, {})
-        now = time.monotonic()
+        now, wall = time.monotonic(), datetime.now(UTC)
         failures = self.failures.get(did, {})
-        return any((key not in values or now - values[key].received >= MAX_AGE)
+        return any((key not in values or not values[key].fresh(now, wall))
                    and failures.get(key, (0, 0))[1] <= now for key in self.summary.get(did, ()))
 
     def read(self, device):
         did = device["did"]
         if not device.get("online") or did in self.blocked:
             return [], {}, {}
-        now = time.monotonic()
+        now, wall = time.monotonic(), datetime.now(UTC)
         rows, reports, stamps = [], {}, {}
         for iid, sample in self.samples.get(did, {}).items():
-            if not 0 <= now - sample.received < MAX_AGE:
+            if not sample.fresh(now, wall):
                 continue
             stamps[iid] = sample.wall_time
             if device["spec"][iid].get("readable"):
@@ -253,6 +266,7 @@ class DisplayReadings:
             return
         busy = active[0] if active else ()
         due = {}
+        wall = datetime.now(UTC)
         for did, device in self.devices.items():
             if (did in busy or did in excluded or did in self.blocked or not device.get("online")
                     or device.get("addressable") is False):
@@ -263,7 +277,7 @@ class DisplayReadings:
                 if self.failures.get(did, {}).get(iid, (0, 0))[1] > now:
                     continue
                 interval = NOTIFY_REFRESH if continuous and device["spec"][iid].get("notify") else PAGE_INTERVAL
-                if not sample or now - sample.received >= interval:
+                if not sample or not sample.fresh(now, wall, interval):
                     due.setdefault(did, []).append(iid)
         if due:
             sources = {did: self.samples[did] for did in due}

@@ -712,6 +712,97 @@ async def test_view_delta_is_per_window_and_rechecks_source_freshness_and_permis
 
 
 @pytest.mark.asyncio
+async def test_cards_encode_only_changed_rows_but_recheck_style_and_control_authority(household, monkeypatch):
+    from homeplane import home_experience, home_presentation
+    from homeplane.miloco_device_access import MilocoAccess
+
+    h = household
+    await h.grants()
+    await h.start_stream()
+    owner = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []),
+                          None, SimpleNamespace()).home_owner
+    original = home_experience._json_bytes
+    written = []
+
+    def encode(value):
+        if isinstance(value, dict) and 'controls' in value:
+            written.append(value['id'])
+        return original(value)
+
+    async def read(token=None):
+        written.clear()
+        return json.loads(await owner.display_bytes(passive=True, known=token))
+
+    def lamp_power(rows):
+        return next(c for d in rows for ctrl in d['controls'] for c in ctrl['capabilities']
+                    if c['name'] == 'light.set')
+
+    monkeypatch.setattr(home_experience, '_json_bytes', encode)
+    monkeypatch.setattr(h.adapter.display, 'refresh', lambda *args, **kwargs: None)
+    try:
+        first = await read()
+        lamp = next(r for r in first['devices'] if r['kind'] == 'light')
+        assert len(written) == 2 and lamp_power([lamp])['maximum'] == 255
+        assert (await read())['devices'] == first['devices'] and not written
+        h.push('light', 'prop.7.1', True)
+        delta = await read(first['display_token'])
+        assert written == [lamp['id']] and delta['changed'][0]['controls'][0]['value'] == 'on'
+        # 不更改设备的读数，直接切换外观。
+        profile = home_presentation.Profile(overrides={lamp['id']: {'fixture': 'pendant'}})
+        monkeypatch.setattr(home_presentation, 'load', lambda: profile)
+        restyled = await read()
+        assert written == [lamp['id']]
+        assert next(d for d in restyled['devices'] if d['id'] == lamp['id'])['presentation']['fixture'] == 'pendant'
+        # 本地仅撤销调光，开关仍可操作。权限变化会重建目录并要求新样本。
+        spec = h.adapter.display.devices['light']['spec']['prop.7.2']
+        MilocoAccess(h.settings.path.parent).grant(h.adapter.scope, 'light', 'prop.7.2', spec['revision'], False)
+        await read()
+        h.push('light', 'prop.7.1', True)
+        limited = await read()
+        assert lamp_power(limited['devices'])['maximum'] is None
+        # 目录和样本都没变化，失去本地执行锁也必须撤掉操作。
+        h.core.actions.close()
+        readonly = await read(limited['display_token'])
+        assert readonly['control_count'] == 0 and not any(d['controls'] for d in readonly['devices'])
+        h.adapter._disconnect_stream()
+        assert not h.adapter.display.projections
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_with_stopped_monotonic_clock_expires_reports_and_refreshes_summary(household, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from homeplane import miloco_display
+
+    h = household
+    await h.grants()
+    await h.start_stream()
+    display = h.adapter.display
+    owner = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []),
+                          None, SimpleNamespace()).home_owner
+    try:
+        first = json.loads(await owner.display_bytes(passive=True))
+        switch = display.devices['switch']
+        display.apply('switch', dict(iid='prop.7.1', code=0, value=True), time.monotonic())
+        await owner.display_bytes(passive=True)
+        assert display.read(switch)[0][0]['value'] is True
+        with monkeypatch.context() as m:
+            # 只推进挂钟，覆盖真实推送和主动读回两种时间来源。
+            future = datetime.now(UTC) + timedelta(hours=8)
+            m.setattr(miloco_display, 'datetime', SimpleNamespace(now=lambda tz: future))
+            assert display.pending('switch') and not display.read(switch)[0]
+            assert display.pending('light') and not display.read(display.devices['light'])[0]
+            stale = json.loads(await owner.display_bytes(passive=True, known=first['display_token']))
+            assert all(d['available'] is None for d in stale['changed']) and len(stale['changed']) == 2
+            await display.task
+            assert not display.pending('switch') and display.read(switch)[0][0]['value'] is False
+            assert not display.pending('light')
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
 async def test_slow_windows_merge_net_changes_and_fall_back_outside_history(household, monkeypatch):
     h = household
     await h.grants()

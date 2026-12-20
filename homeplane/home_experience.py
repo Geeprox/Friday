@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
@@ -101,6 +102,23 @@ class PresentationEdit(BaseModel):
 def _json_bytes(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
                       default=jsonable_encoder).encode()
+
+
+@dataclass
+class _DisplayCard:
+    """输入读数随设备投影一起失效。授权、按键、待更新状态另行比较。"""
+    key: tuple
+    row: dict
+    rendered: dict | None = None
+    encoded: tuple | None = None
+
+    def encode(self, device):
+        # 外观、房间归属在整屋合并后才能确定，不能只用设备版本判断。
+        if self.rendered != device:
+            raw = _json_bytes(device)
+            self.encoded = raw, sha256(raw).digest()
+            self.rendered = device
+        return self.encoded
 
 
 class HomeExperience:
@@ -220,12 +238,21 @@ class HomeExperience:
         return {'status':'paused','simulated':False,'governed_only':True,
                 'external_rules_intercepted':False,'real_write_attempted':False}
 
-    def _frames(self, result, epoch):
+    def _frames(self, result, epoch, cards):
         # 同一家庭、顺序和户型下只留最近几版的逐行摘要。历史不保留原始读数。
         layout = result.pop("_view_layout")
         devices = result.pop("devices")
-        rows = [_json_bytes(d) for d in devices]
-        stamps = tuple(sha256(row).digest() for row in rows)
+        rows, digests = [], []
+        for device in devices:
+            card = cards.get(device["id"])
+            if card is None or device["kind"] == "camera":
+                raw = _json_bytes(device)
+                digest = sha256(raw).digest()
+            else:
+                raw, digest = card.encode(device)
+            rows.append(raw)
+            digests.append(digest)
+        stamps = tuple(digests)
         head = {k: result.pop(k) for k in ("generated_at", "display_revision")}
         identity = (epoch, tuple(d["id"] for d in devices), sha256(_json_bytes(result)).digest(),
                     sha256(layout).digest())
@@ -264,24 +291,25 @@ class HomeExperience:
         with stage_span('home.overview'):
             adapter = getattr(self.core, 'adapter', None)
             live = passive and hasattr(adapter, 'display_snapshot') and hasattr(adapter.service, 'display_reader')
+            cards = {} if frames and live else None
             if automation:
                 result = await self.overview(live=live, automation=True)
             elif live:
                 from .embodied.paths import reading_configuration
                 with reading_configuration():
-                    result = await self.overview(live=True)
+                    result = await self.overview(live=True, cards=cards)
             else:
                 result = await self.overview()
             for key in ('preferences', 'presentation'):
                 result[key] = jsonable_encoder(result[key])
-            if frames and live:
+            if cards is not None:
                 if self.core.adapter is not adapter:
                     raise ValueError("miloco_scope_changed")
-                return self._frames(result, adapter.display.epoch)
+                return self._frames(result, adapter.display.epoch, cards)
             payload = _json_bytes(result)
             return (lambda known, with_layout: payload) if frames else payload
 
-    async def overview(self, *, live=False, automation=False):
+    async def overview(self, *, live=False, automation=False, cards=None):
         adapter = self.core.adapter
         if not live:
             snapshot = await self.core.snapshot()
@@ -304,7 +332,9 @@ class HomeExperience:
         if self.core.adapter is not adapter:
             raise ValueError("miloco_scope_changed")
         if live:
-            snapshot, native_targets = await self.core.display_snapshot(warm=not automation, reuse=not automation)
+            with stage_span("home.display"):
+                snapshot, native_targets = await self.core.display_snapshot(
+                    warm=not automation, reuse=not automation, aggregate=cards is None)
         live_fields = {"display_revision": self.core.adapter.display.revision} if live else {}
         numeric_entities = []
         if automation:
@@ -374,11 +404,21 @@ class HomeExperience:
                 continue
             if device.category == 'service' or any(b.source=='xiaomi-identity' and b.external_id.partition('_')[2] in camera_dids for b in device.bindings):
                 continue
+            triggers = native_buttons(device, native_did) if scope and native_did and native_buttons else []
+            pending = live and native_did and adapter.display.pending(native_did)
+            projection = adapter.display.projections.get(native_did) if cards is not None and native_did else None
+            if projection:
+                # 撤销单项授权也会改变能力（如灯可开关但不可调光）。只比较控制目标 ID 不够。
+                permissions = [(x, entities[x].capabilities) for x in device.function_ids if x in authorized]
+                key = permissions, triggers, pending
+                if projection.card and projection.card.key == key:
+                    cards[device.id] = projection.card
+                    devices.append(projection.card.row)
+                    continue
             functions=[entities[x] for x in device.function_ids if x in entities]
             # 同一物理设备的原生属性、服务与动作归入同一张家庭卡片。
             controls=[]
             named_control = False
-            triggers = native_buttons(device, native_did) if scope and native_did and native_buttons else []
             readings=[]
             for e in functions:
                 alias = next((aliases[b.external_id] for b in e.bindings
@@ -475,7 +515,7 @@ class HomeExperience:
                 # 纯按键可能只发事件；以本轮目录的在线回报判断，不依赖电量等可读属性。
                 available = not any(reason in device.limitations for reason in
                                     ('miloco_device_offline', 'miloco_device_availability_unknown'))
-            if live and native_did and self.core.adapter.display.pending(native_did):
+            if pending:
                 # 目录已确认在线但采样尚未返回，不能显示为离线或将未知电源当作关闭。
                 if not available:
                     available = None
@@ -484,6 +524,8 @@ class HomeExperience:
                         control.update(available=False, pending=True)
             devices.append(dict(id=device.id,name=name,room=room_name(device.room),kind=kind,controls=controls,
                 readings=readings,triggers=triggers,available=available,bindings=[b.model_dump(mode='json')for b in device.bindings]))
+            if projection:
+                projection.card = cards[device.id] = _DisplayCard(key, devices[-1])
         devices.sort(key=lambda d: ({'light':0,'cover':1,'climate':2,'camera':3,'sensor':4,'binary_sensor':5,'media_player':6}.get(d['kind'],9),d['room'],d['name']))
         cameras=self.embodied.cameras()
         for did, native in camera_catalog.items():

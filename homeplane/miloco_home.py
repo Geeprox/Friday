@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import httpx
 
-from .miloco_display import DisplayReadings
+from .miloco_display import DisplayProjection, DisplayReadings
 from .shared_reads import SharedReads
 from .contracts import (
     Binding,
@@ -321,10 +321,13 @@ class MilocoHome(SourceContextProvider):
         if not self._reports:
             return
         roster = {device["did"]: device for device in devices if device.get("online") is not False}
+        prefixes = {}
         for did, iid in tuple(self._reports):
             device = roster.get(did)
             spec = device and device["spec"].get(iid)
-            old = self._functions.get(_identity(realm, did) + ":" + iid)
+            if did not in prefixes:
+                prefixes[did] = _identity(realm, did) + ":"
+            old = self._functions.get(prefixes[did] + iid)
             if old is not None and spec:
                 bindings = {b.source: b.external_id for b in old.bindings}
                 if (old.room == (device.get("room") or None)
@@ -620,13 +623,15 @@ class MilocoHome(SourceContextProvider):
                     extras = self._extra_event_specs(device)
                     # 仅总览内部复用。重读时间戳集合，使自然过期也会失效。
                     # 绑定、样本和在线变化由 DisplayReadings 作废对应项。
-                    key = (device, calibration, extras, stamps)
-                    if reuse and (cached := self.display.projections.get(did)) and cached[0] == key:
-                        return cached[1]
+                    # 帘片校准只影响绑定的那一台设备。
+                    binding = calibration if calibration and str(calibration["did"]) == did else None
+                    key = (device, binding, extras, stamps)
+                    if reuse and (cached := self.display.projections.get(did)) and cached.key == key:
+                        return cached.result
                     result = _project_device(realm, device, rows, reports, datetime.now(UTC),
-                                             calibration, extras, stamps)
+                                             binding, extras, stamps)
                     if reuse:
-                        self.display.projections[did] = key, result
+                        self.display.projections[did] = DisplayProjection(key, result)
                     return result
 
                 async def read(device):
@@ -749,6 +754,10 @@ class MilocoHome(SourceContextProvider):
             return result
 
     def _register_catalog(self, catalog, entities):
+        # 只有同一份目录且所有登记对象完全复用，才无需重建事件来源。
+        if (self._registry is catalog and len(entities) == len(self._functions)
+                and all(self._functions.get(e.id) is e for e in entities)):
+            return
         self._registry = catalog
         rooms = {}
         for device in catalog["devices"]:

@@ -113,7 +113,7 @@ class ActionController:
             return [t.id for t in self.core.adapter.household_controls.values() if t.capabilities(grants)]
         return []
 
-    def decorate(self, snapshot, *, controls=None, grants=None):
+    def decorate(self, snapshot, *, controls=None, grants=None, aggregate=True):
         adapter = self.core.adapter
         native = isinstance(adapter, MilocoHome) and snapshot.mode == "miloco"
         if not native or not self._owner_owned:
@@ -131,6 +131,9 @@ class ActionController:
                     targets.append(entity.id)
                     entity = entity.model_copy(update={"capabilities":[*entity.capabilities,*writable]})
             entities.append(entity)
+        if not aggregate:
+            # 总览直接读取功能的授权，不消费设备级能力并集。
+            return snapshot.model_copy(update={"entities": entities, "action_targets": targets})
         # 同一功能可登记在多台设备上，能力的显示顺序沿用实体顺序。
         devices_by_function = defaultdict(list)
         device_capabilities = []
