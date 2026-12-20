@@ -760,6 +760,55 @@ def sdk_reads(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("via_cloud", [False, True])
+async def test_target_read_passes_queued_batches_without_extra_slots(sdk_reads, via_cloud):
+    manager, local, cloud = sdk_reads
+    manager.miot_proxy.miot_client.central_hub.enabled = not via_cloud
+    reader = bridge.PropertyReader()
+    # 用一个槽逐次放行。后台排队时，前台最多再让出一个已进入队列的请求。
+    reader.local = asyncio.Semaphore(1)
+    reader.cloud = asyncio.Semaphore(1)
+    entered, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def gate(did):
+        order.append(did)
+        if did == "first":
+            entered.set()
+            await release.wait()
+
+    async def direct(did, *args, **kwargs):
+        await gate(did)
+        return {"code": 0, "value": False}
+
+    async def remote(params):
+        await gate(params[0].did)
+        return [dict(vars(p), code=0, value=False) for p in params]
+
+    local.side_effect = direct
+    cloud.side_effect = remote
+    iids = ["prop.2.1"]
+    batch_ids = ["first", *(str(i) for i in range(8))]
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        for did in batch_ids:
+            group.create_task(reader.read_many(manager, lambda: True, {did: iids}, sync=via_cloud))
+        await entered.wait()
+        # 已取消的读不能占用下一次机会，尤其不能在释放时重放。
+        cancelled = group.create_task(reader.read_many(manager, lambda: True, {"obsolete": iids}, sync=via_cloud))
+        await asyncio.sleep(0)
+        target = group.create_task(reader.read(manager, lambda: True, "target", iids))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        cancelled.cancel()
+        assert order == ["first"]
+        release.set()
+    assert order.index("target") <= 2
+    assert [did for did in order if did != "target"] == batch_ids
+    assert target.result()["properties"][0]["value"] is False
+    assert reader.local._value == reader.cloud._value == 1
+
+
+@pytest.mark.asyncio
 async def test_local_miss_falls_back_by_exact_property_preserving_siblings(sdk_reads):
     manager, local, cloud = sdk_reads
     async def read(did, siid, piid, *, timeout_ms):

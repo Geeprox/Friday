@@ -183,42 +183,62 @@ def _batches(devices, plan):
         yield did, iids, True
 
 
-def _gateway_groups(parts, fallbacks, devices):
+def _gateway_groups(parts, fallbacks, devices, recovered):
     # 网关按整批交付，读数慢的传感器不能占住同一批开关。只依据本次请求的规格分组。
-    controls, sensors = [], []
+    controls, sensors, cloud = [], [], {}
     for did, keys, later in parts:
-        if not later:
+        if later:
+            continue
+        # 只分出确实由云端补齐的超时属性。同设备的其他读数仍走原来的网关。
+        if recovered:
+            retry = [k for k in keys if (did, k) in recovered]
+            if retry:
+                cloud[did] = retry
+                keys = [k for k in keys if (did, k) not in recovered]
+        if keys:
             spec = devices[did]["spec"]
             group = controls if any(control_input(iid, spec[iid]) for iid in keys) else sensors
             group.append((did, keys))
+    return _first_local_groups(controls, sensors, fallbacks), _split_controls(devices, cloud)
+
+
+def _first_local_groups(controls, sensors, fallbacks):
     # 在各组内分离已知慢属性，避免把分散在全屋的偶发超时集中给网关。
     retries = []
-    chunks = (items[i:i + 16] for items in (controls, sensors) for i in range(0, len(items), 16))
-    for chunk in chunks:
+    chunks = ((items[i:i + 16], sensor)
+              for items, sensor in ((controls, False), (sensors, True)) for i in range(0, len(items), 16))
+    for chunk, sensor in chunks:
         direct, retry = {}, {}
         for did, keys in chunk:
             for key in keys:
                 group = retry if (did, key) in fallbacks else direct
                 group.setdefault(did, []).append(key)
         if direct:
-            yield direct
+            yield direct, sensor
         if retry:
-            retries.append(retry)
+            retries.append((retry, sensor))
             # 第四个慢组排在全部正常组之后，让出一个槽。正常组发完即恢复四组并行。
-            if len(retries) < 4:
-                yield retry
-    yield from retries[3:]
+            if len(retries) < GATEWAY_SLOTS:
+                yield retry, sensor
+    yield from retries[GATEWAY_SLOTS - 1:]
 
 
-def _control_groups(devices, deferred, fallbacks, *, prefer_cloud):
+def _split_controls(devices, tail):
+    controls, other = {}, {}
+    for did, keys in tail.items():
+        for key in keys:
+            group = controls if control_input(key, devices[did]["spec"][key]) else other
+            group.setdefault(did, []).append(key)
+    return controls, other
+
+
+def _control_groups(deferred, fallbacks, *, prefer_cloud):
     """次批控制独立于传感器交付。每个本地批次最多占一轮网关读槽。"""
-    local, retry, other = {}, {}, {}
+    local, retry = {}, {}
     size = 0
     for did, keys in deferred.items():
         for key in keys:
-            if not control_input(key, devices[did]["spec"][key]):
-                other.setdefault(did, []).append(key)
-            elif prefer_cloud or (did, key) in fallbacks:
+            if prefer_cloud or (did, key) in fallbacks:
                 retry.setdefault(did, []).append(key)
             else:
                 if size == 16:
@@ -231,8 +251,6 @@ def _control_groups(devices, deferred, fallbacks, *, prefer_cloud):
     # 已回退的控制项不再拖慢其他控件，也不排在电量和照度之后。
     if retry:
         yield retry, True
-    if other:
-        yield other, True
 
 
 async def _prefer_cloud(primary, fallbacks):
@@ -512,6 +530,35 @@ class DisplayReadings:
             async with self._batches:
                 return await backfill(read, chunk, sync=False, secondary=secondary)
 
+        async def schedule(parts, tail):
+            fallbacks = getattr(read, "fallbacks", ())
+            recovered = getattr(read, "recovered_timeouts", ())
+            local_groups, retries = _gateway_groups(parts, fallbacks, devices, recovered)
+            controls, other = _split_controls(devices, tail)
+            primary, later = [], []
+            count = 0
+            for chunk, sensor in local_groups:
+                count += 1
+                # 首批空槽照常供环境读数使用。满载以后优先排入尚缺的控制依据。
+                if controls and sensor and count > GATEWAY_SLOTS:
+                    later.append(chunk)
+                    continue
+                job = group.create_task(local(chunk))
+                # 传感器可能只支持云端，不能据此决定灯和空调的读取路径。
+                if controls and not sensor and any((d, k) not in fallbacks for d, keys in chunk.items() for k in keys):
+                    primary.append(job)
+            for chunk in (*retries, other):
+                if chunk:
+                    group.create_task(backfill(read, chunk, sync=True))
+            prefer_cloud = count >= GATEWAY_SLOTS and await _prefer_cloud(primary, fallbacks)
+            for chunk, sync in _control_groups(controls, fallbacks, prefer_cloud=prefer_cloud):
+                if sync:
+                    group.create_task(backfill(read, chunk, sync=True))
+                else:
+                    group.create_task(local(chunk, secondary=True))
+            for chunk in later:
+                group.create_task(local(chunk))
+
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:
                 if hasattr(read, "batch") and len({devices[d]["home_id"] for d in plan}) == 1:
@@ -526,20 +573,7 @@ class DisplayReadings:
                         parts = [item for item in parts if not item[2]]
                     # 全屋进入时按网关的 16 个读槽分组交付。少量增量直接读。
                     if len(plan) >= 16:
-                        fallbacks = getattr(read, "fallbacks", ())
-                        # 已知慢组本来就会回退，不能用它判断本轮其他设备的通道。
-                        primary, count = [], 0
-                        for chunk in _gateway_groups(parts, fallbacks, devices):
-                            job = group.create_task(local(chunk))
-                            count += 1
-                            if tail and any((d, k) not in fallbacks for d, keys in chunk.items() for k in keys):
-                                primary.append(job)
-                        prefer_cloud = count >= GATEWAY_SLOTS and await _prefer_cloud(primary, fallbacks)
-                        for chunk, sync in _control_groups(devices, tail, fallbacks, prefer_cloud=prefer_cloud):
-                            if sync:
-                                group.create_task(backfill(read, chunk, sync=True))
-                            else:
-                                group.create_task(local(chunk, secondary=True))
+                        await schedule(parts, tail)
                         parts = [item for item in parts if item[2]]
                     elif tail:
                         group.create_task(backfill(read, tail, sync=True))

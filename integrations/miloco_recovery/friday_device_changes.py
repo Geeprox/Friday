@@ -8,7 +8,7 @@ import logging
 import struct
 import time
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from uuid import uuid4
 
@@ -397,6 +397,17 @@ class LocalEventStream:
         self.status.clear()
 
 
+@asynccontextmanager
+async def _batch_slot(queue, slots):
+    # 只有队首的批读参加槽位竞争。单设备读直接排在它后面，批读拿到槽就放行下一批。
+    async with queue:
+        await slots.acquire()
+    try:
+        yield
+    finally:
+        slots.release()
+
+
 class PropertyReader:
     """已授权只读接口共用的网关调度器。保持 SDK 的写操作和动作路径原样。"""
 
@@ -407,6 +418,8 @@ class PropertyReader:
     def __init__(self):
         self.local = asyncio.Semaphore(16)
         self.cloud = asyncio.Semaphore(4)
+        self._local_queue = asyncio.Lock()
+        self._cloud_queue = asyncio.Lock()
         self.stalls = {}
 
     @staticmethod
@@ -438,9 +451,9 @@ class PropertyReader:
     async def read(self, mgr, permitted, did, iids):
         if not self.supported(mgr.miot_proxy):
             return await mgr.miot_service.get_device_status(did, iids)
-        return (await self.read_many(mgr, permitted, {did: iids}))[did]
+        return (await self.read_many(mgr, permitted, {did: iids}, single=True))[did]
 
-    async def read_many(self, mgr, permitted, plan, *, sync=False):
+    async def read_many(self, mgr, permitted, plan, *, sync=False, single=False):
         from miot.types import MIoTGetPropertyParam
 
         proxy, service = mgr.miot_proxy, mgr.miot_service
@@ -476,7 +489,7 @@ class PropertyReader:
                     del queues[did]
                 active[did] += 1
                 try:
-                    async with self.local:
+                    async with self.local if single else _batch_slot(self._local_queue, self.local):
                         validate()
                         key = did, param.siid, param.piid
                         if sync and not needs_local(key):
@@ -503,7 +516,7 @@ class PropertyReader:
                     active[did] -= 1
 
         async def backfill(keys):
-            async with self.cloud:
+            async with self.cloud if single else _batch_slot(self._cloud_queue, self.cloud):
                 validate()
                 try:
                     rows = await client._http_client.get_props_async([misses[key][0] for key in keys])

@@ -154,6 +154,47 @@ async def test_gateway_miss_routes_only_the_missing_property_and_recovers(house,
 
 
 @pytest.mark.asyncio
+async def test_cloud_only_sensor_cannot_choose_the_route_for_local_controls(house):
+    h, display = house, house.adapter.display
+    h.rows.extend(device("sensor", did=str(n)) for n in range(24, 48))
+    await h.adapter.display_snapshot(warm=False, reuse=True)
+    h.devices.property_channel = (h.devices._origin, h.adapter.scope)
+    sensors = {d["did"] for d in h.rows if d["kind"] == "sensor"}
+    release, observed = asyncio.Event(), asyncio.Event()
+    modes = []
+
+    async def mixed(req):
+        response = await h.serve(req)
+        if not req.url.path.endswith("/status-batch"):
+            return response
+        plan = json.loads(req.content)
+        if ("2", "prop.7.3") in keys(plan):
+            modes.append(req.url.params["sync"])
+        if req.url.params["sync"] == "true":
+            return response
+        if not sensors.intersection(plan):
+            await release.wait()
+            return response
+        data = response.json()
+        for item in data["data"]["devices"].values():
+            for row in item["properties"]:
+                row["route"] = "cloud"
+        observed.set()
+        return httpx.Response(200, json=data)
+
+    h.settings.transport = httpx.MockTransport(mixed)
+    try:
+        await h.adapter.display_snapshot(reuse=True)
+        await asyncio.wait_for(observed.wait(), 1)
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await display.task
+    assert modes == ["false"] and keys(display.samples) == keys(display.summary)
+    assert not h.calls
+
+
+@pytest.mark.asyncio
 async def test_partial_read_is_marked_and_timed_out_batch_releases_slots(house, monkeypatch):
     from homeplane import miloco_display
     from homeplane.runtime_log import RuntimeLog, binding
@@ -197,3 +238,95 @@ async def test_partial_read_is_marked_and_timed_out_batch_releases_slots(house, 
     await asyncio.wait_for(display.task, 2)
     assert display.samples[slow[0]][slow[1]].row["value"] == 40
     assert not h.calls
+
+
+@pytest.mark.asyncio
+async def test_sensor_backlog_cannot_take_the_last_slot_from_control_dependencies(house):
+    h, display = house, house.adapter.display
+    h.rows.extend(device("sensor", did=str(n)) for n in range(24, 96))
+    await h.adapter.display_snapshot(warm=False, reuse=True)
+    h.devices.property_channel = (h.devices._origin, h.adapter.scope)
+    controls = {(d["did"], k) for d in h.rows for k, spec in d["spec"].items() if control_input(k, spec)}
+    sensors = {d["did"] for d in h.rows if d["kind"] == "sensor"}
+    waiting, release = asyncio.Event(), asyncio.Event()
+    seen = Counter()
+    running = peak = 0
+
+    async def delayed(req):
+        nonlocal running, peak
+        response = await h.serve(req)
+        if not req.url.path.endswith("/status-batch"):
+            return response
+        plan = json.loads(req.content)
+        seen.update(keys(plan))
+        if req.url.params["sync"] == "true":
+            assert not controls.intersection(keys(plan))
+            return response
+        running += 1
+        peak = max(peak, running)
+        try:
+            if sensors.intersection(plan):
+                waiting.set()
+                await release.wait()
+            else:
+                await waiting.wait()
+        finally:
+            running -= 1
+        return response
+
+    h.settings.transport = httpx.MockTransport(delayed)
+    try:
+        await h.adapter.display_snapshot(reuse=True)
+        async with asyncio.timeout(1):
+            while not controls.issubset(keys(display.samples)):
+                await display.changed.wait()
+        assert waiting.is_set() and not display.task.done()
+    finally:
+        release.set()
+        await display.task
+    assert peak <= 4 and running == 0
+    assert seen == Counter(keys(display.summary)) and keys(display.samples) == keys(display.summary)
+    assert not h.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("miss,success", [(-10006, True), (-10006, False), (-704002000, True)])
+async def test_primary_timeout_uses_only_a_verified_cloud_reply_then_rechecks_gateway(
+        house, monkeypatch, miss, success):
+    from homeplane import miloco_devices
+
+    h, display = house, house.adapter.display
+    key = ("0", "prop.7.1")
+    requests = []
+    now = 100.
+    monkeypatch.setattr(miloco_devices, "time", type("Clock", (), {"monotonic": lambda: now}))
+
+    async def upstream(req):
+        response = await h.serve(req)
+        if not req.url.path.endswith("/status-batch"):
+            return response
+        part = keys(json.loads(req.content))
+        if key not in part:
+            return response
+        requests.append((req.url.params["sync"], part))
+        payload = response.json()
+        row = next(p for p in payload["data"]["devices"]["0"]["properties"] if p["iid"] == key[1])
+        if now < 220:
+            row.update(route="cloud", local_code=miss)
+            if not success:
+                row.update(code=None, value=None)
+        else:
+            row.update(route="local")
+        return httpx.Response(200, json=payload)
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    for now in (100, 119, 219, 220):
+        display.clear()
+        await h.adapter.display_snapshot(reuse=True)
+        await display.task
+    if success and miss == -10006:
+        assert requests[1:3] == [("true", {key})] * 2
+    else:
+        assert all(mode == "false" for mode, _ in requests)
+    assert len(requests) == 4 and requests[0][0] == requests[-1][0] == "false"
+    assert not h.devices._display_fallbacks and not h.calls

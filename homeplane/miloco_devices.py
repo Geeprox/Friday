@@ -7,6 +7,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
 from urllib.parse import quote
@@ -89,6 +90,23 @@ def _capabilities(raw, identity):
         spec["revision"] = miloco_digest([identity, iid, signature])
         result[iid] = spec
     return result
+
+
+@dataclass(frozen=True)
+class _DisplayFallback:
+    retry_at: float
+    timeout_recovered: bool
+
+
+def _recovered_timeout(row, spec):
+    if (type(row.get("local_code")) is not int or row["local_code"] != -10006
+            or type(row.get("code")) is not int or row["code"] != 0):
+        return False
+    try:
+        _check_value(spec, row.get("value"))
+    except MilocoError:
+        return False
+    return True
 
 
 class MilocoDevices:
@@ -478,18 +496,26 @@ class MilocoDevices:
                     for row in item["properties"]:
                         key = did, row["iid"]
                         if row.get("route") == "cloud" and not sync:
-                            fallbacks[key] = time.monotonic() + 120
+                            fallbacks[key] = _DisplayFallback(
+                                time.monotonic() + 120, _recovered_timeout(row, devices[did]["spec"][row["iid"]]))
                         elif row.get("route") == "local":
                             fallbacks.pop(key, None)
+                # 云端优先请求不续期。漏报或拒绝时下一轮恢复本地核对。
+                if sync:
+                    for did, rows in results.items():
+                        for row in rows:
+                            if row["code"] != 0 or row["value"] is None:
+                                fallbacks.pop((did, row["iid"]), None)
                 return results
 
             validate()
             if self.property_channel == (origin, scope):
                 fallbacks = self._display_fallbacks
                 now = time.monotonic()
-                for key in [k for k, due in fallbacks.items() if due <= now]:
+                for key in [k for k, route in fallbacks.items() if route.retry_at <= now]:
                     del fallbacks[key]
                 read.fallbacks = fallbacks
+                read.recovered_timeouts = {k for k, route in fallbacks.items() if route.timeout_recovered}
                 read.batch = batch
             yield read
 
