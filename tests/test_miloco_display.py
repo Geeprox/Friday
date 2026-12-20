@@ -1818,3 +1818,71 @@ async def test_renewed_multifield_control_uses_oldest_value_and_preserves_push(h
     assert updated.properties[mode][1].source_reported_at is not None
     assert updated.result[2][-1].source_reported_at is None
     assert not h.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_slow_home_confirmation_only_holds_its_own_control(household, monkeypatch, cancel):
+    from fastapi import FastAPI
+
+    h = household
+    await h.grants()
+    await h.adapter.display_snapshot(warm=True)
+    await h.adapter.display.task
+    _, controls = await h.adapter.display_snapshot(warm=False)
+    requests = {}
+    for target in controls.values():
+        if target.did in ("light", "switch"):
+            requests[target.did] = dict(
+                target=target.id, operation=target.did + ".set", desired={"power": "on"},
+                expected_state_version=target.entity.state_version, event_id=str(uuid4()),
+            )
+    holds = []
+
+    async def manual():
+        holds.append(1)
+
+    lock = asyncio.Lock()
+    router = create_router(h.core, lock, h.settings, SimpleNamespace(cameras=lambda: []), None,
+                           SimpleNamespace(hold_for_manual=manual))
+    app = FastAPI()
+    app.include_router(router)
+    entered, release = asyncio.Event(), asyncio.Event()
+    settle = h.core.actions._settle
+
+    async def slow(writer, desired):
+        if writer.target.did == "light":
+            entered.set()
+            await release.wait()
+        return await settle(writer, desired)
+
+    monkeypatch.setattr(h.core.actions, "_settle", slow)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        def send(device):
+            return asyncio.create_task(client.post("/api/home/control", json=requests[device]))
+
+        tasks = [send("light")]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert len(h.calls) == 1
+            repeat, other = send("light"), send("switch")
+            tasks.extend([repeat, other])
+            result = await asyncio.wait_for(other, 1.5)
+            assert result.json()["status"] == "reported_match"
+            assert not tasks[0].done() and not repeat.done()
+            assert not lock.locked()
+            if cancel:
+                tasks[0].cancel()
+            release.set()
+            first, duplicate = await asyncio.gather(tasks[0], repeat, return_exceptions=True)
+            if cancel:
+                assert isinstance(first, asyncio.CancelledError)
+                assert duplicate.json()["status"] == "unknown_outcome"
+            else:
+                assert duplicate.json() == first.json()
+                assert first.json()["status"] == "reported_match"
+            assert len(h.calls) == len(holds) == 2
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await router.home_owner.close()

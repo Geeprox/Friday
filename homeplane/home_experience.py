@@ -9,10 +9,12 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
@@ -891,11 +893,16 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         except ValueError as exc:
             raise HTTPException(409,detail=str(exc)) from None
 
+    # 同一控制项的重复请求等待原回执。等待期间不占用其他设备的派发锁。
+    confirmations = WeakValueDictionary()
+
     @router.post('/control')
     async def control(request:Control):
         # 排队时间计入指令有效期。到期后仍允许查询已有回执。
         expires_at = datetime.now(UTC) + timedelta(seconds=15)
-        async with lock:
+        confirmation = confirmations.setdefault(request.target, asyncio.Lock())
+        async with confirmation, AsyncExitStack() as dispatch:
+            await dispatch.enter_async_context(lock)
             try:
                 existing=core.store.light_action(key=request.event_id)
                 if existing is not None:
@@ -914,7 +921,7 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
                     idempotency_key=request.event_id)
                 trace=await core.actions.plan(plan)
                 if trace.status=='planned':
-                    trace=await core.actions.execute(trace.action_id)
+                    trace=await core.actions.execute(trace.action_id, before_readback=dispatch.aclose)
                 return trace
             except ValueError:
                 raise HTTPException(409,detail='device_control_unavailable') from None

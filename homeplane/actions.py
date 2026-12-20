@@ -294,14 +294,16 @@ class ActionController:
             return trace
 
     @observe('action.approve', upstream='miloco', key='action_id')
-    async def execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None):
+    async def execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None,
+                      before_readback=None):
         # 同一动作的重复调用等待各自的最终回读，不占用新手势需要的发送锁。
         execution_lock = self._execution_locks.setdefault(action_id, asyncio.Lock())
         async with execution_lock:
             return await self._execute(action_id, managed_guard=managed_guard, dispatch_guard=dispatch_guard,
-                                       managed_inputs=managed_inputs)
+                                       managed_inputs=managed_inputs, before_readback=before_readback)
 
-    async def _execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None):
+    async def _execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None,
+                       before_readback=None):
         async with self._lock:
             trace = self.core.store.light_action(action_id)
             if trace is None:
@@ -380,6 +382,9 @@ class ActionController:
         # 慢设备的只读到位检查不应占住发送队列，让下一次手势在等待时过期。
         # 上方仍按顺序校验发送占用、权限和时效，再发送请求；回读不会重发。
         try:
+            # 确认网关接受且已记账后，首页可交还全屋派发锁。同一动作仍由执行锁保护。
+            if before_readback is not None:
+                await before_readback()
             reported = await self._settle(writer, trace.request.desired)
             matches = writer.matches(trace.request.desired, reported)
             return self._stage(

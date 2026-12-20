@@ -20,7 +20,7 @@ class Element{
  insertBefore(node,before){this.children.splice(this.children.indexOf(before),0,node);node.parent=this;}
  replaceWith(node){this.parent.children[this.parent.children.indexOf(this)]=node;node.parent=this.parent;this.parent=null;}
  closest(selector){return this.matches(selector)?this:this.parent?.closest(selector);}
- matches(s){if(s.startsWith('.'))return this.classList.contains(s.slice(1));if(s.startsWith('['))return this.getAttribute(s.slice(1,-1))!=null;return this.tagName===s;}
+ matches(s){if(s==='[data-control-target]')return Boolean(this.dataset.controlTarget);if(s.startsWith('.'))return this.classList.contains(s.slice(1));if(s.startsWith('['))return this.getAttribute(s.slice(1,-1))!=null;return this.tagName===s;}
  querySelectorAll(s){const parts=s.split(' '),tail=parts.pop(),all=this.children.flatMap(c=>[c,...c.querySelectorAll('*')]);return all.filter(c=>(tail==='*'||c.matches(tail))&&(!parts.length||(()=>{for(let p=c.parent;p;p=p.parent)if(p.matches(parts[0]))return true;return false;})()));}
  querySelector(s){return this.querySelectorAll(s)[0]||null;}
  get isConnected(){return true;}
@@ -34,10 +34,10 @@ class Element{
  const panel={id:'panel-owner',name:'两路灯',room:'客厅',kind:'light',controls:[channel('left','左灯'),channel('right','右灯')],readings:[]};
  const overview={layout_scope:'first-home',devices:[lamp,panel],rooms:['客厅'],presentation:{revision:0,climate_style:'auto',overrides:{}},preferences:{}};
  const layout={rooms:[{id:'room',name:'客厅',polygon:[[0,0],[1,0],[1,1],[0,1]]}],devices:[]};
- const writes=[],furnitureRequests=[];let hooks,latest=null;
+ const writes=[],furnitureRequests=[];let hooks,latest=null,holdLight=null;
  const context=vm.createContext({document:doc,performance,console,Map,Set,Promise,structuredClone,AbortController,CustomEvent:class{constructor(type,options){this.type=type;Object.assign(this,options);}},crypto:require('node:crypto'),setInterval:()=>0,clearInterval:()=>{},setTimeout:()=>0,clearTimeout:()=>{},...appearance,
   mountHomeStatus:()=>({update(){},refresh(){},dispose(){}}),
-  mountHouse:(container,opts)=>{hooks=opts;return{focus(){},updateDevices(ds){latest=ds;},setBusy(){},dispose(){},place(){}};},
+  mountHouse:(container,opts)=>{hooks=opts;return{focus(){},updateDevices(ds){latest=ds;},dispose(){},place(){}};},
   fetch:async(url,options)=>({ok:true,json:async()=>{
    if(url==='/api/home/overview')return structuredClone(overview);
    if(url==='/api/home/layout')return structuredClone(layout);
@@ -47,6 +47,7 @@ class Element{
    }
    if(url==='/api/home/control'){
     const request=JSON.parse(options.body);writes.push(request);
+    if(holdLight&&request.target==='lamp')await holdLight;
     const c=overview.devices.flatMap(d=>d.controls).find(c=>c.id===request.target);assert.ok(c);c.value=request.desired.power;c.state_version='version-'+(writes.length+1);
     return {status:'reported_match'};
    }
@@ -103,6 +104,39 @@ class Element{
  await browser.refresh();assert.equal(rows()[1],stable);
  await rows()[0].querySelector('.device-power-button').events.click[0]();
  assert.equal(writes.length,3);assert.equal(writes.at(-1).expected_state_version,'version-4');
+ // 一个目标等待设备确认期间，另一个目标可以立即操作。同一目标不能重复发送。
+ let release;
+ holdLight=new Promise(resolve=>{release=resolve;});
+ const slow=rows()[0].querySelector('.device-power-button');
+ const fast=rows()[1].querySelector('.device-power-button');
+ const pendingWrite=slow.events.click[0]();
+ await new Promise(setImmediate);
+ assert.equal(slow.disabled,true);
+ assert.equal(slow.getAttribute('aria-busy'),'true');
+ assert.equal(fast.disabled,false);
+ await slow.events.click[0]();
+ await fast.events.click[0]();
+ assert.deepEqual(writes.slice(3).map(r=>r.target),['lamp','left']);
+ assert.notEqual(writes[3].event_id,writes[4].event_id);
+ assert.equal(slow.disabled,true);
+ release();
+ await pendingWrite;
+ assert.equal(rows()[0].querySelector('.device-power-button').disabled,false);
+
+ // 几种温度和回路复用相同的紧凑控件。多段标识和步长不能从显示标签推断。
+ const commands=[];
+ const c={id:'climate:7:1',name:'模拟空调',kind:'climate',available:true,value:'on',
+  attributes:{temperature:29.5},capabilities:[{name:'climate.power'},{name:'climate.temperature',minimum:16,maximum:30,step:.5}]};
+ const compact=()=>context.mainDeviceControls({...c,controls:[c]},{compact:true,send:(item,op,value)=>commands.push([item.id,op,value.temperature])});
+ const [on,down,up]=compact().querySelectorAll('button');
+ assert.equal(on.getAttribute('aria-pressed'),'true');
+ assert.equal(up.dataset.controlTarget,c.id);
+ up.events.click[0]();down.events.click[0]();
+ assert.deepEqual(commands,[[c.id,'climate.temperature',30],[c.id,'climate.temperature',29]]);
+ c.attributes.temperature=30;
+ assert.equal(compact().querySelectorAll('button')[2].disabled,true);
+ delete c.attributes.temperature;
+ assert(compact().querySelectorAll('button').slice(1).every(n=>n.disabled));
  const prior=rows();
  overview.layout_scope='new-home';await browser.refresh();
  assert.ok(rows().every(n=>!prior.includes(n)));

@@ -833,7 +833,7 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
  .experience .home-space .room-device button:not(:disabled):hover{outline:2px solid #32302c;outline-offset:1px}
 }
 @media(prefers-reduced-motion:no-preference){
- .experience .room-actions button:active,.experience .device-list-row .device-command:active{transform:scale(.96)}
+ .experience .room-actions button:enabled:active,.experience .device-list-row .device-command:enabled:active{transform:scale(.96)}
 }
 @media(max-width:700px){
  .experience .home-space .house-scene{height:clamp(580px,80vh,920px)}
@@ -870,18 +870,52 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
 }
 .has-model .house-canvas .room-pin.highlight{background:#ffcb66;box-shadow:0 0 0 8px #ffc0445c}
 .experience .has-model .house-canvas .model-room-anchor{
- width:194px;max-width:194px;align-items:flex-start;gap:7px;
+ width:208px;max-width:208px;align-items:flex-start;gap:7px;
  color:var(--ink);background:color-mix(in srgb,var(--field) 92%,transparent);border:1px solid color-mix(in srgb,var(--ink) 9%,transparent);
- padding:11px;border-radius:16px;box-shadow:0 3px 14px #19171409;
+ padding:10px;border-radius:20px;box-shadow:0 3px 14px #19171409;
 }
 .experience .has-model .house-canvas .model-room-anchor .model-room-name{background:none;box-shadow:none;border:0;color:inherit;width:100%;padding:0 4px;min-height:22px}
 .house-canvas .model-room-name strong {font-size:13px;margin-inline-end:auto}
 .house-canvas .model-room-summary {color:var(--muted)}
-.house-canvas .room-actions {justify-content:flex-start;gap:5px}
-.house-canvas .room-device {background:var(--surface);color:var(--ink);box-shadow:0 1px 3px #0000000d}
-.experience .has-model .house-canvas .room-device .device-command {color:var(--ink);min-height:32px;min-width:30px}
+.house-canvas .room-actions {
+ display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:row;
+ align-items:stretch;width:100%;gap:5px;
+}
+.house-canvas .room-device {
+ background:var(--surface);color:var(--ink);box-shadow:0 1px 3px #0000000d;
+ border:1px solid transparent;gap:0;justify-content:flex-start;
+}
+.house-canvas .room-device:is([data-kind=cover],[data-kind=climate],.room-long-name,.room-channels,.room-full){grid-column:1/-1}
+.house-canvas .room-device.room-channels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;background:none;border:none;box-shadow:none}
+.house-canvas .room-channels>.room-device-name{grid-column:1/-1;color:var(--muted);font-size:11px}
+.experience .has-model .house-canvas .room-channels .device-power-button{background:var(--surface);margin:0;width:100%}
+.house-canvas .room-channels button:last-child:nth-child(even){grid-column:1/-1}
+.house-canvas .room-device-name {
+ max-width:none;min-width:0;white-space:normal;overflow-wrap:anywhere;text-wrap:balance;
+ line-height:1.3;font-size:12px;text-align:start;
+}
+.house-canvas .room-device>.room-device-name{flex:1;padding-block:4px}
+.house-canvas .room-device-name small{display:block;font-weight:450;color:var(--muted);font-size:11px}
+.house-canvas .room-target{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;min-width:30px;text-align:center}
+.experience .has-model .house-canvas .room-device .device-command {
+ color:var(--ink);height:auto;min-height:32px;min-width:30px;align-self:stretch;
+ padding:4px 6px;flex-shrink:0;
+}
+.experience .has-model .house-canvas .room-device .device-power-button{
+ flex:1 1 auto;min-width:0;justify-content:flex-start;gap:5px;margin:0;
+}
+.house-canvas .room-device .command-symbol{flex:none}
 .experience .has-model .house-canvas .room-device .device-command[aria-pressed=true]{background:#ffdb96;color:#402600}
 .experience .has-model .house-canvas .room-device .device-command:disabled{background:var(--subtle);color:var(--muted)}
+.experience .has-model .house-canvas .room-device .device-command[aria-busy=true],
+.experience [data-control-target][aria-busy=true]{
+ opacity:1;cursor:progress;box-shadow:inset 0 0 0 2px currentColor;
+}
+@media(pointer:coarse){
+ .experience .has-model .house-canvas .room-device .device-command{min-height:42px}
+ .experience .has-model .house-canvas .room-device[data-kind=climate] .device-power-button{padding-inline:4px;gap:3px}
+ .experience .has-model .house-canvas .room-device .device-command:not(.device-power-button){min-width:38px}
+}
 .experience .has-model .house-canvas .model-room-links line{stroke:var(--muted);stroke-opacity:.8;stroke-width:1}
 .experience .has-model .home-space .model-toolbar button{border-radius:18px;min-height:32px;padding:6px 13px;background:var(--surface);color:var(--ink)}
 .experience .has-model .model-toolbar button[aria-pressed=true]::before{content:'✓';margin-right:5px}
@@ -903,10 +937,12 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
  background:var(--surface);box-shadow:none;
 }
 .has-model .house-canvas{container-type:inline-size}
-@container (width >= 550px){
+.experience .has-model .stacked-model .room-device:not(.room-channels),
+.experience .has-model .stacked-model .room-channels .device-power-button:not([aria-pressed=true]){background:var(--subtle)}
+@container (width >= 675px){
  .experience .has-model .stacked-model .model-room-anchor{width:calc((100% - 16px) / 3 - 8px)}
 }
-@container (width < 340px){
+@container (width < 450px){
  .experience .has-model .stacked-model .model-room-anchor{width:calc(100% - 24px)}
 }
 .experience .has-model .house-canvas .room-pin:not(:empty){
@@ -921,7 +957,6 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
 .experience .has-model .room-pin.highlight button{outline:2px solid #6b4825;outline-offset:3px}
 .has-model .placing-device .room-pin{display:none!important}
 .room-pin .icon{width:16px;height:16px}
-.room-device:has(.device-power-button:nth-child(2)){flex-wrap:wrap}
 
 /* 摄像头陈设校正只在主动编辑时出现。 */
 .furnish-editor:not([hidden]){

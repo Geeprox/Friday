@@ -109,7 +109,7 @@ export function prepareHouseCanvas(renderer,requestPaint){
 }
 
 export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,onRoom,onDevice,send,onPlace,onCancelPlace}){
- let alive=true,angle=INITIAL_ANGLE,elevation=1.26,zoom=1,down=null,moved=false,placing=null,focusedRoom=selectedRoom,writeBusy=false;
+ let alive=true,angle=INITIAL_ANGLE,elevation=1.26,zoom=1,down=null,moved=false,placing=null,focusedRoom=selectedRoom;
  let frame=0,focusMotion=null,lightMotion=null,width=0,height=0,sceneDevicesKey=null;
  const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
  const scene=new T.Scene(),camera=new T.OrthographicCamera(-10,10,10,-10,.1,100),renderer=new T.WebGLRenderer({antialias:true,alpha:true,powerPreference:'low-power'});
@@ -236,7 +236,7 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   const h=wide?container.clientHeight:Math.min(478,Math.round(w*.84)+50),aspect=w/h;
   container.classList.toggle('stacked-model',!wide);
   container.style.setProperty('--map-height',h+'px');
-  fullSize=fitHome(wide?(w-400)/h:aspect);
+  fullSize=fitHome(wide?(w-440)/h:aspect);
   if(!focusedRoom&&!focusMotion)viewSize=fullSize;
   const half=viewSize/zoom/2;camera.left=-half*aspect;camera.right=half*aspect;camera.top=half;camera.bottom=-half;camera.position.set(target.x+Math.sin(angle)*24,elevation*24,target.z+Math.cos(angle)*24);camera.lookAt(target);camera.updateProjectionMatrix();
   const facing=new T.Vector3(Math.sin(angle),0,Math.cos(angle));
@@ -264,12 +264,19 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   // 先按投影左右分组，再按高度排版。引线始终连到对应区域。
   const sceneBox=container.parentElement;
   const sorted=projected.slice().sort((a,b)=>a.anchorX-b.anchorX);
-  const mid=Math.ceil(sorted.length/2);
-  const sides=[sorted.slice(0,mid),sorted.slice(mid)];
   const arranged=[];
   if(wide){
+   // 保持投影的左右次序。高度差不大时优先平分，避免设备多的单个房间撑高整屋。
+   const total=sorted.reduce((sum,p)=>sum+p.h+10,0);
+   let mid=sorted.length,left=0,best=Infinity;
+   for(let i=1;i<sorted.length;i++){
+    left+=sorted[i-1].h+10;
+    const cost=Math.max(left,total-left)+Math.abs(i-sorted.length/2)*28;
+    if(cost<best){mid=i;best=cost;}
+   }
+   const sides=[sorted.slice(0,mid),sorted.slice(mid)];
    const heights=sides.map(side=>side.reduce((sum,p)=>sum+p.h+10,0));
-   sceneBox.style.minHeight=(100+Math.max(...heights))+'px';
+   sceneBox.style.minHeight=(84+Math.max(...heights))+'px';
    for(const [index,side] of sides.entries()){
     const gap=Math.max(10,(h-heights[index]-100)/(side.length+1)+10);
     let y=44+gap;
@@ -280,7 +287,7 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
    }
   }else{
    // 小屏将操作排在模型下方。按户型导入顺序排版，旋转时手指下的按钮不换房间。
-   const columns=w>=550?3:w>=340?2:1;
+   const columns=w>=675?3:w>=450?2:1;
    const cell=(w-16)/columns;
    let y=h;
    for(let i=0;i<projected.length;i+=columns){
@@ -306,48 +313,91 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   const key=JSON.stringify(items.map(d=>[d.id,d.name,d.kind,d.controls]));
   if(key===info.actionsKey)return;
   info.actionsKey=key;
-  const selected=pad.contains(document.activeElement)?document.activeElement.dataset.controlKey:null;
+  const active=document.activeElement;
+  const selected=pad.contains(active)?active.dataset.controlKey:null;
+  const selectedPin=info.pin.contains(active)?active.dataset.controlTarget:null;
   const lights=items.filter(d=>d.kind==='light'&&directPower(d));
   const main=lights.length===1?lights:lights.filter(d=>directPower(d).presentation?.lighting_role==='main');
   info.pin.replaceChildren();
   info.pin.setAttribute('aria-hidden',String(main.length!==1));
   if(main.length===1){
    const d=main[0],c=directPower(d);
-   const power=mainDeviceControls(d,{send,compact:true,busy:writeBusy}).querySelector('.device-power-button');
+   const power=mainDeviceControls(d,{send,compact:true}).querySelector('.device-power-button');
    if(power){
     power.querySelector('.icon').className='icon icon-bulb';
-    power.dataset.quickControl=c.id;power.dataset.offline=String(c.available===false);
+    power.dataset.controlTarget=c.id;
     power.title=power.getAttribute('aria-label');
     info.pin.append(power);
+    if(selectedPin===c.id)power.focus({preventScroll:true});
    }
   }
   pad.replaceChildren();
+  const short=name=>name.startsWith(info.room.name)&&name!==info.room.name?name.slice(info.room.name.length):name;
   for(const d of items){
-   const actions=mainDeviceControls(d,{send,compact:true,busy:writeBusy,details:()=>onDevice(d)});
-   const buttons=actions.querySelectorAll('button');
+   const actions=mainDeviceControls(d,{send,compact:true,details:()=>onDevice(d)});
+   const buttons=Array.from(actions.querySelectorAll('button'));
    if(!buttons.length)continue;
    const group=document.createElement('div');group.className='room-device';
    group.setAttribute('role','group');group.setAttribute('aria-label',d.name);
-   const name=document.createElement('span');
-   name.textContent=d.name.startsWith(info.room.name)&&d.name!==info.room.name?d.name.slice(info.room.name.length):d.name;
-   name.className='room-device-name';name.title=d.name;
+   group.dataset.kind=d.kind;
+   const entry=d.controls.find(c=>c.kind===d.kind)||d.controls[0];
+   function caption(label){
+    const tag=document.createElement('span');
+    tag.textContent=short(label);tag.className='room-device-name';tag.title=label;
+    return tag;
+   }
+   if(d.kind==='cover'){
+    const tag=caption(d.name),a=entry.attributes||{};
+    let text='';
+    if(entry.available&&!entry.pending){
+     if(a.cover_diagnostic||a.feedback_quality==='unreliable')text='待确认';
+     else if(Number.isFinite(a.current_position))text=a.current_position+'%';
+    }
+    if(text){
+     const reading=document.createElement('small');reading.textContent=text;
+     if(a.cover_diagnostic)reading.title=Number.isInteger(a.cover_status_code)?'位置未确认 · 状态码 '+a.cover_status_code:'位置未确认';
+     tag.append(reading);
+    }
+    group.append(tag);
+   }
+   const multi=buttons.length>1&&buttons.every(b=>b.classList.contains('device-power-button'));
+   if(multi){
+    group.classList.add('room-channels');
+    group.append(caption(d.name));
+   }
    for(const b of buttons){
-    const control=d.controls.find(c=>b.dataset.controlKey.slice(b.dataset.controlKey.indexOf(':')+1)===c.id);
-    b.dataset.quickControl=control?.id||d.id;
-    b.dataset.offline=String(control?.available===false);
+    const control=d.controls.find(c=>c.id===b.dataset.controlTarget);
     b.title=b.getAttribute('aria-label');
     if(b.classList.contains('device-power-button')){
      const icon=b.querySelector('.icon');
      const kind={light:'bulb',climate:'ceiling-vent',switch:'plug',fan:'fan'}[d.kind];
      if(kind)icon.className='icon icon-'+kind;
-     const tag=name.cloneNode(true);
-     if(d.controls.length>1&&control?.name)tag.textContent=control.name;
-     tag.title=b.title;b.append(tag);
+     const label=multi&&control?.name?control.name:d.name;
+     const prefix=d.name+' · ';
+     const tag=caption(multi&&label.startsWith(prefix)?label.slice(prefix.length):label);
+     if(tag.textContent.length>4)group.classList.add('room-long-name');
+     b.append(tag);
     }
+    if(b.dataset.controlKey.startsWith('temperature:1:')){
+     const value=document.createElement('span'),t=entry.attributes?.temperature;
+     value.className='room-target';
+     value.textContent=entry.available&&!entry.pending&&Number.isFinite(t)?t+'°':'—';
+     value.title='设定温度';value.setAttribute('aria-label',d.name+'设定温度 '+value.textContent);
+     group.append(value);
+    }
+    group.append(b);
    }
-   if(d.kind==='cover')group.append(name);
-   group.append(...buttons);pad.append(group);
+   pad.append(group);
   }
+  // 短名称成对排布。每段落单的开关占满本行，图标和后续设备左侧对齐。
+  let half=null;
+  for(const item of pad.children){
+   if(item.matches('.room-long-name,.room-channels,[data-kind=climate],[data-kind=cover]')){
+    half?.classList.add('room-full');
+    half=null;
+   }else half=half?null:item;
+  }
+  half?.classList.add('room-full');
   if(selected)Array.from(pad.querySelectorAll('button')).find(b=>b.dataset.controlKey===selected)?.focus({preventScroll:true});
  }
  function lighting(next,animated=true){
@@ -383,15 +433,13 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
     caption.setAttribute('role','switch');
     caption.setAttribute('aria-checked',String(power.value==='on'));
     caption.setAttribute('aria-label',(power.value==='on'?'关闭':'开启')+d.name);
-    caption.dataset.quickControl=power.id;
-    caption.dataset.offline=String(!power.available);
-    caption.disabled=writeBusy||!power.available;
+    caption.dataset.controlTarget=power.id;
+    caption.disabled=!power.available;
    }else{
     caption.removeAttribute('role');
     caption.removeAttribute('aria-checked');
     caption.setAttribute('aria-label','查看'+d.name);
-    delete caption.dataset.quickControl;
-    delete caption.dataset.offline;
+    delete caption.dataset.controlTarget;
     caption.disabled=false;
    }
   }
@@ -437,5 +485,5 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name,hit.object.userData.room.id);});
  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();focusMotion=null;zoom=T.MathUtils.clamp(zoom-e.deltaY*.001,.7,2);requestPaint();},{passive:false});
  const observer=new ResizeObserver(()=>{if(container.clientWidth!==width||container.clientHeight!==height)requestPaint();});observer.observe(container);focus(selectedRoom,false);lighting(devices,false);
- return{focus,furnish,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
+ return{focus,furnish,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
 }

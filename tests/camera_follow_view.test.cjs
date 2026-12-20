@@ -1,6 +1,7 @@
 // Execute the actual camera panel; synthetic DOM and original request boundaries only.
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
 const source=fs.readFileSync('homeplane/static/home-experience.js','utf8');
+const controlId=source.slice(source.indexOf('const controlEventId='),source.indexOf('const api=async'));
 const cameraPanel=source.slice(source.indexOf(' function cameraPanel('),source.indexOf('\n function inspect('));
 const stopPreview=source.slice(source.indexOf(' function stopPreview('),source.indexOf('\n function cameraPanel('));
 const all=n=>[n,...n.children.flatMap(all)],settle=()=>new Promise(setImmediate);
@@ -43,7 +44,7 @@ function panel({supported=true,recognition=true,powerEnabled=true,initialMode='a
    if(path.endsWith('/control')){if(deferControl){deferControl=false;return new Promise(resolve=>pending.control=()=>resolve(apply(body.mode)));}return apply(body.mode);}
    if(path.endsWith('/preview')){if(body)return{preview_token:'synthetic-preview',state:'live'};if(failRead){failRead=false;throw Error('synthetic_disconnect');}const value=oldReport||report();oldReport=null;if(deferRead){deferRead=false;return new Promise(resolve=>pending.read=()=>resolve(value));}return value;}
    throw Error('unexpected camera request');}});
- vm.runInContext(stopPreview+cameraPanel+'\ncameraPanel(device,slot);',context);
+ vm.runInContext(controlId+stopPreview+cameraPanel+'\ncameraPanel(device,slot);',context);
  const button=label=>all(slot).find(n=>n.tagName==='button'&&(n.textContent===label||n.attrs['aria-label']===label));
  return{slot,requests,pending,button,routes,close:()=>context.stopPreview(),deferPower:()=>deferPower=true,status:()=>all(slot).find(n=>n.className==='camera-status').textContent,
   survey:()=>all(slot).find(n=>n.className==='camera-survey-readback').children[0].textContent,

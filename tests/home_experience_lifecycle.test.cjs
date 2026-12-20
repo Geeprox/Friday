@@ -11,7 +11,7 @@ function fixture(){
  const reads=[],events=[],toasts=[],draws=[],updates=[],attrs=new Map();let tick,now=0;
  const view={children:[],setAttribute:(k,v)=>attrs.set(k,v),removeAttribute:k=>attrs.delete(k),replaceChildren(...nodes){this.children=nodes;}};
  const h=(tag,text,attrs={})=>({tag,text,attrs,children:[],append(node){this.children.push(node);}});
- const context=vm.createContext({alive:true,busy:false,page:'Home',spatialRoom:null,handoff:null,placementSaving:false,performance:{now:()=>now},loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
+ const context=vm.createContext({alive:true,busy:false,targetViews:new Set(),syncTargets(){},page:'Home',spatialRoom:null,handoff:null,placementSaving:false,performance:{now:()=>now},loadVersion:0,loadAbort:null,hasDrawn:false,data:null,AbortController,Map,
   entityLabel:d=>d.name==='Hall light'?'玄关灯':d.name,roomName:r=>r==='hall'?'玄关':r,
   requestedPositions:new Map(),cameraStates:new Map(),room:'全部',category:'全部',query:'',view,h,add:(node,...children)=>{node.children.push(...children);return node;},
   homeStatus:null,connectionSetup:null,layoutDialog:null,speechOutput:null,timer:null,setInterval(fn){tick=fn;return 1;},clearInterval(){tick=null;},stopPreview(){},recordingsView:null,cameraPrivacy:null,cameraConnection:null,recognitionDebug:null,automationView:null,model:null,thumbnails:null,interactions:null,
@@ -238,7 +238,7 @@ test('目录变化后移除失效详情、筛选和镜头状态，迟到的旧�
  f.context.page='Devices';await f.ready();
  Object.assign(f.context,{selected:'lamp',room:'玄关',category:'light'});
  const start=source.indexOf(' async function readCamera(');
- vm.runInContext(source.slice(start,source.indexOf(' const toast=',start)),f.context);
+ vm.runInContext(source.slice(source.indexOf('const controlEventId='),source.indexOf('const api=async'))+source.slice(start,source.indexOf(' const toast=',start)),f.context);
  const api=f.context.api;
  let finish,writes=0;
  f.context.api=(url,body,...args)=>{

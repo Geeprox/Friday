@@ -46,11 +46,11 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/friday-camera-status-mobile.png':
         '8b77abc7e0abf92512cb28a497f4e956da127dc6c4d8c624f331bfb3ea1bce5c',
     'docs/screenshots/friday-home-dark.png':
-        '8794ca62b19772cc3dfd3edc85d23abd0d63b30ed76c2bd2be2010ca862cb4a9',
+        'c2a57e223ea553a6a33c9cfe89ef40647a98a2a7bf945473db8d6186c3889080',
     'docs/screenshots/friday-home-rooms.png':
-        'f6519a4f7b0c68ccac9d80c49a5505131675cf34aa976922f35346e6b0702a58',
+        'a35f8f8bc92e1257e46fc5c3cab0f46929b5e10dd868fca38d95c2dce4f17f11',
     'docs/screenshots/friday-home-mobile.png':
-        'e7adff331c2b13f3168922aaafa32e943b6422468428350b9ff9b353eb0719f6',
+        '944c3287e28e60674d9a14f025b23c887ebf70d0f5f08ca628f6adf781bd3ab0',
     'docs/screenshots/miloco-directory.png':
         '61cbe26f3faef8e7ccbdfb44a0e1f274165feb79162f942be555e6a903365723',
     'docs/screenshots/furniture-editor.png':
