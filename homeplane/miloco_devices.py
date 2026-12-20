@@ -23,6 +23,19 @@ FIELDS = ("description", "format", "readable", "writeable", "notify", "type_name
           "service_description", "prop_description", "unit", "value_list", "value_range", "in_params")
 
 
+def _catalog_identity(origin, user, registered, empty_home=None):
+    home_id = empty_home
+    for row in registered.values():
+        value = row.get("home_id")
+        if not isinstance(value, str) or not value or (home_id is not None and home_id != value):
+            raise MilocoError("miloco_scope_changed")
+        home_id = value
+    uid = user.get("uid") if isinstance(user, dict) else None
+    if not isinstance(uid, str) or not uid:
+        raise MilocoError("miloco_authorization_required")
+    return (miloco_digest([origin, uid, home_id]) if home_id else None), home_id
+
+
 def _path_addressable(value):
     return (isinstance(value, str) and bool(value) and value not in {".", ".."}
             and not any(ord(c) < 32 or ord(c) == 127 or c in "/\\?#%" for c in value))
@@ -224,14 +237,7 @@ class MilocoDevices:
                 registered = index_rows(roster, "did")
                 if devices.keys() != registered.keys():
                     raise MilocoError("miloco_scope_changed")
-                ids = {row.get("home_id") for row in registered.values()}
-                if len(ids) > 1 or any(not isinstance(i, str) or not i for i in ids):
-                    raise MilocoError("miloco_scope_changed")
-                home_id = next(iter(ids), empty_home)
-                uid = user["uid"]
-                if not isinstance(uid, str) or not uid:
-                    raise MilocoError("miloco_authorization_required")
-                scope = miloco_digest([origin, uid, home_id]) if home_id else None
+                scope, home_id = _catalog_identity(origin, user, registered, empty_home)
                 query_addressable = False
                 needs_bridge = any(not _path_addressable(did) for did in devices)
                 missing_rooms = any("room_id" not in row for row in registered.values())
@@ -373,6 +379,41 @@ class MilocoDevices:
     def invalidate_stream(self):
         # 同一家庭在心跳前恢复时，旧连接也必须重新握手。
         self.stream_generation += 1
+
+    @observe("miloco.directory.refresh", upstream="miloco")
+    async def refresh_directory(self, scope):
+        """主动更新 Miloco 的云端目录。普通 device_list 可能只会返回进程内缓存。"""
+        origin, credential, generation = self._origin, self._catalog_credential, self.stream_generation
+
+        def check_binding():
+            if (not scope or self._scope != scope or self.settings.miloco_origin != origin
+                    or self.stream_generation != generation or not credential
+                    or self._catalog_credential != credential
+                    or sha256(("Bearer " + service_token(self.settings.miloco_config_path)).encode()).digest() != credential):
+                raise MilocoError("miloco_scope_changed")
+
+        async def directory(client):
+            user = await self._request(client, "GET", "user_info")
+            rows = index_rows(await self._request(client, "GET", "device_list"), "did")
+            if _catalog_identity(origin, user, rows)[0] != scope:
+                raise MilocoError("miloco_scope_changed")
+            check_binding()
+            return rows
+
+        check_binding()
+        async with asyncio.timeout(12), self._client(expected_origin=origin) as client:
+            state = await self._request(client, "GET", "status")
+            if (not isinstance(state, dict) or state.get("is_bound") is not True
+                    or state.get("auth_state") != "ok"):
+                raise MilocoError("miloco_authorization_required")
+            await directory(client)
+            if await self._request(client, "GET", "refresh_miot_devices") is not True:
+                raise MilocoError("miloco_unavailable")
+            check_binding()
+            rows = await directory(client)
+            if any(type(row.get("online")) is not bool for row in rows.values()):
+                raise MilocoError("miloco_invalid_response")
+            return {did: row["online"] for did, row in rows.items()}
 
     def changes(self):
         """订阅已选家庭的 Miloco 状态变更；关闭迭代器即关闭连接。"""

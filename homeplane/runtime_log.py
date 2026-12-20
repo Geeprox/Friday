@@ -32,7 +32,7 @@ embodied.start embodied.stop embodied.command embodied.preview embodied.voice
 people.collect people.enroll
 infrastructure.reconcile infrastructure.configure infrastructure.worker infrastructure.people home.coverage
 automation.catalog.read automation.catalog.import
-desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health miloco.connect miloco.client miloco.proof miloco.directory miloco.features miloco.grants miloco.catalog miloco.catalog.wait miloco.project miloco.registry home.grants home.decorate home.delivery miloco.batch miloco.reconcile miloco.display.local miloco.display.sync archive.listing home.overview home.display home.layout home.passive
+desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health miloco.connect miloco.client miloco.proof miloco.directory miloco.directory.refresh miloco.features miloco.grants miloco.catalog miloco.catalog.wait miloco.project miloco.registry home.grants home.decorate home.delivery miloco.batch miloco.reconcile miloco.display.local miloco.display.sync archive.listing home.overview home.display home.layout home.passive
 ha.connect ha.auth ha.snapshot ha.read ha.subscribe ha.stream ha.close
 ha.inventory ha.stream.gap
 flow.bootstrap flow.turn flow.cancel flow.invalidate flow.dispose flow.close

@@ -269,6 +269,11 @@ class DisplayReadings:
         self.failures.pop(did, None)
         self.signal()
 
+    def reconcile_availability(self, pending, online):
+        # 只解除本次复核覆盖的离线标记。所有设备仍从目录和当前属性重新判定可用性。
+        self.blocked.difference_update(did for did in pending if online.get(did) is True)
+        self.signal()
+
     def push(self, did, iid, notice, spec):
         value, reported, _, _, now = notice
         age = (now - reported).total_seconds()

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 
+from .miloco_directory import DirectoryRecovery
 from .miloco_display import DisplayProjection, DisplayReadings, DisplaySamples
 from .shared_reads import SharedReads
 from .runtime_log import slow_stage
@@ -199,6 +200,7 @@ class MilocoHome(SourceContextProvider):
         self._reports = {}
         self._unchecked_reports = set()
         self.display = DisplayReadings()
+        self._directory = DirectoryRecovery(service, self.display)
         self._event_devices = {}
         self._event_members = {}
         self._source_contexts = set()
@@ -248,6 +250,7 @@ class MilocoHome(SourceContextProvider):
         self._rejected_events = {"count": 0}
 
     def _disconnect_stream(self):
+        self._directory.disconnect()
         if self.connection_id is not None:
             self.query_generation += 1
             if hasattr(self.service, "invalidate_stream"):
@@ -433,6 +436,8 @@ class MilocoHome(SourceContextProvider):
                 self._property_stream = (frame.get('property_reports') == 'miot_proxy'
                                          and frame.get('cloud_connected') is True)
                 self._last_gap = None
+                if frame.get("cloud_connected") is True and self._task is not None:
+                    self._directory.connected(self._registry)
                 self.display.signal()
             return
         if not self.connection_id or stream != self.connection_id or type(seq) is not int or seq <= self._sequence:
@@ -455,6 +460,7 @@ class MilocoHome(SourceContextProvider):
             return
         if kind == "availability":
             if frame.get("did") in self._event_members:
+                self._directory.availability(frame["did"], frame.get("online") is True)
                 for routes in self._active_reads.values():
                     routes.add(frame["did"])
             self.display.availability(frame.get("did"), frame.get("online") is True)
@@ -899,6 +905,7 @@ class MilocoHome(SourceContextProvider):
         if self._task:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+        await self._directory.close()
         await self._snapshots.close()
         async with self._sampling, self._catalog_gate, self._lock:
             self._closed, self._transport, self._last, self.scope = True, "offline", None, None
