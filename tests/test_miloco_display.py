@@ -1552,3 +1552,61 @@ async def test_background_coverage_timeout_and_sleep_never_extend_a_label(househ
         assert state(deliver(None, False)) == 'unknown'
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('interruption', ['none', 'changed', 'revoked', 'blocked'])
+async def test_manual_control_from_display_samples_only_its_target(household, interruption):
+    from datetime import UTC, datetime, timedelta
+    from homeplane.action_contracts import DevicePlanRequest
+
+    h = household
+    await h.grants()
+    reads = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def upstream(req):
+        if req.url.path.endswith('/status'):
+            reads.append(req.url.path.split('/')[-2])
+        if req.url.path.endswith('/status-batch'):
+            reads.extend(json.loads(req.content))
+        response = await h.serve(req)
+        if (interruption == 'blocked' and req.url.path.endswith('/status-batch')
+                and 'switch' in json.loads(req.content) and not entered.is_set()):
+            entered.set()
+            await release.wait()
+        return response
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    await h.adapter.display_snapshot(warm=True)
+    await h.adapter.display.task
+    _, controls = await h.adapter.display_snapshot(warm=False)
+    target = next(t for t in controls.values() if t.did == 'light')
+    actions = h.core.actions
+    assert actions.authority_revision() and h.adapter._last is None
+    if interruption == 'blocked':
+        slow = asyncio.create_task(h.adapter.snapshot())
+        await asyncio.wait_for(entered.wait(), 2)
+    reads.clear()
+    request = DevicePlanRequest(target=target.id, operation='light.set', desired={'power': 'on'},
+                                expected_state_version=target.entity.state_version, idempotency_key=str(uuid4()),
+                                expires_at=datetime.now(UTC) + timedelta(seconds=15))
+    plan = await asyncio.wait_for(actions.plan(request), 2)
+    assert plan.status == 'planned', plan.code
+    if interruption == 'changed':
+        h.row('light')['values']['prop.7.1'] = True
+    elif interruption == 'revoked':
+        await h.grants(False)
+    result = await asyncio.wait_for(actions.execute(plan.action_id), 2)
+    assert set(reads) == {'light'} and len(reads) >= 2
+    assert h.adapter._last is None and not h.adapter.household_controls
+    if interruption in ('none', 'blocked'):
+        if interruption == 'blocked':
+            release.set()
+            await asyncio.wait_for(slow, 2)
+        assert result.status == 'reported_match', result.code
+        assert h.adapter.display.samples['light']['prop.7.1'].row['value'] is True
+        await actions.execute(plan.action_id)
+        assert len(h.calls) == 1
+    else:
+        assert result.status == 'rejected' and not h.calls

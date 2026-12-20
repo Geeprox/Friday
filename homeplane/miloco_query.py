@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 
-from .miloco_household import SERVICE
+from .miloco_household import SERVICE, control_input
 
 
 @dataclass(frozen=True)
@@ -83,3 +83,25 @@ class MilocoQuerySelection:
             p.get("type_name") == "temperature" and p.get("unit") in ("celsius", "°C") and p.get("readable") is True
             for p in device["spec"].values()
         )
+
+
+class ManualControlSelection(MilocoQuerySelection):
+    """只为本次手动操作采样，保留同设备各路开关的模式依赖。"""
+
+    def __init__(self, target):
+        super().__init__()
+        self.target = target
+
+    def properties(self, device, physical_id):
+        prefix = physical_id + ":service."
+        if not self.target.startswith(prefix) or not self.target[len(prefix):].isdigit():
+            return None
+        return [iid for iid, spec in device["spec"].items()
+                if iid.startswith("prop.") and spec.get("readable") is True and control_input(iid, spec)]
+
+
+class RuleSelection(MilocoQuerySelection):
+    """触发来源、数值条件和所有动作必须在同一个家庭和测量版本下核验。"""
+
+    def allowed_ids(self, room):
+        return self.entities

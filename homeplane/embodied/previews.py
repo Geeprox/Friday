@@ -51,6 +51,22 @@ async def camera_is_open(selected, *, client_factory=None, parameter_factory=Non
     return rows[0]["value"]
 
 
+async def monitor_shutter(selected, check, active, *, interval=5):
+    """只读监听每个活跃镜头，关闭和失去读回分别报告。"""
+    while active():
+        await asyncio.sleep(interval)
+        if not active():
+            break
+        try:
+            async with asyncio.timeout(5):
+                opened = await check(selected)
+        except Exception as error:
+            return 'camera_state_unavailable', type(error).__name__
+        if opened is not True:
+            return ('privacy_shutter_closed', None) if opened is False else ('camera_state_unavailable', None)
+    return None, None
+
+
 class PreviewPool:
     def __init__(self, identity_store=None, continuous=False, *, recognize=False, control_camera=False,
                  on_observation=None, on_audio=None, on_clear=None, on_motion=None, on_capture_frame=None,
@@ -111,7 +127,7 @@ class PreviewPool:
         if not item:
             return dict(state="stopped", camera=camera_id, frames=0)
         age = time.time() - item["received_at"]
-        fresh = 0 <= age < 2
+        fresh = 0 <= age < 2 and item['state']=='live' and not item.get('privacy_closed')
         recognizing = self.recognize and 0 <= age <= 1.5 and item['state'] == 'live'
         recovering = item.get('recognition_recovering') and item['state'] == 'connecting'
         control = item.get('camera_control')
@@ -129,7 +145,7 @@ class PreviewPool:
             received_at=item["received_at"],
             shutter_changed=item['shutter_changed'],
             follow_target_available=bool(item.get('follow_picker') and fresh and item['state'] == 'live'),
-            audio_enabled=bool(self.recognize and self.on_audio),
+            audio_enabled=bool(fresh and self.recognize and self.on_audio),
             recognition='running' if recognizing else 'recovering' if recovering else 'waiting',
             recognition_at=item["received_at"] if recognizing else None,
             source_context=item.get('source_context'),
@@ -341,9 +357,7 @@ class PreviewPool:
                     lease = CameraLease(io, storage/'ptz-lease.json', open_privacy=False,
                                         restore_native=True, restore_view=not self.recognize)
                     await lease.acquire()
-                    item['shutter_changed'] = lease.snapshot['before'].get('camera_power') is False
-                    if item['shutter_changed']:
-                        await asyncio.sleep(5)
+                    item['shutter_changed'] = False
             if self.recognize:
                 from .camera_recognition import CameraRecognition
                 recognizer = CameraRecognition(selected['id'], self.identity_store)
@@ -455,22 +469,17 @@ class PreviewPool:
                 queue.put_nowait({'type':'error','reason':'privacy_shutter_closed'})
 
             async def watch_privacy():
-                # 周期性米家读回不占用视频识别。已关闭或读回失败时立即撤销本路。
-                while item['source_active'] and not item['privacy_closed']:
-                    await asyncio.sleep(5)
-                    try:
-                        if not await camera_is_open(selected):
-                            privacy_closed()
-                            return
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as error:
-                        reason = 'camera_state_unavailable'
-                        retire_source(reason, type(error).__name__)
-                        if queue.full():
-                            queue.get_nowait()
-                        queue.put_nowait({'type': 'error', 'reason': reason})
-                        return
+                active = lambda: item['source_active'] and not item['privacy_closed']
+                reason, error = await monitor_shutter(selected, camera_is_open, active)
+                if not reason or not active():
+                    return
+                if reason == 'privacy_shutter_closed':
+                    privacy_closed()
+                    return
+                retire_source(reason, error)
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait({'type': 'error', 'reason': reason})
 
             privacy_task = asyncio.create_task(watch_privacy(), name='friday-camera-privacy')
 

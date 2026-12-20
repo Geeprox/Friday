@@ -251,7 +251,7 @@ test('目录变化后移除失效详情、筛选和镜头状态，迟到的旧�
  f.reads.at(-1).resolve({...f.overview('on',2),devices:[],rooms:[]});await pending;
  assert.equal(f.draws.length,2);
  assert.equal(f.context.selected,null);
- assert.equal(f.context.room,'全部');assert.equal(f.context.category,'全部');
+ assert.equal(f.context.room,'全部');assert.equal(f.context.category,'active');
  finish({enabled:false,revision:7});
  await assert.rejects(wake,/camera_source_changed/);
  assert.equal(writes,0);assert.equal(f.context.cameraStates.size,0);

@@ -1129,3 +1129,26 @@ async def test_telemetry_keeps_ingress_without_waking_calendar_or_reading_rules(
         assert not runtime.queue and not calls
     finally:
         await cleanup(core, owner, runtime)
+
+
+@pytest.mark.asyncio
+async def test_live_rule_scopes_reads_to_trigger_and_target(tmp_path, monkeypatch):
+    core, _, calls, _, _, house, owner, manager, runtime = await fixture(tmp_path)
+    try:
+        await enable(manager, await proposal(core, manager))
+        await runtime.set_mode("awake")
+        home = core.adapter
+        home.service.property_channel = (home.url, home.scope)
+        incoming = event(core)
+        read, sampled = house.status, []
+
+        def observed(did, iids):
+            sampled.append(did)
+            return read(did, iids)
+
+        monkeypatch.setattr(house, "status", observed)
+        assert (await runtime.ingest(home, incoming))["accepted"]
+        assert len(calls) == 1
+        assert set(sampled) == {"light", "contact"}
+    finally:
+        await cleanup(core, owner, runtime)

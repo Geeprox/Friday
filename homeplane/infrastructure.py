@@ -159,7 +159,8 @@ class HouseholdInfrastructure:
                         open_privacy=False)
                 if self.people is not None:
                     with slow_stage("infrastructure.people"):
-                        await self.service.sync_people(self.people.identity_people())
+                        people = await asyncio.to_thread(self.people.identity_people)
+                        await self.service.sync_people(people)
                 self.failure, self.failures, self.retry_at = None, 0, 0
                 self.advice_incident = None
                 self.advice_state = None

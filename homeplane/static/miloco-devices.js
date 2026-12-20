@@ -107,6 +107,13 @@ export function mountMilocoDevices(root, {go, readOnly = false, send = request} 
     return path + '/' + resource + (params.size ? '?' + params : '');
   }
   const link = (text, href) => node('a', text, {href, class:'mijia-link'});
+  function displayName(device) {
+    if (device.name && !/^(?:[a-z0-9]+[._-]){2,}[a-z0-9]+$|^[0-9a-f]{10,}$/i.test(device.name)) return device.name;
+    const services = new Set(Object.values(device.spec || {}).map(item => item.service_type_name));
+    const types = {light:'灯光', curtain:'窗帘', 'air-conditioner':'空调', 'occupancy-sensor':'人体存在传感器',
+      'motion-sensor':'移动传感器', environment:'环境传感器', switch:'开关', router:'路由器', camera:'摄像头'};
+    return Object.entries(types).find(([key]) => services.has(key))?.[1] || '未命名设备';
+  }
   function list() {
     const section = node('section', null, {class:'mijia-list'});
     section.append(node('h2', catalog.home_name || '当前家庭'), node('p', catalog.devices.length + ' 台设备', {class:'muted'}));
@@ -116,10 +123,12 @@ export function mountMilocoDevices(root, {go, readOnly = false, send = request} 
       const query = search.value.trim().toLocaleLowerCase();
       rows.replaceChildren();
       for (const device of catalog.devices) {
-        if (![device.name, device.room, device.did, device.model].some(v => String(v ?? '').toLocaleLowerCase().includes(query))) continue;
-        const entry = link(device.name, '#mijia?' + new URLSearchParams({device:device.did}));
+        if (![displayName(device), device.name, device.room, device.did, device.model].some(v => String(v ?? '').toLocaleLowerCase().includes(query))) continue;
+        const entry = link(null, '#mijia?' + new URLSearchParams({device:device.did}));
         const state = device.online === true ? '在线' : device.online === false ? '离线' : '连接状态未知';
-        entry.append(node('small', [device.room, device.model, state].filter(Boolean).join(' · ')));
+        entry.append(node('strong', displayName(device)), node('span', state, {class:'mijia-state','data-online':device.online}),
+          node('small', [device.room, device.model].filter(Boolean).join(' · ')));
+        entry.title = [device.name, device.room, device.model].filter(Boolean).join(' · ');
         rows.append(entry);
       }
       if (!rows.childElementCount) rows.append(node('p', catalog.devices.length ? '没有匹配的设备。' : '此家庭尚无设备。', {role:'status'}));
@@ -136,7 +145,7 @@ export function mountMilocoDevices(root, {go, readOnly = false, send = request} 
     const awaitingReport = '本次连接尚未收到属性上报';
     const output = node('p', '', {class:'muted', role:'status'});
     const body = node('section', null, {class:'mijia-detail'});
-    body.append(link('‹ 米家设备', '#mijia'), node('h2', device.name),
+    body.append(link('‹ 米家设备', '#mijia'), node('h2', displayName(device)),
       node('p', [device.room, device.model, 'DID ' + device.did].filter(Boolean).join(' · '), {class:'muted'}), output);
     if (readOnly) body.append(node('p', '当前控制台只读。', {class:'muted'}));
     const addressable = device.addressable !== false;

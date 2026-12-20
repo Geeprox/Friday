@@ -17,8 +17,8 @@ async def test_gesture_expiring_behind_another_command_never_reaches_miloco(tmp_
     selected = asyncio.Event()
     inventory = commands.inventory
 
-    async def discovered():
-        items = await inventory()
+    async def discovered(**options):
+        items = await inventory(**options)
         selected.set()
         return items
 

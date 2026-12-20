@@ -193,7 +193,7 @@ class CameraLease:
                 if not await self._restore():
                     raise RuntimeError("previous_restore_pending")
         before = await self.io.read()
-        if not self.open_privacy and before.get('camera_power') is not True:
+        if before.get('camera_power') is not True:
             raise RuntimeError('privacy_shutter_closed')
         flags = self.flags
         original = {k: before[k] for k in flags}
@@ -219,8 +219,6 @@ class CameraLease:
         self.events = []
         atomic(self.path, self.snapshot)
         try:
-            if before.get("camera_power") is False:
-                await self.io.write("camera_power", True)
             for name in flags:
                 if before[name] is not False:
                     await self.io.write(name, False)
@@ -285,6 +283,8 @@ class CameraLease:
             before_send()
             self.event("preset_command_start", preset=preset)
 
+        if (await self.io.read()).get('camera_power') is not True:
+            raise RuntimeError('privacy_shutter_closed')
         await self.io.recall(preset, dispatch)
         self.event("preset_command_accepted", preset=preset, transport="miloco")
         await self.read_until({"active_preset": preset})

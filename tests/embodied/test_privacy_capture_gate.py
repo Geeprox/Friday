@@ -148,3 +148,17 @@ async def test_secondary_gesture_dispatch_does_not_require_primary_camera_armed(
         assert not scope['fleet'].receipts
     else:
         command.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutter_monitor_four_independent_sources_and_no_late_reuse():
+    results = [False, TimeoutError(), None, False]
+    readers = [AsyncMock(side_effect=[True, result]) for result in results]
+    reports = await asyncio.gather(*(previews.monitor_shutter({'id': i}, read, lambda: True, interval=0)
+                                      for i, read in enumerate(readers)))
+    assert [reason for reason, _ in reports] == [
+        'privacy_shutter_closed', 'camera_state_unavailable', 'camera_state_unavailable', 'privacy_shutter_closed']
+    assert all(read.await_count == 2 for read in readers)
+    retired = iter([True, False])
+    assert await previews.monitor_shutter({}, readers[0], lambda: next(retired), interval=0) == (None, None)
+    assert readers[0].await_count == 2

@@ -82,6 +82,7 @@ class MilocoDevices:
 
     def __init__(self, settings: SettingsService):
         self.settings = settings
+        self.stream_generation = 0
         self._clear_catalog()
         self._catalog_lock = asyncio.Lock()
         self._local_http_context = None
@@ -148,6 +149,7 @@ class MilocoDevices:
 
     def _clear_catalog(self):
         self.property_channel = None
+        self.invalidate_stream()
         self._origin = self._scope = None
         self._devices = {}
         self._display_fallbacks = set()
@@ -367,6 +369,10 @@ class MilocoDevices:
         if not item or home_id is not None and item["home_id"] != home_id:
             raise MilocoError("miloco_scope_changed")
         return item
+
+    def invalidate_stream(self):
+        # 同一家庭在心跳前恢复时，旧连接也必须重新握手。
+        self.stream_generation += 1
 
     def changes(self):
         """订阅已选家庭的 Miloco 状态变更；关闭迭代器即关闭连接。"""
@@ -641,7 +647,7 @@ class MilocoDevices:
 
         if (values is None) == (action is None):
             raise MilocoError("miloco_invalid_command")
-        await self.catalog()
+        await self.snapshot_catalog()
         revisions = {}
         if action is not None:
             spec = self._writable(did, action, scope)

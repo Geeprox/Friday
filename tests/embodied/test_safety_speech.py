@@ -72,7 +72,7 @@ async def test_incident_scope_is_rechecked_after_audio_preparation(
     entered, release = asyncio.Event(), asyncio.Event()
     stream = AsyncMock()
     if transport == "panel":
-        original = rig.fixture.devices.catalog
+        original = rig.fixture.devices.snapshot_catalog
         calls = 0
 
         async def catalog():
@@ -84,7 +84,7 @@ async def test_incident_scope_is_rechecked_after_audio_preparation(
                 await release.wait()
             return result
 
-        monkeypatch.setattr(rig.fixture.devices, "catalog", catalog)
+        monkeypatch.setattr(rig.fixture.devices, "snapshot_catalog", catalog)
     else:
         rig.config["speech_output"] = transport
         if transport == "local":

@@ -14,6 +14,7 @@ from .contracts import Event
 from .core_rule_contracts import CoreRulePlan, CoreRuleRecord, CoreRuleRun, core_record
 from .core_schedule import CoreSchedule
 from .miloco_home import MilocoHome
+from .miloco_query import RuleSelection
 from .miloco_protocol import MilocoError
 from .rule_compiler import compile_rule, evaluate_rule
 from .rule_contracts import (
@@ -114,13 +115,30 @@ class CoreRules:
         ).fetchone()
         return CoreRuleRecord.model_validate_json(row[0]) if row else None
 
-    def scope(self, rule, snapshot):
-        a = self.core.adapter
+    @staticmethod
+    def dependencies(rule):
         inputs = (
             (set() if isinstance(rule.trigger, CLOCK_TRIGGERS) else {rule.trigger.entity})
             | {c.entity for c in rule.conditions if isinstance(c, NumericCondition)}
         )
-        targets = {x.target for x in rule.actions if hasattr(x, "target")}
+        return inputs, {x.target for x in rule.actions if hasattr(x, "target")}
+
+    async def live_inputs(self, rules):
+        adapter = self.core.adapter
+        if (isinstance(adapter, MilocoHome) and adapter.scope and
+                getattr(adapter.service, 'property_channel', None) == (adapter.url, adapter.scope)):
+            ids = set()
+            for rule in rules:
+                inputs, targets = self.dependencies(rule)
+                ids.update(inputs, targets)
+            selection = RuleSelection(entities=ids, measurements=self.core.measurements)
+            return await self.core.selected_inputs(adapter, selection)
+        snapshot = await self.core.snapshot()
+        return snapshot, getattr(adapter, 'household_controls', {})
+
+    def scope(self, rule, snapshot):
+        a = self.core.adapter
+        inputs, targets = self.dependencies(rule)
         entities = {e.id: e for e in snapshot.entities + snapshot.derived_entities}
         # 离线的灯可能暂时缺少亮度和事件能力描述，身份仍由当前注册表绑定确定。
         # 独立灯组仍在每次派发前核对实际能力，其余规则继续校对完整作用域。
@@ -686,10 +704,11 @@ class CoreRuleRuntime:
             payload={"reason": code},
         )])
 
-    async def _live_snapshot(self):
+    async def _live_snapshot(self, rules):
         try:
             async with asyncio.timeout(2):
-                return await self.core.snapshot()
+                snapshot, _ = await self.manager.live_inputs(rules)
+                return snapshot
         except (TimeoutError, ConnectionError, httpx.TransportError, MilocoError):
             # 只自动恢复读快照中断。清除旧事件和模式租约，等待重新核对后的新事件。
             self._recover_live_gap("snapshot_interrupted_no_replay")
@@ -932,7 +951,10 @@ class CoreRuleRuntime:
             age = (now - event.wall_time).total_seconds()
             if not 0 <= age <= 30 or not 0 <= mono - event.monotonic_time <= 30:
                 return {"accepted": False, "code": "expired_or_future_event"}
-            snapshot = await self._live_snapshot()
+            matching = [r.rule for r in self.manager.records() if r.enabled
+                        and not isinstance(r.rule.trigger, CLOCK_TRIGGERS)
+                        and event.payload.get("entity_id") == r.rule.trigger.entity]
+            snapshot = await self._live_snapshot(matching)
             if snapshot is None:
                 return {"accepted": False, "code": "snapshot_interrupted_no_replay"}
             if adapter is not self.core.adapter:
@@ -998,7 +1020,7 @@ class CoreRuleRuntime:
                 if code := self._guard(item):
                     self._cancel(key, code)
                     continue
-                snapshot = await self._live_snapshot()
+                snapshot = await self._live_snapshot([item["record"].rule])
                 if snapshot is None:
                     return
                 if code := self._guard(item):
@@ -1038,7 +1060,7 @@ class CoreRuleRuntime:
                         break
                     if isinstance(action, CancelInstruction):
                         continue
-                    fresh = await self._live_snapshot()
+                    fresh = await self._live_snapshot([item["record"].rule])
                     if fresh is None:
                         return
                     if code := self._guard(item):
@@ -1106,7 +1128,10 @@ class CoreRuleRuntime:
                             return "target_temporarily_unavailable"
                         return None
 
-                    trace = await self.core.actions.plan(request, managed_guard=guard)
+                    async def inputs():
+                        return await self.manager.live_inputs([item["record"].rule])
+
+                    trace = await self.core.actions.plan(request, managed_guard=guard, managed_inputs=inputs)
                     item["run"] = self._stage(
                         item["run"],
                         "running",
@@ -1117,7 +1142,7 @@ class CoreRuleRuntime:
                         ],
                     )
                     if trace.status == "planned":
-                        trace = await self.core.actions.execute(trace.action_id, managed_guard=guard)
+                        trace = await self.core.actions.execute(trace.action_id, managed_guard=guard, managed_inputs=inputs)
                     skipped = (trace.code == "target_temporarily_unavailable" and not trace.real_write_attempted)
                     effects = [
                         *item["run"].effects[:-1],

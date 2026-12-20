@@ -10,6 +10,7 @@ import os
 import secrets
 import socket
 import time
+import threading
 from urllib.parse import urlencode
 
 import httpx
@@ -26,6 +27,8 @@ from .ski_route import get_ski_trail
 
 class EmbodiedService:
     def __init__(self):
+        self._people_gate = threading.Lock()
+        self._people_db = None
         self.process = None
         self._game_lifecycle = secrets.token_hex(16)
         self.lock = asyncio.Lock()
@@ -101,17 +104,36 @@ class EmbodiedService:
             self.practice_token = None
         return result
 
-    async def sync_people(self, people):
-        # Names stay in PeopleCatalog; workers only need canonical stable IDs.
-        from homeplane.people.live import IdentityStore
-        def reconcile():
-            db = IdentityStore(PRIVATE / "identities.sqlite")
-            try:
-                db.sync_people(people)
-            finally:
-                db.close()
+    def _close_people(self):
+        with self._people_gate:
+            if self._people_db is not None:
+                self._people_db.close()
+                self._people_db = None
 
-        await asyncio.to_thread(reconcile)
+    def _sync_people(self, people):
+        from homeplane.people.live import IdentityStore, identity_binding
+
+        path = PRIVATE / 'identities.sqlite'
+
+        # 复用连接，但每轮仍读取实际别名表。外部替换文件时重新打开，不能沿用旧库。
+        with self._people_gate:
+            if self.closed:
+                return
+            try:
+                if self._people_db is not None and self._people_db.binding != identity_binding(path):
+                    self._people_db.close()
+                    self._people_db = None
+                if self._people_db is None:
+                    self._people_db = IdentityStore(path)
+                self._people_db.sync_people(people)
+            except Exception:
+                if self._people_db is not None:
+                    self._people_db.close()
+                    self._people_db = None
+                raise
+
+    async def sync_people(self, people):
+        await asyncio.to_thread(self._sync_people, people)
 
     def configured(self):
         try:
@@ -313,7 +335,7 @@ class EmbodiedService:
                 room=c["room"],
                 model=c["model"],
                 can_takeover=bool(c.get("takeover")),
-                preserve_shutter=not c.get("allow_open"),
+                preserve_shutter=True,
                 selected=c["id"] == self.selected,
             )
             for c in configuration()["cameras"]
@@ -703,4 +725,8 @@ class EmbodiedService:
                 finally:
                     await self.stop()
         finally:
-            await self.client.aclose()
+            try:
+                if getattr(self, '_people_gate', None) is not None:
+                    await asyncio.to_thread(self._close_people)
+            finally:
+                await self.client.aclose()

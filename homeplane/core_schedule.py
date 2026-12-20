@@ -132,7 +132,7 @@ class CoreSchedule:
                 else:
                     try:
                         async with asyncio.timeout(2):
-                            snapshot = await self.manager.core.snapshot()
+                            snapshot, _ = await self.manager.live_inputs([record.rule])
                     except Exception:
                         code = "source_or_runtime_unavailable"
                 current, steady = datetime.now(UTC), time.monotonic()

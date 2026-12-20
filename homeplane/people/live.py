@@ -60,6 +60,33 @@ def serialized(method):
     return call
 
 
+def identity_binding(path: Path, *, create=False):
+    """验证身份库和私有目录，返回实际打开文件的设备号与节点号。"""
+    path = Path(path).absolute()
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError("identity_private_path_required")
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    parent = path.parent.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        raise ValueError("identity_private_directory_required")
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16 * 1024 * 1024):
+            raise ValueError("identity_private_database_required")
+        return info.st_dev, info.st_ino
+    finally:
+        os.close(fd)
+
+
 class IdentityStore:
     """One owner-local store; cross-process writers use SQLite transactions."""
 
@@ -70,21 +97,14 @@ class IdentityStore:
         self._candidate_stop = threading.Event()
         path = Path(path).absolute()
         self._candidate_log_path=path.parent/'identity-logs'
-        if any(p.is_symlink() for p in (path, *path.parents)):
-            raise ValueError("identity_private_path_required")
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        parent = path.parent.stat()
-        if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
-            raise ValueError("identity_private_directory_required")
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16 * 1024 * 1024):
-                raise ValueError("identity_private_database_required")
-        finally:
-            os.close(fd)
+        self.binding = identity_binding(path, create=True)
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=5)
+        try:
+            if self.binding != identity_binding(path):
+                raise ValueError("identity_private_database_required")
+        except Exception:
+            self.db.close()
+            raise
         self.path = path
         with self.db:
             self.db.execute("PRAGMA secure_delete=ON")

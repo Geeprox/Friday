@@ -76,3 +76,28 @@ test('切页立即释放模型，驱动完成后再回收上下文，挂起或�
   assert.equal(deleted,['lost','missing'].includes(mode)?0:1);
  }
 });
+
+test('示意家具避让孔洞和凹角，按几何类型合批且不生成设备',async()=>{
+ const {clearFloor,dressRooms}=await import('../homeplane/static/house-interior.js');
+ const ring=(...points)=>points.map(([x,y])=>({x,y}));
+ const base=ring([0,0],[9,0],[9,9],[0,9]);
+ const hole=ring([2,2],[2,6],[6,6],[6,2]);
+ const recess=ring([0,0],[9,0],[9,2],[2,2],[2,9],[0,9]);
+ for(const [rings,size] of [[[base,hole],6],[[recess],9]]){
+  const {x,z,w,d}=clearFloor(rings);
+  assert.ok(w>0&&d>0&&x-w/2>=0&&-z-d/2>=0);
+  assert.ok(x+w/2<=2||-z+d/2<=2||x-w/2>=size||-z-d/2>=size);
+ }
+ const areas=['卧室','起居室','厨房','书房','餐厅','阳台'].map((name,i)=>({
+  name,area:{w:4,d:4,x:i*4,z:0}
+ }));
+ const group=dressRooms(areas);
+ assert.ok(group.children.length>0&&group.children.length<=4);
+ assert.ok(group.children.reduce((n,m)=>n+m.count,0)>50);
+ for(const mesh of group.children){
+  assert.ok(mesh.isInstancedMesh&&!mesh.userData.device);
+  assert.ok(mesh.instanceMatrix.array.every(Number.isFinite));
+  mesh.dispose();mesh.geometry.dispose();mesh.material.dispose();
+ }
+ assert.equal(dressRooms([{name:'过道',area:null}]).children.length,0);
+});

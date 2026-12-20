@@ -44,17 +44,19 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/friday-camera-status-mobile.png':
         '8b77abc7e0abf92512cb28a497f4e956da127dc6c4d8c624f331bfb3ea1bce5c',
     'docs/screenshots/friday-home-dark.png':
-        '62f12e85f113fa50ac7f4e4528c4ae9cf806691fc85cc8391629bbb4f0860868',
+        '8794ca62b19772cc3dfd3edc85d23abd0d63b30ed76c2bd2be2010ca862cb4a9',
     'docs/screenshots/friday-home-rooms.png':
-        'ce9a4b7d9a28e1feae0686eddfd5a4c220ad6e9b5b931092e74b1345b9e801fb',
+        'f6519a4f7b0c68ccac9d80c49a5505131675cf34aa976922f35346e6b0702a58',
     'docs/screenshots/friday-home-mobile.png':
-        '918e1ecfe571db16beaf97c0fdb421dd47b34c74819616441c778f05df25b5eb',
+        'e7adff331c2b13f3168922aaafa32e943b6422468428350b9ff9b353eb0719f6',
+    'docs/screenshots/miloco-directory.png':
+        '61cbe26f3faef8e7ccbdfb44a0e1f274165feb79162f942be555e6a903365723',
     'docs/screenshots/miloco-reauthorize.png':
         'a682e643bac58856836006f1c3e4ad132f8aa38b0e9e0889632f016a2a879b18',
     'docs/screenshots/ktv-stage-preview.png':
         '98b29187fa47da6ca313fdfd71c6a3a04510248397f3da7a96d7c318a4026052',
     'docs/screenshots/console-dark-device.png':
-        '5dc30caa7bb97c6692696ae5cfda0c902bfc822650728f5dd58dcde76d438c43',
+        '8c21b98a25688aecb73c790313c9572578f0e1a027a82c20a6215427d0c4e8ee',
     'docs/screenshots/ktv-mobile-dark-sound.png':
         'dae71add526d7ef92b7136d816031c791311c27cf95eba1180e38fbbf7606734',
     # 固定合成镜头状态截图，输入来自 camera-perception.html，不连接设备。

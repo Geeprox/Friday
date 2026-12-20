@@ -552,14 +552,10 @@ async def camera_search():
 
         planner.follow_picker = CameraFollowPicker(director, lambda: primary_follow_sample(),
             lambda: (planner.mode, planner.intent_revision), lambda mode: set_primary_camera_mode(mode))
-        checked = 0.0
-        while True:
-            now = time.monotonic()
-            if now-checked >= 10:
-                checked = now
-                if not await camera_is_open(SELECTED):
-                    close_primary_view()
-                    return
+        if not await camera_is_open(SELECTED):
+            close_primary_view()
+            return
+        while state.get('status') != 'shutter_closed':
             now = time.monotonic()
             sample = dict(state, _local_received=last_frame, game=games.public,
                 party_camera=party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
@@ -858,10 +854,6 @@ async def run_source(my_generation):
             if camera_task.done() or time.monotonic() > ready_by:
                 raise RuntimeError("camera_takeover_not_ready")
             await asyncio.sleep(0.1)
-        if camera_lease and camera_lease.snapshot.get("before", {}).get("camera_power") is False:
-            # Property ACK precedes the C700's physical privacy shutter. Allow
-            # hardware to wake before starting the local SDK handshake.
-            await asyncio.sleep(5)
         stage = 'shutter_readback'
         if not await camera_is_open(SELECTED):
             state.update(status='shutter_closed', reason='privacy_shutter_closed')
@@ -943,7 +935,7 @@ async def run_source(my_generation):
             reason, error_class = None, None
             try:
                 while (item := await read_packet(capture.stdout)) is not None:
-                    if my_generation != generation:return
+                    if my_generation != generation or state.get('status') == 'shutter_closed':return
                     if item.get("type") == "diagnostic":
                         state["capture_diagnostic"] = dict(
                             stage=item.get("stage"),
@@ -1006,7 +998,29 @@ async def run_source(my_generation):
                         if my_generation == generation and wall_epoch == primary_wall_epoch:
                             offer_frame(queue, dict(type='error', reason=reason, error_class=error_class))
 
+        async def watch_primary():
+            # 即使本路没有云台能力或处于手动保持，也必须独立核对隐私状态。
+            from homeplane.embodied.previews import monitor_shutter
+            nonlocal latest_item
+            def active():
+                return (my_generation == generation and primary_wall_epoch == wall_epoch
+                        and primary_retired_scope != (my_generation, wall_epoch))
+            reason, error = await monitor_shutter(SELECTED, camera_is_open, active)
+            if not reason or not active():
+                return
+            latest_item = None
+            if reason == 'privacy_shutter_closed':
+                state.update(status='shutter_closed', reason=reason)
+            receiver.cancel()
+            try:
+                await primary_capture_closed(my_generation, wall_epoch, reason, error, stage='shutter_readback')
+            finally:
+                if camera_task:
+                    camera_task.cancel()
+                offer_frame(queue, dict(type='error', reason=reason, error_class=error))
+
         receiver = asyncio.create_task(receive())
+        privacy_task = asyncio.create_task(watch_primary(), name='friday-primary-privacy')
         scene_task = asyncio.create_task(observe_scene())
         try:
             while my_generation == generation:
@@ -1322,7 +1336,8 @@ async def run_source(my_generation):
         finally:
             receiver.cancel()
             scene_task.cancel()
-            await asyncio.gather(receiver, scene_task, return_exceptions=True)
+            privacy_task.cancel()
+            await asyncio.gather(receiver, scene_task, privacy_task, return_exceptions=True)
     except asyncio.CancelledError:
         raise
     except Exception as error:

@@ -190,6 +190,8 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
    }
    const search=h('input',null,{type:'search',placeholder:'搜索场景','aria-label':'搜索一键场景'});search.value=query;const list=h('div',null,{class:'manual-scenes'});search.oninput=()=>{query=search.value;renderScenes(list);};if(scenes.scenes?.length)content.append(search);content.append(list);renderScenes(list);return;
   }
+  const attentionSlot=h('div');content.append(attentionSlot);taskAttentionView=mountTaskAttention(attentionSlot,{api,go,toast,getRecord:id=>newest().find(record=>record.id===id),onEdit:openEditor,onReload:refresh,onEmpty:()=>{const title=view.querySelector('h2');title?.setAttribute('tabindex','-1');title?.focus();},attentionId:requestedAttention});
+  modeView=mountAutomationMode(content,{api,toast,onStatus:updateClock});
   if(!catalogInputs){
    if(loadFailed){
     content.append(h('p','自动化设备目录暂时无法读取。'),button('重新读取',()=>{void prepareEditor();draw();}));
@@ -200,8 +202,6 @@ export function mountAutomations(root,{api,data,snapshot,go,toast,legacyRules,at
    return;
   }
   if(!listing&&pending.has(tab)){content.append(h('p','正在读取自动化…',{role:'status'}));return;}
-  const attentionSlot=h('div');content.append(attentionSlot);taskAttentionView=mountTaskAttention(attentionSlot,{api,go,toast,getRecord:id=>newest().find(record=>record.id===id),onEdit:openEditor,onReload:refresh,onEmpty:()=>{const title=view.querySelector('h2');title?.setAttribute('tabindex','-1');title?.focus();},attentionId:requestedAttention});
-  modeView=mountAutomationMode(content,{api,toast,onStatus:updateClock});
   if(!listing){content.append(h('p','自动化状态暂时无法读取，请重新读取。'),button('重新读取',()=>refresh()));return;}
   const list=h('div',null,{class:'owned-automation-list'});content.append(list);
   if(!newest().length)list.append(add(h('div',null,{class:'automation-empty'}),h('h3','还没有 Friday 自动化'),h('p','例如：玄关有人时开灯，或主卧窗帘关闭后关灯。'),button('设置第一条自动化',()=>openEditor(),{class:'primary'})));

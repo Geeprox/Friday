@@ -34,7 +34,24 @@
   color: var(--muted);
   font-weight: normal;
 }
-.mijia-link, .mijia-detail > button { justify-self: start; }
+.mijia-detail > :is(.mijia-link,button) { justify-self: start; }
+.mijia-devices .mijia-link {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  align-content: center;
+  grid-template-columns: minmax(0,1fr) auto;
+  gap: 7px 12px;
+  min-height: 88px;
+}
+.mijia-devices .mijia-link > :is(strong,small) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mijia-devices .mijia-link strong { font-size: 14px; font-weight: 570; }
+.mijia-devices .mijia-link small { grid-column: 1/-1; font-size: 12px; }
+.mijia-devices .mijia-state { font-size: 12px; color: var(--muted); font-weight: 450; }
+.mijia-devices .mijia-state[data-online=true] { color: var(--ink); }
+.mijia-state:before { content: ''; display: inline-block; margin-right: 6px; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.mijia-state[data-online=true]:before { background:#48946b; }
+@media(hover:hover){.mijia-devices .mijia-link:hover { border-color: var(--muted); }}
 .mijia-service {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
   align-items: start;

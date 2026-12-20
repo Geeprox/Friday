@@ -116,6 +116,9 @@ def resolve_targets(query, items, *, room=None):
         return exact if exact[0]["controllable"] else []
     room_names = {normalize(item["room"]) for item in candidates if item["room"]}
     explicit_rooms = [r for r in room_names if r in value]
+    # 两个独立房间不能以名字长度决定归属。较长名称中包含的简称不算第二个房间。
+    if len([r for r in explicit_rooms if not any(r != other and r in other for other in explicit_rooms)]) > 1:
+        return []
     selected_room = (
         max(explicit_rooms, key=len) if explicit_rooms else normalize(room or "") if not group else None
     )
@@ -242,7 +245,13 @@ class DeviceCommands:
     async def command(self, query, action, event_id, *, room=None, preview=False, target=None, dispatch_guard=None):
         from homeplane.action_contracts import DevicePlanRequest
 
-        items = await self.inventory()
+        from homeplane.miloco_home import MilocoHome
+        from homeplane.miloco_query import ManualControlSelection
+
+        adapter = getattr(self.core, "adapter", None)
+        # 目录用于消歧。动作参数和版本来自目标设备的新鲜读数。
+        scoped = isinstance(adapter, MilocoHome) and hasattr(adapter.service, "display_reader")
+        items = await self.inventory(display=True) if scoped and not preview else await self.inventory()
         targets = [i for i in items if i["id"] == target and i["controllable"]] if target else resolve_targets(query, items, room=room)
         if not targets or len(targets) > 128:
             return dict(
@@ -274,13 +283,23 @@ class DeviceCommands:
                     outcomes.append(dict(target=item['id'],status='rejected',code='stale_interaction',
                                          write_attempted=False,acknowledged=False))
                     continue
+                if scoped:
+                    snapshot, controls = await adapter.query_snapshot(ManualControlSelection(item["id"]))
+                    native = controls.get(item["id"])
+                    if (adapter is not self.core.adapter or not native or native.entity.name != item["name"]
+                            or (native.entity.room or "") != item["room"] or native.entity.kind != item["source_kind"]):
+                        outcomes.append(dict(target=item["id"], status="rejected", code="source_conflict",
+                                             write_attempted=False, acknowledged=False))
+                        continue
+                    item = dict(item, current=native.current())
+                else:
+                    snapshot = await self.core.snapshot()
                 try:
                     operation, desired = self.parameters(item, action)
                 except (ValueError, TypeError, KeyError):
                     outcomes.append(dict(target=item['id'], status='rejected', code='unsupported_parameters',
                                          write_attempted=False, acknowledged=False))
                     continue
-                snapshot = await self.core.snapshot()
                 key = hashlib.sha256((event_id + ":" + item["id"]).encode()).hexdigest()
                 previous = self.core.store.light_action(key=key)
                 if previous is not None:

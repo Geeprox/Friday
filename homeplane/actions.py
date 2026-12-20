@@ -16,7 +16,8 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from .action_contracts import CoreRuleEffect, LightExecutionTrace
+from .action_contracts import CoreRuleEffect, DevicePlanRequest, LightExecutionTrace
+from .miloco_query import ManualControlSelection
 from .contracts import Event
 from .miloco_home import MilocoHome
 from .miloco_protocol import MilocoError, miloco_digest
@@ -86,7 +87,7 @@ class ActionController:
             return None
         if not self._owner_owned or not adapter.scope or adapter.url != adapter.service.settings.miloco_origin:
             return None
-        if not adapter.household_controls and not adapter.grants():
+        if not adapter.catalog_current():
             return None
         epoch, grants = adapter.service.grant_state()
         return self._native_revision(adapter.scope,epoch,grants)
@@ -154,7 +155,19 @@ class ActionController:
             update={"entities": entities, "devices": devices, "action_targets": targets}
         )
 
-    def _policy(self, request, snapshot, revision):
+    async def _inputs(self, request, managed_inputs):
+        if isinstance(request, CoreRuleEffect) and managed_inputs:
+            return await managed_inputs()
+        adapter = self.core.adapter
+        if type(request) is DevicePlanRequest and isinstance(adapter, MilocoHome):
+            result = await adapter.query_snapshot(ManualControlSelection(request.target))
+            if self.core.adapter is not adapter:
+                raise ValueError("miloco_scope_changed")
+            return result
+        snapshot = await self.core.snapshot()
+        return snapshot, getattr(adapter, "household_controls", {})
+
+    def _policy(self, request, snapshot, revision, controls):
         now = datetime.now(UTC)
         if request.expires_at <= now:
             return "expired_request"
@@ -162,7 +175,7 @@ class ActionController:
             return "unsupported_ttl"
         adapter = self.core.adapter
         if isinstance(adapter, MilocoHome):
-            target = adapter.household_controls.get(request.target)
+            target = controls.get(request.target)
             if not target or not revision or snapshot.mode != "miloco":
                 return "unauthorized"
             if not target.online or adapter.health()["transport"] != "online":
@@ -208,7 +221,7 @@ class ActionController:
         return updated
 
     @observe('action.plan', upstream='local', key='request.idempotency_key')
-    async def plan(self, request, *, managed_guard=None):
+    async def plan(self, request, *, managed_guard=None, managed_inputs=None):
         async with self._lock:
             if isinstance(request, CoreRuleEffect) and managed_guard is None:
                 raise ValueError("managed_guard_required")
@@ -220,9 +233,9 @@ class ActionController:
                 if existing.request != request:
                     raise ValueError("source_conflict")
                 return existing
-            snapshot = await self.core.snapshot()
+            snapshot, controls = await self._inputs(request, managed_inputs)
             revision = self.authority_revision()
-            code = self._policy(request, snapshot, revision)
+            code = self._policy(request, snapshot, revision, controls)
             if isinstance(request, CoreRuleEffect):
                 code = managed_guard(snapshot) or code
             trace = LightExecutionTrace(
@@ -273,13 +286,14 @@ class ActionController:
             return trace
 
     @observe('action.approve', upstream='miloco', key='action_id')
-    async def execute(self, action_id, *, managed_guard=None, dispatch_guard=None):
+    async def execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None):
         # 同一动作的重复调用等待各自的最终回读，不占用新手势需要的发送锁。
         execution_lock = self._execution_locks.setdefault(action_id, asyncio.Lock())
         async with execution_lock:
-            return await self._execute(action_id, managed_guard=managed_guard, dispatch_guard=dispatch_guard)
+            return await self._execute(action_id, managed_guard=managed_guard, dispatch_guard=dispatch_guard,
+                                       managed_inputs=managed_inputs)
 
-    async def _execute(self, action_id, *, managed_guard=None, dispatch_guard=None):
+    async def _execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None):
         async with self._lock:
             trace = self.core.store.light_action(action_id)
             if trace is None:
@@ -294,9 +308,9 @@ class ActionController:
                 return self._stage(trace, "expired", "expired_request")
             if trace.route != "miloco-scoped-device" or not isinstance(self.core.adapter, MilocoHome):
                 return self._stage(trace, "rejected", "source_unavailable")
-            snapshot = await self.core.snapshot()
+            snapshot, controls = await self._inputs(trace.request, managed_inputs)
             revision = self.authority_revision()
-            code = self._policy(trace.request, snapshot, revision)
+            code = self._policy(trace.request, snapshot, revision, controls)
             if revision != trace.authority_revision:
                 code = "authority_changed"
             if time.monotonic() >= self._deadlines[action_id]:
@@ -322,7 +336,9 @@ class ActionController:
                             and self.authority_revision() == trace.authority_revision
                             and (dispatch_guard is None or dispatch_guard() is True)
                             and (managed_guard is None or not managed_guard(snapshot)))
-                writer = MilocoWriter(adapter,adapter.household_controls[entity.id],trace.request,
+                if trace.target_binding_fingerprint != self.binding_fingerprint(entity):
+                    return self._stage(trace, "rejected", "source_conflict")
+                writer = MilocoWriter(adapter,controls[entity.id],trace.request,
                                       action_id=action_id,epoch=epoch,guard=still_current,on_dispatch=mark_sent)
                 async with asyncio.timeout(max(0, self._deadlines[action_id] - time.monotonic())):
                     if writer.target.kind == "cover":

@@ -1,10 +1,12 @@
 // Geometry and stable identities come from the import. Friday owns the visual
 // proportions, materials and device styles; missing fixture positions stay unset.
 import * as T from './vendor/three.module.js';
-import {modelPoint,sourcePoint,placedDevice,roomLighting,arrangeRoomControls,directPower,roomDeviceSummary} from './house-appearance.js';
+import {clearFloor,dressRooms} from './house-interior.js';
+import {mainDeviceControls} from './device-controls.js';
+import {inLayoutRoom,modelPoint,sourcePoint,placedDevice,roomLighting,directPower,roomDeviceSummary} from './house-appearance.js';
 import {createDeviceModel,disposeRenderer} from './device-models.js';
 export const defaultRooms=[];
-const WALL_HEIGHT=2.15,WALL_THICKNESS=.105,INITIAL_ANGLE=-.72;
+const WALL_HEIGHT=1.34,WALL_THICKNESS=.118,INITIAL_ANGLE=-.42;
 const world=p=>{const[x,z]=modelPoint(p);return new T.Vector3(x,0,z);};
 function center(points){let x=0,z=0,area=0;for(let i=0;i<points.length;i++){const a=points[i],b=points[(i+1)%points.length],cross=a[0]*b[1]-b[0]*a[1];area+=cross;x+=(a[0]+b[0])*cross;z+=(a[1]+b[1])*cross;}return Math.abs(area)>1e-8?[x/(3*area),z/(3*area)]:points[0];}
 // A small room-distance texture gives light strips a soft edge instead of a
@@ -22,7 +24,7 @@ function roomDistance(rings,bounds){
 function floorMaterial(rings){
  const points=rings.flat(),xs=points.map(p=>p.x),ys=points.map(p=>p.y),bounds=[Math.min(...xs),Math.min(...ys),Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys)];
  const distance=roomDistance(rings,bounds),uniforms={fridayBounds:{value:new T.Vector4(...bounds)},fridayDistance:{value:distance},fridayEnergy:{value:new T.Vector4()},fridayAccent:{value:0},fridaySelected:{value:0},fridayTint:{value:new T.Color(0xffcd86)},fridayPoints:{value:Array.from({length:12},()=>new T.Vector4(0,0,1,0))}};
- const material=new T.MeshStandardMaterial({color:0xc9c5bc,roughness:.92});
+ const material=new T.MeshStandardMaterial({color:0xc3a786,roughness:.76});
  material.onBeforeCompile=shader=>{
   Object.assign(shader.uniforms,uniforms);
   shader.vertexShader='varying vec2 fridayPosition;\n'+shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nfridayPosition=position.xy;');
@@ -38,12 +40,24 @@ function floorMaterial(rings){
    }
   `+shader.fragmentShader;
   shader.fragmentShader=shader.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+   // 以模型坐标排板。按屏幕导数淡出远景接缝，避免转动时闪烁。
+   vec2 pl=fridayPosition/vec2(1.54,.205);
+   pl.x+=floor(pl.y)*.381966;
+   vec2 board=floor(pl);
+   float grain=fract(sin(dot(board,vec2(41.3,73.7)))*1752.4);
+   vec2 uv=fract(pl);
+   float seam=min(min(uv.x,1.-uv.x)*1.54,min(uv.y,1.-uv.y)*.205);
+   float width=max(.006,length(fwidth(fridayPosition)));
+   float edge=texture2D(fridayDistance,(fridayPosition-fridayBounds.xy)/fridayBounds.zw).r;
+   float fiber=sin(uv.y*32.+sin(uv.x*7.+grain*5.)+grain*6.);
+   diffuseColor.rgb*= (.87+grain*.20+fiber*.032)*(.58+.42*smoothstep(.0,.26,edge));
+   diffuseColor.rgb*= 1.-.16*(1.-smoothstep(.0,width,seam))*min(1.,.021/width);
    float fridayGlow=fridayLight();
-   diffuseColor.rgb=mix(diffuseColor.rgb,fridayTint,fridayGlow*.90);
+   diffuseColor.rgb=mix(diffuseColor.rgb,fridayTint,fridayGlow*.46);
    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.56,.58,.55),fridaySelected*.12);
-  `).replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\ntotalEmissiveRadiance+=fridayTint*fridayGlow*.28;');
+  `).replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\ntotalEmissiveRadiance+=fridayTint*fridayGlow*.16;');
  };
- material.customProgramCacheKey=()=> 'friday-room-light-v1';
+ material.customProgramCacheKey=()=> 'friday-oak-v2';
  return {material,uniforms,distance};
 }
 // 首帧交给 GPU 后先显示房间按钮，完成前不让浏览器合成尚未就绪的画布。
@@ -94,14 +108,14 @@ export function prepareHouseCanvas(renderer,requestPaint){
  };
 }
 
-export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,onRoom,onDevice,onPlace,onCancelPlace}){
- let alive=true,angle=INITIAL_ANGLE,elevation=.9,zoom=1,down=null,moved=false,placing=null,focusedRoom=selectedRoom,writeBusy=false;
+export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,onRoom,onDevice,send,onPlace,onCancelPlace}){
+ let alive=true,angle=INITIAL_ANGLE,elevation=1.26,zoom=1,down=null,moved=false,placing=null,focusedRoom=selectedRoom,writeBusy=false;
  let frame=0,focusMotion=null,lightMotion=null,width=0,height=0,sceneDevicesKey=null;
  const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
  const scene=new T.Scene(),camera=new T.OrthographicCamera(-10,10,10,-10,.1,100),renderer=new T.WebGLRenderer({antialias:true,alpha:true,powerPreference:'low-power'});
  renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setClearColor(0,0);renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFSoftShadowMap;renderer.outputColorSpace=T.SRGBColorSpace;renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;
  container.append(renderer.domElement);renderer.domElement.tabIndex=0;renderer.domElement.setAttribute('aria-label','家庭空间。方向键旋转，加减键缩放。定位设备时，方向键移动位置，回车保存，Esc 取消。');
- scene.add(new T.HemisphereLight(0xffffff,0x9f9b91,2.2));const sun=new T.DirectionalLight(0xffffff,2.8);sun.position.set(-5,18,6);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);Object.assign(sun.shadow.camera,{left:-18,right:18,top:18,bottom:-18});sun.shadow.bias=-.001;scene.add(sun);
+ scene.add(new T.HemisphereLight(0xfff9ee,0xa69174,1.44));const sun=new T.DirectionalLight(0xfff4e7,2.05);sun.position.set(-7,15,8);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);Object.assign(sun.shadow.camera,{left:-18,right:18,top:18,bottom:-18});sun.shadow.bias=-.0003;sun.shadow.normalBias=.012;sun.shadow.radius=3;scene.add(sun);
  // 灯光着色和相机缩放不改变投影。只在遮挡物变化时更新深度图。
  sun.shadow.autoUpdate=false;
  sun.shadow.needsUpdate=true;
@@ -109,41 +123,53 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  function box(parent,w,height,d,x,y,z,color){const mesh=new T.Mesh(new T.BoxGeometry(w,height,d),new T.MeshStandardMaterial({color,roughness:.85}));mesh.position.set(x,y,z);mesh.castShadow=true;mesh.receiveShadow=true;parent.add(mesh);return mesh;}
  function label(text,p,y,kind,action,roomId=null){
   const isRoom=kind==='room-label',n=document.createElement(isRoom?'div':'button');n.className='model-label '+kind;
-  let wire=null;
+  let wire=null,dot=null;
   if(isRoom){
    n.classList.add('model-room-anchor');
    const title=document.createElement('button');title.type='button';title.className='model-room-name';title.onclick=action;
    const name=document.createElement('strong');name.textContent=text;
    const summary=document.createElement('span');summary.className='model-room-summary';
    const chevron=document.createElement('span');chevron.className='icon icon-chevron-right';chevron.setAttribute('aria-hidden','true');title.append(name,summary,chevron);
-   n.append(title);n.dataset.room=text;
+   const pad=document.createElement('div');pad.className='room-actions';
+   n.append(title,pad);n.dataset.room=text;
+   dot=document.createElement('span');dot.className='room-pin';dot.setAttribute('aria-hidden','true');
+   n.addEventListener('pointerenter',()=>dot.classList.add('highlight'));
+   n.addEventListener('pointerleave',()=>dot.classList.remove('highlight'));
+   container.append(dot);
    wire=document.createElementNS('http://www.w3.org/2000/svg','line');links.append(wire);
   }else{n.type='button';n.textContent=text;n.onclick=action;}
-  container.append(n);labels.push({node:n,room:roomId,wire,point:new T.Vector3(p.x,y,p.z)});return n;
+  container.append(n);labels.push({node:n,room:roomId,wire,dot,point:new T.Vector3(p.x,y,p.z)});return n;
  }
  const links=document.createElementNS('http://www.w3.org/2000/svg','svg');links.classList.add('model-room-links');links.setAttribute('aria-hidden','true');container.append(links);
- const all=[];
+ const all=[],areas=[];
  for(const room of rooms){
   const pieces=[{polygon:room.polygon,holes:room.holes||[]},...(room.parts||[])],roomFloors=[],points=[];
   for(const piece of pieces){
    const pts=piece.polygon.map(world);all.push(...pts);points.push(...pts);const rings=[piece.polygon,...(piece.holes||[])].map(r=>r.map(p=>{const w=world(p);return new T.Vector2(w.x,-w.z);})),shape=new T.Shape(rings[0]);
    for(const hole of rings.slice(1))shape.holes.push(new T.Path(hole));const visual=floorMaterial(rings);
+   if(piece===pieces[0])areas.push({name:room.name,area:clearFloor(rings)});
    const floor=new T.Mesh(new T.ShapeGeometry(shape),visual.material);floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;floor.userData.room=room;group.add(floor);floors.push(floor);roomFloors.push({...visual,mesh:floor});interactive.push(floor);
-   // Full-height display walls fade on the camera-facing side.
+   // 按真实外轮廓和孔洞挤出楼板。近侧墙体保留剖面，远侧墙体接受日照。
+   const slab=new T.Mesh(new T.ExtrudeGeometry(shape,{depth:.22,steps:1,bevelEnabled:false}),new T.MeshStandardMaterial({color:0x938372,roughness:.84}));
+   slab.rotation.x=-Math.PI/2;slab.position.y=-.23;slab.castShadow=true;slab.receiveShadow=true;group.add(slab);
    for(const ring of [piece.polygon,...(piece.holes||[])]){
     const edge=ring.map(world),signedArea=edge.reduce((sum,a,i)=>{const b=edge[(i+1)%edge.length];return sum+a.x*b.z-b.x*a.z;},0);
     for(let i=0;i<edge.length;i++){
      const a=edge[i],b=edge[(i+1)%edge.length],length=a.distanceTo(b);
      const wall=box(group,length+WALL_THICKNESS/2,WALL_HEIGHT,WALL_THICKNESS,(a.x+b.x)/2,WALL_HEIGHT/2,(a.z+b.z)/2,0xf1eee5);
-     wall.rotation.y=-Math.atan2(b.z-a.z,b.x-a.x);wall.material.transparent=true;
+     wall.rotation.y=-Math.atan2(b.z-a.z,b.x-a.x);
+     const sill=box(group,length+.045,.084,WALL_THICKNESS+.024,wall.position.x,.043,wall.position.z,0xb7a68e);
+     sill.rotation.y=wall.rotation.y;
      const outward=new T.Vector3(b.z-a.z,0,a.x-b.x).normalize().multiplyScalar(signedArea>0?1:-1);
      walls.push({mesh:wall,outward,room:room.name});
     }
    }
   }
-  const c=world(center(room.polygon)),bounds=new T.Box3().setFromPoints(points),size=bounds.getSize(new T.Vector3()),node=label(room.name,c,.08,'room-label',()=>onRoom(room.name,room.id),room.id);
-  roomInfo.set(room.id,{room,center:c,size,floors:roomFloors,label:node});
+  const {area}=areas.at(-1);
+  const c=area?new T.Vector3(area.x,0,area.z):world(center(room.polygon)),bounds=new T.Box3().setFromPoints(points),size=bounds.getSize(new T.Vector3()),node=label(room.name,c,.08,'room-label',()=>onRoom(room.name,room.id),room.id);
+  roomInfo.set(room.id,{room,center:c,size,floors:roomFloors,label:node,pin:labels.at(-1).dot});
  }
+ const interior=dressRooms(areas);group.add(interior);
  function fixture(d,p){
   const node=new T.Group(),kind=d.presentation?.fixture;node.position.set(p.x,0,p.z);group.add(node);
   const deviceModel=createDeviceModel(d);node.add(deviceModel.group);
@@ -156,8 +182,17 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   return {id:d.id,node,caption,deviceModel};
  }
  for(const placement of placements){const d=placedDevice(devices,placement.id);if(d)markers.push(fixture(d,world(placement.position)));}
- const bounds=new T.Box3().setFromPoints(all),fullTarget=bounds.getCenter(new T.Vector3()),extent=bounds.getSize(new T.Vector3());let target=fullTarget.clone(),viewSize=Math.max(extent.z*1.36,extent.x*1.1,13.5),fullSize=viewSize;
- const ground=new T.Mesh(new T.PlaneGeometry(150,150),new T.ShadowMaterial({opacity:.07}));ground.rotation.x=-Math.PI/2;ground.position.y=-.01;ground.receiveShadow=true;scene.add(ground);
+ const bounds=new T.Box3().setFromPoints(all),fullTarget=bounds.getCenter(new T.Vector3()),extent=bounds.getSize(new T.Vector3());let target=fullTarget.clone(),viewSize=1,fullSize=1;
+ function fitHome(aspect){
+  let x=0,z=0;
+  for(const p of all){
+   const dx=p.x-fullTarget.x,dz=p.z-fullTarget.z;
+   x=Math.max(x,Math.abs(dx*Math.cos(angle)-dz*Math.sin(angle)));
+   z=Math.max(z,Math.abs(dx*Math.sin(angle)+dz*Math.cos(angle)));
+  }
+  return Math.max((x*2+.75)/aspect,(z*2*elevation+WALL_HEIGHT*1.65)/Math.hypot(1,elevation))*1.08;
+ }
+ const ground=new T.Mesh(new T.PlaneGeometry(150,150),new T.ShadowMaterial({opacity:.23}));ground.rotation.x=-Math.PI/2;ground.position.y=-.245;ground.receiveShadow=true;scene.add(ground);
  const firstFrame=prepareHouseCanvas(renderer,restored=>{
   if(restored)sun.shadow.needsUpdate=true;
   requestPaint();
@@ -185,13 +220,21 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   paint();
   if(focusMotion||lightMotion)requestPaint();
  }
- function paint(){const w=container.clientWidth,h=container.clientHeight;if(!w||!h)return;const aspect=w/h,half=viewSize/zoom/2;camera.left=-half*aspect;camera.right=half*aspect;camera.top=half;camera.bottom=-half;camera.position.set(target.x+Math.sin(angle)*24,elevation*24,target.z+Math.cos(angle)*24);camera.lookAt(target);camera.updateProjectionMatrix();
+ function paint(){
+  const w=container.clientWidth,wide=w>=780;
+  if(!w||!container.clientHeight)return;
+  const h=wide?container.clientHeight:Math.min(478,Math.round(w*.84)+50),aspect=w/h;
+  container.classList.toggle('stacked-model',!wide);
+  container.style.setProperty('--map-height',h+'px');
+  fullSize=fitHome(wide?(w-400)/h:aspect);
+  if(!focusedRoom&&!focusMotion)viewSize=fullSize;
+  const half=viewSize/zoom/2;camera.left=-half*aspect;camera.right=half*aspect;camera.top=half;camera.bottom=-half;camera.position.set(target.x+Math.sin(angle)*24,elevation*24,target.z+Math.cos(angle)*24);camera.lookAt(target);camera.updateProjectionMatrix();
   const facing=new T.Vector3(Math.sin(angle),0,Math.cos(angle));
   for(const {mesh,outward} of walls){
    const near=T.MathUtils.clamp((outward.dot(facing)+.1)/.7,0,1);
-   mesh.material.opacity=1-.87*near;
-   if(mesh.castShadow!==(near<.5))sun.shadow.needsUpdate=true;
-   mesh.castShadow=mesh.material.depthWrite=near<.5;
+   const cut=1-.90*near;
+   if(mesh.scale.y!==cut)sun.shadow.needsUpdate=true;
+   mesh.scale.y=cut;mesh.position.y=WALL_HEIGHT*cut/2;
   }
   if(firstFrame.pending())camera.updateMatrixWorld();
   else{
@@ -200,16 +243,102 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
    firstFrame.submitted();
   }
   const roomLabels=[];
-  labels.forEach(({node,point,room,wire})=>{
+  labels.forEach(({node,point,room,wire,dot})=>{
    const p=point.clone().project(camera),x=(p.x*.5+.5)*w,y=(-p.y*.5+.5)*h;
    const hidden=p.z>1||p.x<-1.2||p.x>1.2||p.y<-1.2||p.y>1.2||Boolean(room&&roomInfo.has(focusedRoom)&&focusedRoom!==room);
-   if(node.hidden!==hidden){node.hidden=hidden;if(wire)wire.style.display=hidden?'none':'';}
-   if(!hidden&&room)roomLabels.push({node,wire,anchorX:x,anchorY:y});
+   if(node.hidden!==hidden){node.hidden=hidden;if(dot)dot.hidden=hidden;if(wire)wire.style.display=hidden?'none':'';}
+   if(!hidden&&room)roomLabels.push({node,wire,dot,anchorX:x,anchorY:y});
    else if(!hidden){node.style.left=x+'px';node.style.top=y+'px';}
   });
   const projected=roomLabels.map(p=>({...p,w:p.node.offsetWidth||132,h:p.node.offsetHeight||64}));
-  for(const p of arrangeRoomControls(projected,w,h,w<600?64:70)){p.node.style.left=p.x+'px';p.node.style.top=p.y+'px';p.wire.setAttribute('x1',p.anchorX);p.wire.setAttribute('y1',p.anchorY);p.wire.setAttribute('x2',p.x);p.wire.setAttribute('y2',p.y);}
+  // 先按投影左右分组，再按高度排版。引线始终连到对应区域。
+  const sceneBox=container.parentElement;
+  const sorted=projected.slice().sort((a,b)=>a.anchorX-b.anchorX);
+  const mid=Math.ceil(sorted.length/2);
+  const sides=[sorted.slice(0,mid),sorted.slice(mid)];
+  const arranged=[];
+  if(wide){
+   const heights=sides.map(side=>side.reduce((sum,p)=>sum+p.h+10,0));
+   sceneBox.style.minHeight=(100+Math.max(...heights))+'px';
+   for(const [index,side] of sides.entries()){
+    const gap=Math.max(10,(h-heights[index]-100)/(side.length+1)+10);
+    let y=44+gap;
+    for(const p of side.sort((a,b)=>a.anchorY-b.anchorY)){
+     const edge=20+p.w/2;
+     arranged.push({...p,x:index?w-edge:edge,y:y+p.h/2});y+=p.h+gap;
+    }
+   }
+  }else{
+   // 小屏将操作排在模型下方。按户型导入顺序排版，旋转时手指下的按钮不换房间。
+   const columns=w>=550?3:w>=340?2:1;
+   const cell=(w-16)/columns;
+   let y=h;
+   for(let i=0;i<projected.length;i+=columns){
+    const row=projected.slice(i,i+columns);
+    row.forEach((p,j)=>arranged.push({...p,x:8+(j+.5)*cell,y:y+p.h/2}));
+    y+=Math.max(...row.map(p=>p.h))+8;
+   }
+   sceneBox.style.minHeight=(y+12)+'px';
+  }
+  for(const p of arranged){
+   p.node.style.left=p.x+'px';p.node.style.top=p.y+'px';
+   p.wire.setAttribute('x1',p.anchorX);p.wire.setAttribute('y1',p.anchorY);
+   p.wire.setAttribute('x2',p.x+(wide?Math.sign(p.anchorX-p.x)*p.w/2:0));p.wire.setAttribute('y2',p.y);
+   p.dot.style.left=p.anchorX+'px';p.dot.style.top=p.anchorY+'px';
+  }
 
+ }
+ // 房间坐标来自导入。没有安装点的设备只绑定到所属房间。
+ function shortcuts(info,next){
+  const pad=info.label.querySelector('.room-actions');
+  const items=next.filter(d=>inLayoutRoom(d,info.room)&&d.controls?.length&&d.kind!=='camera'
+   &&!(directPower(d)&&markers.some(m=>m.id===d.id)));
+  const key=JSON.stringify(items.map(d=>[d.id,d.name,d.kind,d.controls]));
+  if(key===info.actionsKey)return;
+  info.actionsKey=key;
+  const selected=pad.contains(document.activeElement)?document.activeElement.dataset.controlKey:null;
+  const lights=items.filter(d=>d.kind==='light'&&directPower(d));
+  const main=lights.length===1?lights:lights.filter(d=>directPower(d).presentation?.lighting_role==='main');
+  info.pin.replaceChildren();
+  info.pin.setAttribute('aria-hidden',String(main.length!==1));
+  if(main.length===1){
+   const d=main[0],c=directPower(d);
+   const power=mainDeviceControls(d,{send,compact:true,busy:writeBusy}).querySelector('.device-power-button');
+   if(power){
+    power.querySelector('.icon').className='icon icon-bulb';
+    power.dataset.quickControl=c.id;power.dataset.offline=String(c.available===false);
+    power.title=power.getAttribute('aria-label');
+    info.pin.append(power);
+   }
+  }
+  pad.replaceChildren();
+  for(const d of items){
+   const actions=mainDeviceControls(d,{send,compact:true,busy:writeBusy,details:()=>onDevice(d)});
+   const buttons=actions.querySelectorAll('button');
+   if(!buttons.length)continue;
+   const group=document.createElement('div');group.className='room-device';
+   group.setAttribute('role','group');group.setAttribute('aria-label',d.name);
+   const name=document.createElement('span');
+   name.textContent=d.name.startsWith(info.room.name)&&d.name!==info.room.name?d.name.slice(info.room.name.length):d.name;
+   name.className='room-device-name';name.title=d.name;
+   for(const b of buttons){
+    const control=d.controls.find(c=>b.dataset.controlKey.slice(b.dataset.controlKey.indexOf(':')+1)===c.id);
+    b.dataset.quickControl=control?.id||d.id;
+    b.dataset.offline=String(control?.available===false);
+    b.title=b.getAttribute('aria-label');
+    if(b.classList.contains('device-power-button')){
+     const icon=b.querySelector('.icon');
+     const kind={light:'bulb',climate:'ceiling-vent',switch:'plug',fan:'fan'}[d.kind];
+     if(kind)icon.className='icon icon-'+kind;
+     const tag=name.cloneNode(true);
+     if(d.controls.length>1&&control?.name)tag.textContent=control.name;
+     tag.title=b.title;b.append(tag);
+    }
+   }
+   if(d.kind==='cover')group.append(name);
+   group.append(...buttons);pad.append(group);
+  }
+  if(selected)Array.from(pad.querySelectorAll('button')).find(b=>b.dataset.controlKey===selected)?.focus({preventScroll:true});
  }
  function lighting(next,animated=true){
   const key=JSON.stringify(next.map(d=>[d.id,d.name,d.room,d.room_id,d.kind,d.available,d.presentation,d.bindings,d.controls]));
@@ -219,7 +348,8 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   for(const info of roomInfo.values()){
    const state=roomLighting(next,info.room),energy=new T.Vector4(state.main,state.strip,state.downlight,state.spotlight),tint=new T.Color(0xffc56e).lerp(new T.Color(0xe7efff),T.MathUtils.clamp((state.kelvin-2700)/4300,0,1));
    info.label.classList.toggle('lit',state.lights.length>0);
-   const summary=roomDeviceSummary(next,info.room);info.label.querySelector('.model-room-summary').textContent=summary.text;
+   shortcuts(info,next);
+   const summary=roomDeviceSummary(next,info.room);info.label.querySelector('.model-room-summary').textContent=summary.on?summary.on+' 开启':'';
    info.label.querySelector('.model-room-name').setAttribute('aria-label','查看'+info.room.name+'设备，'+summary.label);
    info.label.dataset.hasOffline=String(summary.unavailable>0);
    for(const f of info.floors){
@@ -230,6 +360,8 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   }
   for(const {id,caption,node,deviceModel} of markers){
    const d=next.find(item=>item.id===id);
+   node.visible=Boolean(d);
+   caption.inert=!d;caption.style.visibility=d?'':'hidden';
    if(!d)continue;
    if(deviceModel.update(d))sun.shadow.needsUpdate=true;
    node.userData.device=d;
@@ -295,5 +427,5 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name,hit.object.userData.room.id);});
  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();focusMotion=null;zoom=T.MathUtils.clamp(zoom-e.deltaY*.001,.7,2);requestPaint();},{passive:false});
  const observer=new ResizeObserver(()=>{if(container.clientWidth!==width||container.clientHeight!==height)requestPaint();});observer.observe(container);focus(selectedRoom,false);lighting(devices,false);
- return{focus,updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=.9;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
+ return{focus,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
 }

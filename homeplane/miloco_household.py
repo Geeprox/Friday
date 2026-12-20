@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -525,7 +526,17 @@ class Writer:
         if self.adapter.scope != self.target.scope:
             raise MilocoError("miloco_scope_changed")
         iids = self.read_iids()
+        display = getattr(self.adapter, "display", None)
+        if display:
+            fence = display.binding, display.epoch
+            device = display.devices.get(self.target.did)
+        started = time.monotonic()
         rows = await self.adapter.service.read(self.target.did, iids, home_id=self.target.home_id)
+        if self.adapter.scope != self.target.scope:
+            raise MilocoError("miloco_scope_changed")
+        if (display and device and display.binding and fence == (display.binding, display.epoch)
+                and display.binding[0] == self.target.scope and display.devices.get(self.target.did) is device):
+            display.accept(device, rows, started, time.monotonic())
         raw = {r["iid"]: r["value"] for r in rows if type(r.get("code")) is int and r["code"] == 0}
         actual = {}
         if self.target.kind == "cover":

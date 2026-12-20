@@ -88,6 +88,10 @@ class Household(Upstream):
                      "home_name": "SIMULATED", "model": "sample." + r["kind"]} for r in self.rows]
         elif route == "user_info":
             data = {"uid": self.uid}
+        elif route == "friday/device/status":
+            assert req.method == "GET" and req.url.params["home_id"] == self.home
+            assert req.url.params["scope"] == self.adapter.scope
+            data = self.status(req.url.params["did"], req.url.params["iid"].split(","))
         elif route == "friday/device/status-batch":
             assert req.method == "POST" and req.url.params["home_id"] == self.home
             if self.calls and self.fault.get("readback") == "unavailable":

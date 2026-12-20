@@ -55,6 +55,11 @@ class HomeCore:
             scope, rooms=request.rooms, entities=request.entities, capabilities=request.capabilities,
             measurements=self.measurements, question_source=question_source,
         )
+        snapshot, _ = await self.selected_inputs(adapter, selection)
+        return snapshot
+
+    async def selected_inputs(self, adapter, selection):
+        """共用目录与测量校验，只把局部控制表交还给本次调用。"""
         try:
             snapshot, controls = await adapter.query_snapshot(selection)
         finally:
@@ -72,8 +77,8 @@ class HomeCore:
                 snapshot = self.measurements.apply(adapter, snapshot, selected_sources=set(selection.sources))
         self.store.append_events(snapshot.events)
         if self.actions:
-            return self.actions.decorate(snapshot, controls=controls, grants=adapter.service.authorized_operations())
-        return snapshot
+            snapshot = self.actions.decorate(snapshot, controls=controls, grants=adapter.service.authorized_operations())
+        return snapshot, controls
 
     async def miloco_registry(self, adapter):
         try:

@@ -28,7 +28,7 @@ from .event_provenance import SourceContextProvider, entity_binding, source_dige
 from .miloco_device_changes import event_specifications, gap_reason
 from .miloco_household import observation, targets_for_device
 from .miloco_protocol import MilocoError, miloco_digest
-from .miloco_query import MilocoQuestionSource, MilocoQuerySelection
+from .miloco_query import ManualControlSelection, MilocoQuestionSource, MilocoQuerySelection, RuleSelection
 from .quality import resolve
 
 
@@ -186,7 +186,7 @@ class MilocoHome(SourceContextProvider):
         self._snapshots = SharedReads()
         self._sampling = asyncio.Lock()
         self._membership = 0
-        self._changed_routes = None
+        self._active_reads = {}
         self._boot = str(uuid4())
         self.connection_id = None
         self._property_stream = False
@@ -217,8 +217,14 @@ class MilocoHome(SourceContextProvider):
                 "rejected_events": self._rejected_events.copy(),
                 "diagnostic_journal_available": self._journal_ready, "gap_reason": self._last_gap}
 
+    def catalog_current(self):
+        # 核对授权只依赖当前家庭目录，首次操作不必等待整屋遥测完成。
+        return (bool(self.scope) and self._registry is not None
+                and self.scope == getattr(self.service, "_scope", self.scope)
+                and self.url == self.service.settings.miloco_origin)
+
     def grants(self):
-        if self._last is None or self.url != self.service.settings.miloco_origin:
+        if not self.catalog_current():
             return set()
         return self.service.authorized_operations()
 
@@ -244,6 +250,8 @@ class MilocoHome(SourceContextProvider):
     def _disconnect_stream(self):
         if self.connection_id is not None:
             self.query_generation += 1
+            if hasattr(self.service, "invalidate_stream"):
+                self.service.invalidate_stream()
         for did, device in self._event_devices.items():
             for iid in device["spec"]:
                 entity = self._functions.pop(_identity(self.scope, did) + ":" + iid, None)
@@ -446,8 +454,9 @@ class MilocoHome(SourceContextProvider):
             self._record_device_event(frame)
             return
         if kind == "availability":
-            if self._changed_routes is not None and frame.get("did") in self._event_members:
-                self._changed_routes.add(frame["did"])
+            if frame.get("did") in self._event_members:
+                for routes in self._active_reads.values():
+                    routes.add(frame["did"])
             self.display.availability(frame.get("did"), frame.get("online") is True)
             if frame.get("online") is not True:
                 self._reports = {key: val for key, val in self._reports.items() if key[0] != frame.get("did")}
@@ -522,6 +531,8 @@ class MilocoHome(SourceContextProvider):
                                 # 打开事件流只需核对当前成员与规格，由具体查询决定采样范围。
                                 await self.query_snapshot(MilocoQuerySelection())
                             except (ValueError, OSError, httpx.HTTPError):
+                                if hasattr(self.service, "invalidate_stream"):
+                                    self.service.invalidate_stream()
                                 continue
                         async with self._lock:
                             self._receive(frame)
@@ -560,7 +571,9 @@ class MilocoHome(SourceContextProvider):
 
     async def _refresh(self, selection=None, *, display=False, warm=False, reuse=False):
         # 目录请求与提交按序执行。已建联家庭等待目录时，允许通过原会话校验的事件先入账。
-        async with self._sampling if not display else nullcontext(), AsyncExitStack() as state:
+        # 手动控制不在整屋诊断的慢读队列里等候。目录变更和设备掉线仍分别使每个读者失效。
+        independent = display or isinstance(selection, (ManualControlSelection, RuleSelection))
+        async with nullcontext() if independent else self._sampling, AsyncExitStack() as state:
             with slow_stage("miloco.catalog.wait"):
                 await state.enter_async_context(self._catalog_gate)
             streaming = self.connection_id is not None and self._registry is not None and bool(self.scope)
@@ -702,7 +715,7 @@ class MilocoHome(SourceContextProvider):
                     if not registry_changed and self.scope == realm:
                         # 目录尚未建立或正在换源时不能让出状态锁。
                         fence = self._membership, self.display.epoch
-                        self._changed_routes = changed_routes
+                        self._active_reads[id(changed_routes)] = changed_routes
                         await state.aclose()
                     # 读者退出时会核对凭据和授权，因此在退出前必须先收回状态锁。
                     async with AsyncExitStack() as validation:
@@ -718,7 +731,7 @@ class MilocoHome(SourceContextProvider):
                                     await state.enter_async_context(self._catalog_gate)
                                     await state.enter_async_context(self._lock)
                                 finally:
-                                    self._changed_routes = None
+                                    del self._active_reads[id(changed_routes)]
                         if self._closed or fence is not None and fence != (self._membership, self.display.epoch):
                             raise MilocoError("miloco_scope_changed")
 
@@ -733,7 +746,7 @@ class MilocoHome(SourceContextProvider):
                         reports = self._reports if selection is None or did in requested else {}
                         # 采样期间出现冲突通知，旧读数不得撤回通知或成为控制依据。
                         rows = [r for r in rows if not _superseded(did, r, reports, previous)]
-                        if selection is None and self.display.binding:
+                        if (selection is None or isinstance(selection, ManualControlSelection)) and self.display.binding:
                             self.display.accept(device, rows, started, received)
                         results.append(_project_device(realm, device, rows, reports, wall,
                                                        calibration, self._extra_event_specs(device)))

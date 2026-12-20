@@ -83,6 +83,7 @@ def event_specifications(frame):
 
 async def _frames(service, catalog):
     origin, scope, home = service.settings.miloco_origin, catalog["scope"], catalog["home_id"]
+    generation = getattr(service, "stream_generation", 0)
     timeout = httpx.Timeout(15.0, read=40.0)
     stream_id, seq, previous = None, 0, None
     raw_events = {}
@@ -106,7 +107,8 @@ async def _frames(service, catalog):
             service.property_channel = ((origin, scope)
                                         if response.headers.get("X-Friday-Property-Reads") == "1" else None)
             async for line in response.aiter_lines():
-                if service._scope != scope or service.settings.miloco_origin != origin:
+                if (getattr(service, "stream_generation", 0) != generation or service._scope != scope
+                        or service.settings.miloco_origin != origin):
                     raise MilocoError("scope_changed")
                 if not line.startswith("data: "):
                     continue

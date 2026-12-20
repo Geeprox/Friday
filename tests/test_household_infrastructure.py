@@ -253,3 +253,28 @@ async def test_reconcile_reads_current_port_once_per_request_and_rechecks_new_fi
     finally:
         worker.process = None
         await worker.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_identity_store_reuses_only_the_same_private_database(tmp_path, monkeypatch):
+    from homeplane.embodied import service as module
+
+    monkeypatch.setattr(module, "PRIVATE", tmp_path)
+    worker = module.EmbodiedService()
+    try:
+        await worker.sync_people([])
+        original = worker._people_db
+        await worker.sync_people([])
+        assert worker._people_db is original
+        replacement = tmp_path / "replacement.sqlite"
+        IdentityStore(replacement).close()
+        replacement.replace(tmp_path / "identities.sqlite")
+        await worker.sync_people([])
+        assert worker._people_db is not original
+        (tmp_path / "identities.sqlite").chmod(0o644)
+        with pytest.raises(ValueError):
+            await worker.sync_people([])
+        assert worker._people_db is None
+    finally:
+        worker._close_people()
+        await worker.client.aclose()

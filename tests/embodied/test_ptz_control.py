@@ -105,15 +105,14 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PreviewRestoreTests(unittest.IsolatedAsyncioTestCase):
-    async def test_closed_preview_is_temporarily_opened_and_restored(self):
+    async def test_legacy_preview_permission_cannot_open_a_closed_camera(self):
         with tempfile.TemporaryDirectory() as temp:
             camera = FakeCamera()
             camera.values["camera_power"] = False
             lease = CameraLease(camera, Path(temp) / "lease.json", open_privacy=True)
-            await lease.acquire()
-            self.assertTrue(camera.values["camera_power"])
-            await lease.release()
-            self.assertFalse(camera.values["camera_power"])
+            with self.assertRaisesRegex(RuntimeError, 'privacy_shutter_closed'):
+                await lease.acquire()
+            self.assertEqual(camera.writes, [])
 
     async def test_manual_close_during_session_is_preserved(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -127,9 +126,11 @@ class PreviewRestoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovery_does_not_undo_a_newer_explicit_open(self):
         with tempfile.TemporaryDirectory() as temp:
-            camera=FakeCamera();camera.values['camera_power']=False
-            lease=CameraLease(camera,Path(temp)/'lease.json',open_privacy=True)
+            camera=FakeCamera()
+            lease=CameraLease(camera,Path(temp)/'lease.json')
             await lease.acquire()
+            # 模拟旧版临时开启后留下的租约。
+            lease.snapshot['before']['camera_power']=False
             (Path(temp)/'power-intent.json').write_text(json.dumps(dict(enabled=True,at=lease.snapshot['acquired_at']+1)))
             self.assertTrue(await lease.release())
             self.assertTrue(camera.values['camera_power'])

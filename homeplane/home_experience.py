@@ -622,7 +622,23 @@ class HomeExperience:
                 for control in controls:
                     if not available or control['value'] is None:
                         control.update(available=False, pending=True)
+            online = None
+            if native_did and scope:
+                online = False if 'miloco_device_offline' in device.limitations else (
+                    None if 'miloco_device_availability_unknown' in device.limitations else True)
+            fallback = {}
+            if re.fullmatch(r'(?:[a-z0-9]+[._-]){2,}[a-z0-9]+|[0-9a-f]{10,}', name or '', re.I):
+                fallback['source_name'] = name
+                kind_name = {'light':'灯光','switch':'开关','sensor':'传感器','binary_sensor':'传感器',
+                             'cover':'窗帘','climate':'空调','trigger':'按键','media_player':'影音设备'}.get(kind)
+                label = next((r['name'] for r in readings if re.fullmatch(r'[一-龥]{2,9}', r['name'])
+                              and r['name'] not in {'电量','电池','开关','状态','设备名称'}), None)
+                name = (label + '传感器' if label and kind_name=='传感器' else kind_name or '未命名设备')
+                for control in controls:
+                    if control['name'] == fallback['source_name']:
+                        control['name'] = name
             devices.append(dict(id=device.id,name=name,room=room_name(device.room),kind=kind,controls=controls,
+                online=online,**fallback,
                 readings=readings,triggers=triggers,available=available,bindings=[b.model_dump(mode='json')for b in device.bindings]))
             if projection:
                 projection.card = cards[device.id] = _DisplayCard(

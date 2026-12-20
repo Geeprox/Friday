@@ -876,7 +876,7 @@ class DesktopService:
                     return
                 await self.inner(scope,receive,send)
                 return
-            policy=self.inner.state.core.actions.policy_report() if self.inner else {}
+            policy=self.inner.state.core.actions.policy_report() if self.inner and scope['method']=='POST' else {}
             if scope['method']=='POST' and self.inner is not None and (
                 policy.get('enabled') and (path.startswith('/api/home-flow/') or path in {'/api/actions/execute','/api/actions/reconcile'})
                 or policy.get('configured') and path in {'/api/settings/actions/pause','/api/settings/actions/resume'}
