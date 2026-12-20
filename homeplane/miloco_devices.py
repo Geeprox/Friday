@@ -13,7 +13,7 @@ from urllib.parse import quote
 import httpx
 from pydantic_core import to_json
 
-from .miloco_protocol import MilocoError, index_rows, miloco_digest, service_token, valid_miot_value
+from .miloco_protocol import MilocoError, device_control_revision, index_rows, miloco_digest, service_token, valid_miot_value
 from .miloco_scope import active_home
 from .settings import SettingsService
 from .runtime_log import observe, slow_stage, stage_span
@@ -681,10 +681,8 @@ class MilocoDevices:
                 raise MilocoError("miloco_scope_changed")
             if any(self._writable(did, iid, scope)["revision"] != revision for iid, revision in revisions.items()):
                 raise MilocoError("miloco_capability_changed")
-            if expected_device_spec is not None:
-                spec = self._devices[did]["spec"]
-                if miloco_digest(sorted((iid,p["revision"]) for iid,p in spec.items())) != expected_device_spec:
-                    raise MilocoError("miloco_capability_changed")
+            if expected_device_spec is not None and device_control_revision(self._devices[did]) != expected_device_spec:
+                raise MilocoError("miloco_capability_changed")
             if expected_revisions is not None and revisions != expected_revisions:
                 raise MilocoError("miloco_capability_changed")
             if dispatch_guard is not None and dispatch_guard() is not True:

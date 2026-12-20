@@ -124,13 +124,25 @@ async def cover_status(camera_id):
     return {"status": value["status"], "position": position}
 
 
-async def command(device, action, event_id, target=None, camera_id=None, gesture=None, *, input_revision=None):
+async def command(device, action, event_id, target=None, camera_id=None, gesture=None, *,
+                  input_revision=None, observed_mono=None, voice_revision=None, capture_source=None):
+    from .camera_interaction import input_windows
+    from .camera_provenance import camera_source_context
+
     selected = camera(camera_id)
     config = configuration()
     payload = dict(device=device, action=action, event_id=event_id, room=selected["room"],
                    target=target, gesture=gesture)
-    if input_revision is not None:
-        payload["camera_input"] = dict(camera=selected["id"], revision=input_revision)
+    observed = gesture["observed_mono"] if gesture else observed_mono
+    context = camera_source_context(selected)
+    if (input_revision is None or observed is None or not context
+            or capture_source is not None and context != capture_source):
+        return dict(status="rejected", code="stale_interaction", write_attempted=False)
+    token = input_windows.claim(selected["id"], observed, context, selected["room"])
+    if not token:
+        return dict(status="rejected", code="stale_interaction", write_attempted=False)
+    payload["camera_input"] = dict(camera=selected["id"], revision=input_revision, source_context=context,
+                                   window=token, observed_mono=observed, voice_revision=voice_revision)
     async with httpx.AsyncClient(trust_env=False, timeout=35, follow_redirects=False) as client:
         response = await client.post(
             config["main_origin"] + "/api/embodied/command",

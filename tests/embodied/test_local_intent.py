@@ -13,11 +13,15 @@ class LocalIntentTests(unittest.TestCase):
             ("请把客厅的梦幻帘拉开一下", "open"),
             ("客厅梦幻帘关上吧", "close"),
             ("关窗帘", "close"),
+            ("打开主卧窗帘", "open"),
             ("帮我把窗帘打开", "open"),
         ]:
             p = household_plan(text, True)
             self.assertIsNotNone(p, text)
             self.assertEqual(p["action"], action, text)
+            if "客厅" in text or "主卧" in text:
+                self.assertEqual(p["route"], "home")
+                self.assertIn("客厅" if "客厅" in text else "主卧", p["device"])
             parse_plan(json.dumps(p))
 
     def test_no_attention_and_no_wake_never_admits(self):
@@ -46,7 +50,6 @@ class LocalIntentTests(unittest.TestCase):
             "客厅灯打开",
             "帮我查一下今天股市怎么样",
             "把客厅拖鞭炸开",
-            "打开主卧窗帘",
         ]:
             self.assertIsNone(household_plan(text, True), text)
 
@@ -66,9 +69,13 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
         h.attention.latest = {3: {}}
         h.command = AsyncMock(return_value={"acknowledged": True})
         h.speaker.say = AsyncMock()
-        await h.transcribe(b"1234", 3, time.monotonic(), True)
+        from unittest.mock import patch
+        with patch("homeplane.embodied.home_service.bridge.command", new_callable=AsyncMock) as send:
+            send.return_value = {"acknowledged": True}
+            await h.transcribe(b"1234", 3, time.monotonic(), True)
         self.assertEqual([c.args[0] for c in h.request.call_args_list], ["transcribe"])
-        self.assertEqual(h.command.call_args.args[0], "open")
+        h.command.assert_not_awaited()
+        self.assertEqual(send.await_args.args[:2], ("客厅窗帘", "open"))
         self.assertEqual(h.state["intent_provider"], "local_rules")
 
     async def test_complex_query_is_delegated_and_no_wake_blocks_both_paths(self):

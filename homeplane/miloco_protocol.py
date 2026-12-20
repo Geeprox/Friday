@@ -36,6 +36,14 @@ def miloco_digest(values):
                                      ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
+def device_control_revision(device):
+    """同一个设备可能被改名或调到其他房间。发送前也要核对使用者选中的位置。"""
+    return miloco_digest([
+        device.get("name"), device.get("room_id"), device.get("room"), device.get("online"),
+        sorted((iid, prop.get("revision")) for iid, prop in device["spec"].items()),
+    ])
+
+
 def index_rows(rows, key):
     if not isinstance(rows, list):
         raise MilocoError("miloco_invalid_response")

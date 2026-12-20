@@ -79,6 +79,18 @@ async def speak(voice):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("utterance", [
+    "把餐厅窗帘处理一下", "把书房玄关灯处理一下", "把玄关灯和卧室灯处理一下", "别碰玄关灯",
+])
+async def test_delegated_command_cannot_discard_a_room_or_negation(voice, utterance):
+    voice.text = "Friday，" + utterance
+    command = await speak(voice)
+    assert command["state"] == "clarify"
+    voice.device.assert_not_awaited()
+    voice.home.command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("wake", ["Friday", "小福"])
 @pytest.mark.parametrize("target", ["玄关灯", "窗帘"])
 @pytest.mark.parametrize("phase", ["asr", "intent"])

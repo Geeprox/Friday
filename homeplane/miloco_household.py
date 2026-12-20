@@ -9,7 +9,7 @@ from typing import Any
 
 from .contracts import Binding, Capability, Entity, Observation
 from .miloco_devices import _check_value
-from .miloco_protocol import MilocoError, miloco_digest
+from .miloco_protocol import MilocoError, device_control_revision, miloco_digest
 from .runtime_log import observe
 from .switch_channels import SwitchRole, switch_modes, switch_role
 
@@ -412,6 +412,7 @@ def targets_for_device(device, scope, product, rows, calibration=None):
                         for name, (siid, piid) in calibration["refs"].items())):
             semantics = calibration.get("position_semantics", semantics)
             quality = calibration.get("feedback_quality", quality)
+        device_revision = device_control_revision(device)
         version = miloco_digest(
             [
                 scope,
@@ -419,7 +420,7 @@ def targets_for_device(device, scope, product, rows, calibration=None):
                 sid,
                 [(i, s.get("revision"), raw.get(i) if control_input(i, s) else None)
                  for i, s in sorted(props)],
-                device.get("online"),
+                device_revision,
                 *([semantics, quality] if (semantics, quality) != ("travel", "reported") else []),
             ]
         )
@@ -446,7 +447,7 @@ def targets_for_device(device, scope, product, rows, calibration=None):
                 fields,
                 {k: v for k, v in names.items() if v},
                 raw,
-                miloco_digest(sorted((i, p.get("revision")) for i, p in device["spec"].items())),
+                device_revision,
                 device.get("online") is True,
                 semantics, quality, switch_role(modes, sid, raw) if kind == "switch" else None,
             )

@@ -221,7 +221,10 @@ class ActionController:
         return updated
 
     @observe('action.plan', upstream='local', key='request.idempotency_key')
-    async def plan(self, request, *, managed_guard=None, managed_inputs=None):
+    async def plan(self, request, *, managed_guard=None, managed_inputs=None, interaction_sample=None):
+        # 仅互动入口可以在规划时复用刚刚读过的单设备样本。若需排队则重新读取。
+        if self._lock.locked():
+            interaction_sample = None
         async with self._lock:
             if isinstance(request, CoreRuleEffect) and managed_guard is None:
                 raise ValueError("managed_guard_required")
@@ -233,7 +236,12 @@ class ActionController:
                 if existing.request != request:
                     raise ValueError("source_conflict")
                 return existing
-            snapshot, controls = await self._inputs(request, managed_inputs)
+            if interaction_sample is not None and type(request) is DevicePlanRequest:
+                adapter, snapshot, controls = interaction_sample
+                if adapter is not self.core.adapter or not isinstance(adapter, MilocoHome):
+                    raise ValueError("miloco_scope_changed")
+            else:
+                snapshot, controls = await self._inputs(request, managed_inputs)
             revision = self.authority_revision()
             code = self._policy(request, snapshot, revision, controls)
             if isinstance(request, CoreRuleEffect):

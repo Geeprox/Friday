@@ -17,7 +17,7 @@ from .intent import address
 
 PREFIX = r"(?:(?:请你|请|麻烦你|麻烦|能不能|可以|你帮我|帮我|给我)\s*)*"
 SUFFIX = r"(?:(?:一下|吧|谢谢)\s*)*"
-HOUSEHOLD_NOUNS = ("灯","窗帘","梦幻帘","空调","风扇","插座","开关","加湿器","除湿机","热水器")
+HOUSEHOLD_NOUNS = ("灯","窗帘","梦幻帘","布帘","纱帘","遮光帘","卷帘","空调","风扇","插座","开关","加湿器","除湿机","热水器")
 OBJECT = r"[\u3400-\u9fffA-Za-z0-9]{1,32}?"
 HOUSEHOLD_NOUN_PATTERN = "(?:" + "|".join(HOUSEHOLD_NOUNS) + ")"
 VERB = r"打开|拉开|开启|推开|关闭|关上|合上|拉上|关掉|开|关"
@@ -36,9 +36,9 @@ def basic_command(text, attending=False, *, wake_word='Friday'):
             or re.search(r'(?:吗|么|怎么样|是否|有没有)[?？]?$',body)
             or re.search(HOUSEHOLD_NOUN_PATTERN + '.*(?:和|与|及|还有).*' + HOUSEHOLD_NOUN_PATTERN, body)):
         return None
-    if re.fullmatch(
-        PREFIX + r"(?:先|暂时)?(?:别|不要|不用|不必)(?:帮我)?(?:" + VERB + r")" + OBJECT + SUFFIX, body
-    ):
+    prohibition = PREFIX + r"(?:先|暂时)?(?:别|不要|不用|不必)(?:帮我)?"
+    if re.fullmatch(prohibition + r"(?:(?:" + VERB + r")" + OBJECT
+                    + r"|(?:把|将)?" + OBJECT + r"(?:" + VERB + r"))" + SUFFIX, body):
         return {"route": "no_op", "reply": "好的，保持当前状态。"}
     patterns = [
         PREFIX + r"(?P<verb>" + VERB + r")(?P<object>" + OBJECT + r")" + SUFFIX,
@@ -83,66 +83,92 @@ def normalize(value):
     return re.sub(r"[的\s·_\-（）()]", "", value).replace("监控", "").replace("灯光", "灯")
 
 
-def resolve_targets(query, items, *, room=None):
-    """A unique registered match, or an explicit all-room group; never fuzzy pick."""
+GENERIC = {"light": {"灯"}, "cover": {"窗帘", "帘"}, "climate": {"空调"},
+           "switch": {"开关", "插座"}, "fan": {"风扇"}, "humidifier": {"加湿器", "除湿机"},
+           "water_heater": {"热水器"}}
+
+
+def _matching_devices(query, items, room):
+    """先按明确房间或当前镜头的房间限定范围，再判断是否存在同名设备。"""
     if not isinstance(query, str) or not 1 <= len(query) <= 80:
-        return []
+        return [], False
     value = normalize(query)
     group = value.startswith(("所有", "全部", "全屋"))
     value = re.sub(r"^(?:所有|全部|全屋)", "", value)
-    kind = (
-        "cover"
-        if any(k in value for k in ("帘", "窗帘"))
-        else "climate"
-        if "空调" in value
-        else "light" if "灯" in value
-        else "fan" if "风扇" in value
-        else "switch" if any(word in value for word in ("插座","开关"))
-        else "water_heater" if "热水器" in value
-        else "humidifier" if any(word in value for word in ("加湿器","除湿机"))
-        else None
-    )
+    room_names = {normalize(i["room"]) for i in items if i.get("room")}
+    named = {r for r in room_names if r and r in value}
+    explicit = [r for r in named if not any(r != other and r in other for other in named)]
+    if len(explicit) > 1:
+        return [], False
+    scope = explicit[0] if explicit else "" if group else normalize(room or "")
+    noun = value.replace(scope, "", 1) if explicit else value
+    if not noun:
+        return [], False
+    kind = next((kind for kind, names in GENERIC.items() if any(k in noun for k in names)), None)
+    candidates = [i for i in items if (kind is None or i["kind"] == kind)
+                  and (not scope or normalize(i["room"]) == scope)]
+    # 同一类型有方向相反的设备。不能把“开加湿器”派到除湿机。
+    if kind in ("humidifier", "switch"):
+        candidates = [i for i in candidates if not any(k in normalize(i["name"]) and k not in noun
+                      for k in GENERIC[kind])]
+    if noun in GENERIC.get(kind, ()):
+        if not group and explicit:
+            exact = [i for i in candidates if value == normalize(i["name"])]
+            if exact:
+                return exact, False
+        return candidates, group
+    exact = [i for i in candidates if value in (normalize(i["name"]), normalize(i["room"] + i["name"]))]
+    if exact and not group:
+        return exact, False
     if kind is None:
-        exact = [x for x in items if x["controllable"] and value in {normalize(x["name"]),normalize(x["room"]+x["name"])}]
-        return exact if len(exact)==1 else []
-    candidates = [item for item in items if item["kind"] == kind and
-                  (item["controllable"] or item.get("id","").startswith("miloco:"))]
-    exact = [
-        item
-        for item in candidates
-        if value in {normalize(item["name"]), normalize(item["room"] + item["name"])}
-    ]
-    if len(exact) == 1:
-        return exact if exact[0]["controllable"] else []
-    room_names = {normalize(item["room"]) for item in candidates if item["room"]}
-    explicit_rooms = [r for r in room_names if r in value]
-    # 两个独立房间不能以名字长度决定归属。较长名称中包含的简称不算第二个房间。
-    if len([r for r in explicit_rooms if not any(r != other and r in other for other in explicit_rooms)]) > 1:
-        return []
-    selected_room = (
-        max(explicit_rooms, key=len) if explicit_rooms else normalize(room or "") if not group else None
-    )
-    if selected_room:
-        candidates = [i for i in candidates if normalize(i["room"]) == selected_room]
-        value = value.replace(selected_room, "", 1)
-    generic = {"light":{"灯"}, "cover":{"窗帘","帘"}, "climate":{"空调"}, "switch":{"开关","插座"},
-               "fan":{"风扇"}, "humidifier":{"加湿器","除湿机"}, "water_heater":{"热水器"}}[kind]
-    if value not in generic:
-        candidates = [i for i in candidates if value in normalize(i["name"])]
-    return [i for i in candidates if i["controllable"]] if group or len(candidates) == 1 else []
+        return exact, False
+    return [i for i in candidates if noun in normalize(i["name"])], group
+
+
+def _selection(query, items, room):
+    candidates, group = _matching_devices(query, items, room)
+    permitted = [i for i in candidates if i["controllable"]]
+    if len(candidates) == len(permitted) and (group or len(candidates) == 1):
+        return permitted, candidates
+    return [], candidates
+
+
+def resolve_targets(query, items, *, room=None):
+    return _selection(query, items, room)[0]
+
+
+def _clarify(candidates):
+    rooms = {i["room"] for i in candidates if i["room"]}
+    label = next(iter(rooms)) if len(rooms) == 1 else ""
+    reply = "请说明房间和具体设备。"
+    if candidates and any(not i["controllable"] for i in candidates):
+        reply = "匹配的设备中有暂时无法控制的，请在设备页核对。"
+    elif 1 < len(candidates) <= 128:
+        names = []
+        for i in candidates[:3]:
+            prefix = i["room"] if not label and not i["name"].startswith(i["room"]) else ""
+            names.append((prefix + i["name"]).removeprefix(label) or i["name"])
+        if len(set(names)) != len(names) or max(map(len, names)) > 28:
+            reply = "有多台同名设备，请在设备页核对。"
+        elif len(candidates) > 3:
+            reply = f"{label}有{len(candidates)}台匹配的设备，请说出具体名称。"
+        else:
+            reply = f"{label}有{'、'.join(names)}，要控制哪一台？"
+    return dict(status="clarify", code="device_selection_required", write_attempted=False,
+                reply=reply, candidates=[i for i in candidates if i["controllable"]])
 
 
 class DeviceCommands:
     def __init__(self, core, lock, service=None):
         self.core, self.lock, self.service = core, lock, service
 
-    async def inventory(self, *, display=False):
+    async def inventory(self, *, display=False, warm=True):
         from homeplane.miloco_home import MilocoHome
 
         adapter = self.core.adapter
         # 互动设置只列出当前授权下的能力。配置保存、语音、手势执行仍须独立读回。
         if display and isinstance(adapter, MilocoHome) and hasattr(adapter.service, "display_reader"):
-            snapshot, controls = await self.core.display_snapshot()
+            snapshot, controls = await self.core.display_snapshot(warm=warm, aggregate=False)
             targets = set(snapshot.action_targets)
         else:
             snapshot = await self.core.snapshot()
@@ -251,16 +277,14 @@ class DeviceCommands:
         adapter = getattr(self.core, "adapter", None)
         # 目录用于消歧。动作参数和版本来自目标设备的新鲜读数。
         scoped = isinstance(adapter, MilocoHome) and hasattr(adapter.service, "display_reader")
-        items = await self.inventory(display=True) if scoped and not preview else await self.inventory()
-        targets = [i for i in items if i["id"] == target and i["controllable"]] if target else resolve_targets(query, items, room=room)
+        items = await self.inventory(display=True, warm=False) if scoped else await self.inventory()
+        if target:
+            candidates = [i for i in items if i["id"] == target]
+            targets = candidates if len(candidates) == 1 and candidates[0]["controllable"] else []
+        else:
+            targets, candidates = _selection(query, items, room)
         if not targets or len(targets) > 128:
-            return dict(
-                status="clarify",
-                code="device_selection_required",
-                write_attempted=False,
-                reply="请说明房间和具体设备。",
-                candidates=[i for i in items if i["controllable"]],
-            )
+            return _clarify(candidates)
         if preview:
             parameters = [
                 dict(
@@ -271,6 +295,9 @@ class DeviceCommands:
                 for i in targets
             ]
             return dict(status="preview", write_attempted=False, targets=parameters)
+        # 在解析后、首次派发前绑定整组目标。账本只保留摘要，语音原文不落盘。
+        binding = json.dumps([action, sorted(i["id"] for i in targets)], separators=(",", ":"))
+        reservation = None
         outcomes = []
         # 来源明确的单目标 HA 手势已在 ActionController 发送边界按顺序执行，
         # 等待回读时不再占用共用命令锁；缺少来源的请求仍保留原排队检查。
@@ -282,6 +309,17 @@ class DeviceCommands:
                 if dispatch_guard is not None and dispatch_guard() is not True:
                     outcomes.append(dict(target=item['id'],status='rejected',code='stale_interaction',
                                          write_attempted=False,acknowledged=False))
+                    continue
+                if reservation is None:
+                    reservation = self.core.store.bind_interaction(
+                        hashlib.sha256(event_id.encode()).hexdigest(), hashlib.sha256(binding.encode()).hexdigest())
+                key = hashlib.sha256((event_id + ":" + item["id"]).encode()).hexdigest()
+                previous = self.core.store.light_action(key=key)
+                # 中途退出的输入只可查看已有结果，不能补发未执行的动作。
+                if (reservation == "conflict" or reservation == "existing" and previous is None
+                        or previous is not None and previous.status == "planned"):
+                    outcomes.append(dict(target=item["id"], status="rejected", code="source_conflict",
+                                         write_attempted=False, acknowledged=False))
                     continue
                 if scoped:
                     snapshot, controls = await adapter.query_snapshot(ManualControlSelection(item["id"]))
@@ -300,8 +338,6 @@ class DeviceCommands:
                     outcomes.append(dict(target=item['id'], status='rejected', code='unsupported_parameters',
                                          write_attempted=False, acknowledged=False))
                     continue
-                key = hashlib.sha256((event_id + ":" + item["id"]).encode()).hexdigest()
-                previous = self.core.store.light_action(key=key)
                 if previous is not None:
                     if (previous.request.target != item['id'] or
                             getattr(previous.request, 'operation', 'light.set') != operation or
@@ -324,7 +360,10 @@ class DeviceCommands:
                         expires_at=datetime.now(UTC) + timedelta(seconds=15),
                         idempotency_key=key,
                     )
-                    trace = await self.core.actions.plan(request)
+                    if scoped:
+                        trace = await self.core.actions.plan(request, interaction_sample=(adapter, snapshot, controls))
+                    else:
+                        trace = await self.core.actions.plan(request)
                 try:
                     trace = await self.core.actions.execute(trace.action_id, dispatch_guard=dispatch_guard)
                 except ValueError:

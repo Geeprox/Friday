@@ -3,13 +3,17 @@ import math
 import time
 from collections import deque
 
+from .camera_provenance import camera_source_context
 from .frame_history import FrameHistory
 from .media_packet import media_bytes
 from .video_relay import VideoRelay
 
 
 class CameraWall:
-    def __init__(self, cameras, *, clock=time.time):
+    def __init__(self, cameras, *, clock=time.time, windows=None):
+        self.windows = windows
+        cameras = tuple(cameras)
+        self._input_sources = {c["id"]: (camera_source_context(c), c["room"]) for c in cameras} if windows else {}
         self.cameras = tuple(dict(id=c['id'], name=c['name'], room=c['room']) for c in cameras)
         self.clock = clock
         self.history = {c['id']: FrameHistory() for c in cameras}
@@ -28,6 +32,8 @@ class CameraWall:
         self.toast_sequence=0
 
     def begin(self, camera):
+        if self.windows:
+            self.windows.begin(camera, *self._input_sources[camera])
         self.history[camera].clear(self.clock())
         self.epochs[camera] += 1
         self.frames.pop(camera, None)
@@ -41,6 +47,8 @@ class CameraWall:
 
     def clear(self, camera, epoch, *, interrupted=None):
         if self.epochs[camera] == epoch:
+            if self.windows:
+                self.windows.retire(camera)
             self.history[camera].clear(self.clock())
             # 暂停清掉待恢复状态。连续重连失败沿用第一次已确认的断流时间。
             if interrupted is True:
@@ -79,6 +87,8 @@ class CameraWall:
 
     def clear_observation(self, camera):
         """Retire overlays/labels while keeping the live transport epoch."""
+        if self.windows:
+            self.windows.begin(camera, *self._input_sources[camera])
         self.history[camera].clear(self.clock(), preview=False)
         self.observations.pop(camera, None)
         self.toasts.pop(camera, None)

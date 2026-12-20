@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from homeplane.runtime_log import observe
 
-from .camera_interaction import active_revision
+from .camera_interaction import active_revision, current_window
+from .camera_provenance import configured_camera_room
 from .catalog import RECOGNIZERS, TennisVariant, catalog, get_app
 from .camera_follow_picker import FollowCommand
 from .game_difficulty import DifficultyId, difficulty_options
@@ -57,9 +58,13 @@ class CameraInteractionSettings(BaseModel):
 
 
 class CameraInputScope(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     camera: str = Field(pattern=r"^cam_[a-f0-9]{10}$")
     revision: int = Field(ge=0)
+    source_context: str = Field(pattern=r"^[a-f0-9]{64}$")
+    window: str = Field(pattern=r"^[a-f0-9]{32}$")
+    observed_mono: float = Field(ge=0)
+    voice_revision: int | None = Field(default=None, ge=0)
 
 
 class CameraPower(BaseModel):
@@ -481,7 +486,7 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
         # Both Console same-origin and process-scoped capability calls pass the
         # main API origin gate. A capability does not create device authority.
         worker_key = incoming.headers.get("x-friday-worker")
-        if request.camera_input is not None and not worker_key:
+        if (request.camera_input is not None) != bool(worker_key) or (request.gesture and not worker_key):
             raise HTTPException(403)
         if worker_key:
             try:
@@ -497,13 +502,29 @@ def create_router(service, core, lock, infrastructure=None, *, arl_runtime=None,
         action = plan.get("action") if plan else request.action
         if (not query and not request.target) or not action:
             return dict(status="clarify", write_attempted=False, reply="请说明房间、设备和动作。")
+        camera_input = request.camera_input
         def current_input():
-            camera_input = request.camera_input
-            if camera_input is not None and active_revision(camera_input.camera, directory=PRIVATE) != camera_input.revision:
-                return False
+            if camera_input is not None:
+                voice = camera_input.voice_revision is not None
+                if request.gesture and (voice or request.gesture.observed_mono != camera_input.observed_mono):
+                    return False
+                if (not 0 <= time.monotonic() - camera_input.observed_mono < (45 if voice else 1.5)
+                        or not current_window(camera_input.camera, camera_input.window, PRIVATE)
+                        or active_revision(camera_input.camera, directory=PRIVATE) != camera_input.revision
+                        or not request.room
+                        or configured_camera_room(camera_input.camera, camera_input.source_context) != request.room
+                        or infrastructure is not None and not (infrastructure.policy.enabled
+                            and infrastructure.policy.recognition and infrastructure.policy.interaction)):
+                    return False
+                try:
+                    if (not secrets.compare_digest((PRIVATE / "control-key").read_text().strip(), worker_key)
+                            or voice and ((PRIVATE / "voice-input-paused").exists()
+                            or voice_preferences.read().revision != camera_input.voice_revision)):
+                        return False
+                except (OSError, ValueError, TypeError):
+                    return False
             if request.gesture is None:
                 return True
-            import time
             if time.monotonic() < getattr(service, 'practice_deadline', 0):
                 return False
             from .interaction import load

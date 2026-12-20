@@ -27,6 +27,62 @@ async def household(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_interaction_previews_do_not_sample_the_household_and_write_stays_scoped(household):
+    from homeplane.embodied.household import DeviceCommands
+
+    h = household
+    await h.grants()
+    h.row("light")["name"] = "台灯"
+    reads = []
+
+    async def upstream(req):
+        if req.url.path.endswith("/status"):
+            reads.append(req.url.params.get("did") or req.url.path.split("/")[-2])
+        elif req.url.path.endswith("/status-batch"):
+            reads.extend(json.loads(req.content))
+        return await h.serve(req)
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    commands = DeviceCommands(h.core, asyncio.Lock())
+    preview = await commands.command("台灯", "on", "preview", preview=True)
+    assert preview["status"] == "preview" and not reads and not h.calls and not h.adapter.display.task
+    result = await commands.command("台灯", "on", "execute")
+    assert result["reached_target"] and len(h.calls) == 1
+    assert reads == ["light"] * 3  # 确定参数与规划共用一次，派发检查和回读各一次。
+    assert not h.adapter.display.task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["name", "room", "room_id"])
+@pytest.mark.parametrize("phase", ["plan", "send"])
+async def test_interaction_cannot_follow_a_moved_or_renamed_device(household, monkeypatch, change, phase):
+    from homeplane.embodied.household import DeviceCommands
+
+    h = household
+    h.row("light")["name"] = "台灯"
+    await h.grants()
+    commands = DeviceCommands(h.core, asyncio.Lock())
+    if phase == "plan":
+        original = h.core.actions.execute
+
+        async def before_execute(*args, **kwargs):
+            h.row("light")[change] = "另一位置"
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(h.core.actions, "execute", before_execute)
+    else:
+        original = h.devices.control
+
+        async def before_send(*args, **kwargs):
+            h.row("light")[change] = "另一位置"
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(h.devices, "control", before_send)
+    receipt = await commands.command("台灯", "on", "moving-device")
+    assert not h.calls and not receipt["acknowledged"] and not receipt["write_attempted"]
+
+
+@pytest.mark.asyncio
 async def test_slow_device_does_not_hold_page_or_rewind_a_new_push(household):
     h = household
     gate, started, fast = asyncio.Event(), asyncio.Event(), asyncio.Event()

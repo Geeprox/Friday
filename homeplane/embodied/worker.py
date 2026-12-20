@@ -54,7 +54,7 @@ from homeplane.embodied.camera_wall import CameraWall
 from homeplane.embodied.stable_tracks import StableTracks as Tracks
 from homeplane.embodied.pet_tracks import PetTracks
 from homeplane.embodied.camera_audio import AudioIngress, WakeCameraCue
-from homeplane.embodied.camera_interaction import active_revision as camera_input_revision
+from homeplane.embodied.camera_interaction import active_revision as camera_input_revision, input_windows
 from homeplane.embodied.camera_view_recovery import ViewRecall
 from homeplane.embodied.voice_routing import VoiceRouting
 from homeplane.embodied.vision_pipe import VisionProcess
@@ -67,7 +67,7 @@ KEY_PATH = PRIVATE / "viewer-key"
 KEY = KEY_PATH.read_text().strip()
 ALLOWED_IPS = set(configuration()["viewer_hosts"])
 SELECTED = dict(camera())
-wall = CameraWall(configuration()['cameras'])
+wall = CameraWall(configuration()['cameras'], windows=input_windows)
 primary_wall_epoch = 0
 primary_retired_scope = None
 if os.environ.get("FRIDAY_BACKGROUND") == "1":

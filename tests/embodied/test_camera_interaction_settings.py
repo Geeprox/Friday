@@ -9,7 +9,9 @@ import pytest
 from fastapi import FastAPI
 
 from homeplane.embodied import api, paths
-from homeplane.embodied.camera_interaction import active_revision
+from homeplane.embodied.camera_interaction import InputWindows, active_revision, current_window
+from homeplane.embodied.camera_provenance import camera_source_context
+from homeplane.embodied.camera_wall import CameraWall
 from homeplane.embodied.home_service import HomeService
 from homeplane.embodied.service import EmbodiedService
 from tests.test_miloco_household_controls import House, prop
@@ -20,7 +22,8 @@ async def test_camera_switch_persists_and_disqualifies_queued_input(tmp_path, mo
     first, second = "cam_0000000001", "cam_0000000002"
     private = tmp_path / "cameras-private"
     private.mkdir()
-    selected = dict(version=1, default_camera=first, cameras=[dict(id=first), dict(id=second)])
+    primary = dict(id=first, name="样例镜头", room="样例房间", device=dict(did="example"))
+    selected = dict(version=1, default_camera=first, cameras=[primary, dict(id=second)])
     config = private / "config.json"
     config.write_text(json.dumps(selected))
     config.chmod(0o600)
@@ -42,8 +45,18 @@ async def test_camera_switch_persists_and_disqualifies_queued_input(tmp_path, mo
     second_api = f"/api/embodied/cameras/{second}/interaction"
     command = "/api/embodied/command"
     headers = {"X-Friday-Worker": key}
+    windows = InputWindows()
+    wall = CameraWall([primary], windows=windows)
+    epoch = wall.begin(first)
+    observed = time.monotonic()
+    source = camera_source_context(primary)
+    room = primary["room"]
+    assert windows.claim(first, observed, "a"*64, room) is None
+    assert windows.claim(first, observed, source, "其他房间") is None
+    scope = dict(camera=first, revision=0, source_context=camera_source_context(primary),
+                 observed_mono=observed, voice_revision=0, window=windows.claim(first, observed, source, room))
     payload = dict(device="窗帘", action="open", event_id="synthetic-old-camera-command", room="样例房间",
-                   camera_input=dict(camera=first, revision=0))
+                   camera_input=scope)
     task = None
     try:
         await house.grant_all()
@@ -68,10 +81,32 @@ async def test_camera_switch_persists_and_disqualifies_queued_input(tmp_path, mo
             assert not house.controls
             assert owner.camera_interaction_settings(first) == {"enabled": True, "revision": 2}
             assert (private / "cameras" / first / "interaction.json").stat().st_mode & 0o777 == 0o600
-            actual = dict(payload, event_id="synthetic-current-camera-command", camera_input=dict(camera=first, revision=2))
+            scope.update(revision=2)
+            async with lock:
+                task = asyncio.create_task(client.post(command, headers=headers, json=dict(payload, event_id="queued")))
+                await asyncio.sleep(0)
+                wall.clear(first, epoch, interrupted=False)
+                assert not current_window(first, scope["window"], private)
+                wall.begin(first)
+                assert windows.claim(first, observed, source, room) is None
+                new = time.monotonic()
+                token = windows.claim(first, new, source, room)
+                assert token != scope["window"] and current_window(first, token, private)
+            assert (await task).json()["outcomes"][0]["code"] == "stale_interaction"
+            scope.update(window=token, observed_mono=new)
+            for override in [dict(source_context="a"*64), dict(voice_revision=1), dict(observed_mono=new-46)]:
+                rejected = await client.post(command, headers=headers, json=dict(
+                    payload, event_id="stale-" + next(iter(override)), camera_input={**scope, **override}))
+                assert rejected.json()["outcomes"][0]["code"] == "stale_interaction"
+            assert not house.controls
+            unscoped = {k:v for k,v in payload.items() if k != "camera_input"}
+            assert (await client.post(command, headers=headers, json=unscoped)).status_code == 403
+            assert not house.controls
+            actual = dict(payload, event_id="synthetic-current-camera-command")
             reply = (await client.post(command, headers=headers, json=actual)).json()
             assert reply["acknowledged"] and len(house.controls) == 1
     finally:
+        windows.retire(first)
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         await voice.close()

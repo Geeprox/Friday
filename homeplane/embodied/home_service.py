@@ -18,7 +18,7 @@ from homeplane.embodied.camera_audio import MAX_AGE as CAMERA_INPUT_MAX_AGE
 from homeplane.embodied.camera_audio import AdmittedAudio, WakeCameraCue, offer_voice_window, prepare_voice_packet
 from homeplane.embodied.household import basic_command
 from homeplane.embodied.intent import address, parse_plan, utterance_focus
-from homeplane.embodied.local_intent import household_plan
+from homeplane.embodied.local_intent import delegated_target_matches, household_plan
 from homeplane.embodied.paths import DATA, PRIVATE, PYTHON
 from homeplane.embodied.smart_home import Attention, WindowGesture
 from homeplane.embodied.speech import Speaker
@@ -44,6 +44,8 @@ def voice_command_outcome(receipt):
     """Readback and acknowledgement are different evidence; neither proves physical action."""
     if receipt.get("status") in {"reported_match", "already_at_target", "observed_at_target"} and receipt.get("reached_target") is True:
         return "readback"
+    if receipt.get("status") == "clarify":
+        return "clarify"
     if receipt.get("status") == "partial":
         return "partial"
     if receipt.get("status") == "unknown_outcome":
@@ -234,9 +236,11 @@ class HomeService:
         return revision is not None and self.read_input_revision() == revision
 
     @observe("embodied.command")
-    async def command(self, action, event_id, source, *, input_revision=None):
-        options = {"input_revision": input_revision} if input_revision is not None else {}
-        receipt = await bridge.command("窗帘", action, event_id, camera_id=getattr(self, "camera_id", None), **options)
+    async def command(self, action, event_id, source, *, input_revision=None, observed_mono=None,
+                      voice_revision=None, capture_source=None):
+        receipt = await bridge.command("窗帘", action, event_id, camera_id=getattr(self, "camera_id", None), input_revision=input_revision,
+                                       observed_mono=observed_mono, voice_revision=voice_revision,
+                                       capture_source=capture_source)
         self.state["last_event"] = {"source": source, "action": action, "receipt": receipt, "at": time.time()}
         return receipt
 
@@ -281,7 +285,7 @@ class HomeService:
             event = self.gesture.update(next((p for p in people if p["id"] == owner), None), now)
             if event:
                 self.spawn(self.command(event["action"], event["id"], "window_gesture",
-                                        input_revision=input_revision))
+                                        input_revision=input_revision, observed_mono=self.last_video))
         if capture and capture.stdin and now - self.gate_sent > 0.4:
             self.gate_sent = now
             # Keep the wake-word path available even with no qualified face. Audio is
@@ -677,7 +681,7 @@ class HomeService:
                 await self.answer_question(result['text'],event,captured,epoch,attending,policy,command,owner=owner)
                 return
             fast = household_plan(result["text"], attending,wake_word=policy.wake_word)
-            general = basic_command(result["text"], attending,wake_word=policy.wake_word)
+            general = None if fast else basic_command(result["text"], attending, wake_word=policy.wake_word)
             if not fast and general:
                 fast = {
                     "is_command": True,
@@ -717,7 +721,7 @@ class HomeService:
                     }
                     raise RuntimeError("arl_task_unavailable")
             plan = parse_plan(json.dumps(task.get("plan")))
-            if plan["route"] == "curtain" and not any(name in result["text"] for name in ("窗帘", "梦幻帘")):
+            if not fast and not delegated_target_matches(result["text"], plan, policy.wake_word):
                 plan = {
                     "is_command": True,
                     "route": "clarify",
@@ -742,7 +746,8 @@ class HomeService:
                     plan["action"],
                     event,
                     "local_voice" if task.get("provider") == "local_rules" else "arl_codex_voice",
-                    input_revision=self.input_revision,
+                    input_revision=self.input_revision, observed_mono=captured, voice_revision=policy.revision,
+                    capture_source=source[1] if source else None,
                 )
                 self.state["reason"] = (
                     "窗帘位置已读回"
@@ -753,7 +758,8 @@ class HomeService:
                 )
             elif plan["route"] == "home":
                 receipt = await bridge.command(plan["device"], plan["action"], event, camera_id=self.camera_id,
-                                               input_revision=self.input_revision)
+                                               input_revision=self.input_revision, observed_mono=captured,
+                                               voice_revision=policy.revision, capture_source=source[1] if source else None)
                 self.state["last_event"] = {"source": "voice", "receipt": receipt, "at": time.time()}
                 self.state["reason"] = (
                     "已读回目标状态"
@@ -776,6 +782,10 @@ class HomeService:
                     reply=plan["reply"],
                     updated_at=time.time(),
                 )
+            if command["state"] == "clarify" and plan["route"] in {"curtain", "home"}:
+                self.state["reason"] = command["reply"] = receipt.get("reply") or "请说明房间和具体设备。"
+                await self.speak_reply(command["reply"], current)
+                return
             if plan["is_command"] or plan["route"] == "clarify":
                 spoken = (
                     (self.state["reason"] if plan["route"] == "home" else plan["reply"])

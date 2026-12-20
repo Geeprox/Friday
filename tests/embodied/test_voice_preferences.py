@@ -153,6 +153,7 @@ async def test_preferences_http_does_not_enable_media_and_keeps_stale_write(tmp_
 @pytest.mark.asyncio
 async def test_custom_wake_flows_through_worker_bridge_original_api_and_ha_readback(tmp_path,monkeypatch):
     import homeplane.embodied.api as api
+    from homeplane.embodied import camera_interaction
     import homeplane.embodied.bridge as bridge
     import homeplane.embodied.paths as paths
     from tests.test_homeplane_core_rules import fixture
@@ -165,16 +166,26 @@ async def test_custom_wake_flows_through_worker_bridge_original_api_and_ha_readb
     key='synthetic-worker-key-'*3;(private/'control-key').write_text(key)
     config=private/'config.json'
     config.write_text(json.dumps({'version':1,'main_origin':'http://testserver','default_camera':'cam_1111111111',
-        'cameras':[{'id':'cam_1111111111','name':'合成镜头','room':'SIMULATED room'}]}));config.chmod(0o600)
+        'cameras':[{'id':'cam_1111111111','name':'合成镜头','room':'SIMULATED room','device':{'did':'test-source'}}]}));config.chmod(0o600)
     monkeypatch.setattr(api,'PRIVATE',private);monkeypatch.setattr(paths,'PRIVATE',private);monkeypatch.setattr(bridge,'PRIVATE',private)
     prefs=VoicePreferencesStore(private);prefs.save(VoiceEdit(expected_revision=0,wake_word='小福'))
+    windows = camera_interaction.InputWindows()
+    from homeplane.embodied.camera_provenance import camera_source_context
+    selected = json.loads(config.read_text())["cameras"][0]
+    windows.begin(selected["id"], camera_source_context(selected), selected["room"])
+    monkeypatch.setattr(camera_interaction, "input_windows", windows)
     client_type=httpx.AsyncClient
     async with application(tmp_path,adapter=adapter,authority_path=grant_path) as (app,_):
         monkeypatch.setattr(bridge,'httpx',SimpleNamespace(AsyncClient=lambda **kwargs:client_type(transport=httpx.ASGITransport(app=app))))
+        # 合成家庭默认停用互动，明确开启该场景的内存策略，不启动采集。
+        monkeypatch.setattr(app.state.infrastructure.policy, "enabled", True)
         h=service(prefs)
         h.request=AsyncMock(return_value={'text':'小福，打开客厅主灯','voice_revision':1,
             'address':{'admitted':True,'wake_word':True},'laya':{}})
-        await h.transcribe(b'SYNTHETIC wake command',None,time.monotonic(),False)
+        try:
+            await h.transcribe(b'SYNTHETIC wake command',None,time.monotonic(),False)
+        finally:
+            windows.retire("cam_1111111111")
         assert [call.args[0] for call in h.request.call_args_list]==['transcribe']
         assert len(calls)==1 and calls[0].url.path=='/api/miot/devices/light/control'
         assert h.state['voice_command']['state']=='readback'

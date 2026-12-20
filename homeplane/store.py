@@ -60,6 +60,9 @@ class TraceStore:
         self.connection.execute("CREATE TABLE IF NOT EXISTS traces (id TEXT PRIMARY KEY, key TEXT UNIQUE, created TEXT, body TEXT)")
         self.connection.execute("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, created TEXT, body TEXT)")
         self.connection.execute("CREATE TABLE IF NOT EXISTS light_actions (id TEXT PRIMARY KEY, key TEXT UNIQUE, created TEXT, status TEXT, body TEXT)")
+        self.connection.execute("CREATE TABLE IF NOT EXISTS interaction_inputs "
+                                "(event TEXT PRIMARY KEY, binding TEXT NOT NULL, created TEXT NOT NULL)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS interaction_created ON interaction_inputs(created)")
         self.max_rows, self.retention_days = max_rows, retention_days
         self.prune()
 
@@ -80,11 +83,25 @@ class TraceStore:
     def _prune(self):
         cutoff = (self.wall_now() - timedelta(days=self.retention_days)).isoformat()
         self.connection.execute("DELETE FROM events WHERE created < ?", (cutoff,))
+        self.connection.execute("DELETE FROM interaction_inputs WHERE created < ?", (cutoff,))
         self.connection.execute("DELETE FROM traces WHERE created < ?", (cutoff,))
         self.connection.execute("DELETE FROM light_actions WHERE created < ? AND status NOT IN ('sent','accepted')", (cutoff,))
         self.trim_events()
         self._trim("traces")
         self._trim("light_actions", eligible="status NOT IN ('sent','accepted') AND ")
+
+    def bind_interaction(self, event, binding):
+        """在同一事务里占用输入，防止不同进程把同一事件发给不同的设备组。"""
+        now = self.wall_now()
+        with self.connection:
+            inserted = self.connection.execute(
+                "INSERT OR IGNORE INTO interaction_inputs VALUES (?,?,?)", (event, binding, now.isoformat()))
+            if inserted.rowcount:
+                self._trim("interaction_inputs")
+                return "new"
+            previous, = self.connection.execute(
+                "SELECT binding FROM interaction_inputs WHERE event=?", (event,)).fetchone()
+            return "existing" if previous == binding else "conflict"
 
     def light_action(self, action_id=None, *, key=None):
         self.prune()
