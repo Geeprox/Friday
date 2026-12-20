@@ -141,6 +141,7 @@ class MilocoDevices:
         self.property_channel = None
         self._origin = self._scope = None
         self._devices = {}
+        self._display_fallbacks = set()
         self._catalog_view = self._catalog_grants = None
         self._catalog_revision = self._catalog_credential = self._catalog_check = None
 
@@ -264,6 +265,7 @@ class MilocoDevices:
                     raise
                 raise MilocoError("miloco_invalid_response") from None
             self._devices, self._scope, self._origin = result, scope, origin
+            self._display_fallbacks = set()
             self._catalog_credential = credential
             self._catalog_revision = revision
             self._catalog_check = check
@@ -389,10 +391,22 @@ class MilocoDevices:
                 data = reply.get("devices") if isinstance(reply, dict) else None
                 if not isinstance(data, dict) or reply.get("scope") != scope or data.keys() != plan.keys():
                     raise MilocoError("miloco_invalid_response")
-                return {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
+                results = {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
+                # 只记当前目录下网关实际回退的键，不留值，不改变下一轮读取路径。
+                if not sync:
+                    for did, item in data.items():
+                        for row in item["properties"]:
+                            key = did, row["iid"]
+                            if row.get("route") == "cloud":
+                                fallbacks.add(key)
+                            elif row.get("route") == "local":
+                                fallbacks.discard(key)
+                return results
 
             validate()
             if self.property_channel == (origin, scope):
+                fallbacks = self._display_fallbacks
+                read.fallbacks = fallbacks
                 read.batch = batch
             yield read
 

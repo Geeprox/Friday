@@ -367,6 +367,7 @@ class MilocoHome(SourceContextProvider):
             self._disconnect_stream()
             reason = frame.get("reason")
             known = {"bridge_unavailable", "authorization_changed", "scope_changed", "device_state_removed",
+                     "event_catalog_changed", "invalid_property_frame", "cloud_disconnected", "cloud_reconnected",
                      "catalog_changed", "slow_consumer", "sequence_gap", "stream_interrupted", "local_routes_changed"}
             reason = reason if reason in known else "stream_interrupted"
             if self.scope and frame.get("scope") == self.scope and self._last_gap != reason:

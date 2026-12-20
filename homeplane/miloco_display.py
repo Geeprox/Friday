@@ -77,6 +77,26 @@ def _batches(devices, plan):
         yield did, iids, True
 
 
+def _gateway_groups(parts, fallbacks):
+    # 仅在原组内分开交付，避免把分散在全屋的偶发超时集中给网关。
+    primary = [(did, keys) for did, keys, later in parts if not later]
+    retries = []
+    for start in range(0, len(primary), 16):
+        direct, retry = {}, {}
+        for did, keys in primary[start:start + 16]:
+            for key in keys:
+                group = retry if (did, key) in fallbacks else direct
+                group.setdefault(did, []).append(key)
+        if direct:
+            yield direct
+        if retry:
+            retries.append(retry)
+            # 第四个慢组排在全部正常组之后，让出一个槽。正常组发完即恢复四组并行。
+            if len(retries) < 4:
+                yield retry
+    yield from retries[3:]
+
+
 class DisplayReadings:
     """单个家庭会话内的增量读数和变更通知。只在有展示请求时启动补读。"""
 
@@ -333,14 +353,12 @@ class DisplayReadings:
                         parts = [item for item in parts if not item[2]]
                     # 全屋进入时按网关的 16 个读槽分组交付。少量增量直接读。
                     if len(plan) >= 16:
-                        primary = [(did, keys) for did, keys, later in parts if not later]
-
                         async def local(chunk):
                             async with self._batches:
-                                await backfill(read, dict(chunk), sync=False)
+                                await backfill(read, chunk, sync=False)
 
-                        for start in range(0, len(primary), 16):
-                            group.create_task(local(primary[start:start + 16]))
+                        for chunk in _gateway_groups(parts, getattr(read, "fallbacks", ())):
+                            group.create_task(local(chunk))
                         parts = [item for item in parts if item[2]]
                     pending = iter(parts)
                 for _ in range(min(8, len(plan))):

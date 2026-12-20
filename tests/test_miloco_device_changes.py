@@ -704,10 +704,14 @@ async def test_immediate_event_disconnect_after_open_keeps_backoff(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_vendor_only_property_advances_sequence_without_leaking_or_losing_next_value(tmp_path):
+@pytest.mark.parametrize('write_only', [False, True])
+@pytest.mark.parametrize('malformed', [False, True])
+async def test_vendor_only_property_advances_sequence_without_leaking_or_losing_next_value(tmp_path, write_only, malformed):
     from homeplane.miloco_home import MilocoHome
 
     api = Upstream(tmp_path)
+    if write_only:
+        api.spec["prop.99.88"] = {"writeable": True, "notify": False, "readable": False, "format": "string"}
 
     async def serve(req):
         if req.url.path != "/api/miot/friday/changes":
@@ -717,7 +721,7 @@ async def test_vendor_only_property_advances_sequence_without_leaking_or_losing_
         unknown = {"kind": "property", "did": api.did, "iid": "prop.99.88", "value": "private", "seq": 2,
                    **header, "source": "iot_push", "received_at_ms": 100}
         known = {**unknown, "iid": "prop.7.1", "value": 1, "seq": 3}
-        invalid = {**unknown, "seq": 4, "did": "outside"}
+        invalid = {**unknown, "seq": 4, **({"iid": "bad"} if malformed else {"did": "outside"})}
         content = "".join(bridge._data(f) for f in (opened, unknown, known, invalid))
         return httpx.Response(200, content=content, headers={"Content-Type": "text/event-stream"})
 
@@ -735,7 +739,10 @@ async def test_vendor_only_property_advances_sequence_without_leaking_or_losing_
         assert following["kind"] == "property" and following["value"] == 1
         home._receive(following)
         assert home.health()["continuous_subscription"] and home._sequence == 3
-        assert (await anext(frames))["reason"] == "catalog_changed"
+        gap = await anext(frames)
+        assert gap["reason"] == ("invalid_property_frame" if malformed else "catalog_changed")
+        home._receive(gap)
+        assert home.health()["gap_reason"] == gap["reason"] and not home._reports
 
 
 @pytest.fixture

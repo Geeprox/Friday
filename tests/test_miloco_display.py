@@ -318,6 +318,7 @@ async def test_scoped_secondary_reads_check_scope_and_response_membership(househ
         assert req.url.params['sync'] == ('true' if mode == 'ok' else 'false')
         assert json.loads(req.content) == plan
         data = (await h.serve(req)).json()
+        data['data']['devices']['switch']['properties'][0]['route'] = 'cloud'
         if mode == 'wrong':
             data['data']['scope'] = 'other'
         if mode == 'missing':
@@ -331,8 +332,121 @@ async def test_scoped_secondary_reads_check_scope_and_response_membership(househ
         for mode in ('wrong', 'missing'):
             with pytest.raises(MilocoError, match='invalid_response'):
                 await read.batch(plan, sync=False)
+        assert not read.fallbacks
         with pytest.raises(MilocoError, match='not_readable'):
             await read.batch({'light': ['prop.8.9']}, sync=False)
+
+
+@pytest.mark.asyncio
+async def test_display_learns_routes_without_reusing_values_across_a_gap(household):
+    from tests.miloco_household_fixture import device
+
+    h, service, model = household, household.devices, household.adapter.display
+    h.rows = [device('switch', did=str(i)) for i in range(15)] + [device('fan')]
+    slow = ('fan', 'prop.7.2')
+    calls = []
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def upstream(req):
+        response = await h.serve(req)
+        if not req.url.path.endswith('status-batch'):
+            return response
+        assert req.url.params['sync'] == 'false'
+        body = response.json()
+        plan = json.loads(req.content)
+        calls.append([(did, key) for did, keys in plan.items() for key in keys])
+        if slow in calls[-1] and lag:
+            blocked.set()
+            await release.wait()
+        for did, reply in body['data']['devices'].items():
+            for row in reply['properties']:
+                row['route'] = 'cloud' if (did, row['iid']) == slow and fallback else 'local'
+        return httpx.Response(200, json=body)
+
+    async def refresh():
+        model.clear()
+        catalog = await service.catalog()
+        service.property_channel = (service._origin, catalog['scope'])
+        model.bind(catalog, service.display_credential)
+        model.refresh(service, continuous=True, excluded=set())
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    fallback, lag = True, False
+    await refresh()
+    await model.task
+    assert len(calls) == 1 and len(calls[0]) == 17
+    keys = calls.pop()
+    h.row('fan')['values']['prop.7.1'] = True
+    fallback, lag = False, True
+    try:
+        await refresh()
+        await asyncio.wait_for(blocked.wait(), 1)
+        if not model.samples['fan']:
+            await asyncio.wait_for(model.changed.wait(), 1)
+        assert not model.task.done() and len(calls) == 2 and [slow] in calls
+        assert sorted(calls[0]+calls[1]) == sorted(keys)
+        assert sum(map(len, model.samples.values())) == 16
+        assert model.samples['fan']['prop.7.1'].row == dict(iid='prop.7.1', value=True, code=0)
+        assert slow[1] not in model.samples['fan']
+        model.apply('fan', dict(iid=slow[1], value=50, code=0), time.monotonic())
+    finally:
+        release.set()
+        await model.task
+    assert model.samples['fan'][slow[1]].row['value'] == 50
+    calls.clear()
+    fallback, lag = True, False
+    await refresh()
+    await model.task
+    assert calls == [keys]
+    calls.clear()
+    h.uid = 'other-resident'
+    await refresh()
+    await model.task
+    assert calls == [keys]
+
+
+@pytest.mark.asyncio
+async def test_known_fallbacks_do_not_fill_all_slots_or_combine_unrelated_gateway_timeouts():
+    from contextlib import asynccontextmanager
+    from homeplane.miloco_display import DisplayReadings
+
+    model = DisplayReadings()
+    key = 'prop.2.1'
+    spec = {key: dict(type_name='temperature', readable=True)}
+    devices = [dict(did=str(n), home_id='home', spec=spec, addressable=True, online=True) for n in range(80)]
+    model.bind(dict(scope='scope', devices=devices), 'credential')
+    misses = {str(n) for n in range(0, 80, 16)}
+    last, resume = asyncio.Event(), asyncio.Event()
+    waiting = []
+
+    @asynccontextmanager
+    async def reader(*args):
+        async def read(*args, **kwargs):
+            pytest.fail('不应逐台重读')
+
+        async def batch(plan, *, sync):
+            if misses.intersection(plan):
+                assert len(plan) == 1 and not sync
+                waiting.extend(plan)
+                if len(waiting) == 4:
+                    assert model.samples['79']
+                    last.set()
+                await resume.wait()
+            return {did: [dict(iid=key, code=0, value=20)] for did in plan}
+
+        read.batch = batch
+        read.fallbacks = {(did, key) for did in misses}
+        yield read
+
+    try:
+        model.refresh(SimpleNamespace(display_reader=reader), continuous=True, excluded=set())
+        await asyncio.wait_for(last.wait(), 1)
+        assert len(waiting) == 4 and sum(map(len, model.samples.values())) == 75
+        resume.set()
+        await asyncio.wait_for(model.task, 1)
+        assert sorted(waiting) == sorted(misses) and all(not model.pending(d['did']) for d in devices)
+    finally:
+        await model.close()
 
 
 @pytest.mark.asyncio
