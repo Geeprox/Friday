@@ -695,6 +695,9 @@ class MilocoHome(SourceContextProvider):
                     if cached and cached.samples.matches(stamps, values):
                         return cached.result
                     samples = {iid: values[iid] for iid in stamps}
+                    if cached and (renewed := cached.renew(samples)) is not None:
+                        self.display.projections[did] = renewed
+                        return renewed.result
                     properties = cached.unchanged_properties(samples) if cached else {}
                     result = _project_device(realm, device, rows, reports, datetime.now(UTC),
                                              binding, extras, stamps, properties)

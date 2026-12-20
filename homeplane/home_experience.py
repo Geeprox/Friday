@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
@@ -512,6 +512,9 @@ class HomeExperience:
                 permissions = [(x, entities[x].capabilities) for x in device.function_ids if x in authorized]
                 key = permissions, triggers, pending
                 if projection.card and projection.card.key == key:
+                    if projection.card.samples is not projection.samples:
+                        # 复用编码结果，交付时仍按本轮每一项的时间判定是否过期。
+                        projection.card = replace(projection.card, samples=projection.samples)
                     cards[device.id] = projection.card
                     devices.append(projection.card.row)
                     continue

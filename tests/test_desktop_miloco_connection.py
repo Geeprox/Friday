@@ -342,3 +342,20 @@ async def test_transient_negative_binding_is_not_a_login_refusal(desktop):
         assert (await wrapper.status())["homeReadable"] and not upstream.controls
     finally:
         await wrapper.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_reuses_structure_but_never_polls_devices_on_background_restore(desktop):
+    backend, wrapper, upstream = desktop
+    _, adapter, first = await backend.real_adapter()
+    try:
+        assert first.devices and not adapter.display.task and not adapter.display.samples
+        assert not any(r.endswith(("/status", "/status-batch")) for r in upstream.requests)
+        before = len(upstream.requests)
+        again, _ = await adapter.display_snapshot(warm=False, reuse=True)
+        assert len(upstream.requests) > before
+        assert first.devices[0] is again.devices[0]
+        assert not adapter.display.task and not upstream.controls
+    finally:
+        await adapter.close()
+        await wrapper.close()

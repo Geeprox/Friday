@@ -1666,3 +1666,155 @@ async def test_manual_control_from_display_samples_only_its_target(household, in
         assert len(h.calls) == 1
     else:
         assert result.status == 'rejected' and not h.calls
+
+
+@pytest.mark.asyncio
+async def test_identical_gateway_samples_refresh_time_without_reencoding_devices(household, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from homeplane import home_experience, miloco_home
+
+    h = household
+    await h.grants()
+    home = h.adapter
+    await home.display_snapshot(warm=False)
+    monkeypatch.setattr(home.display, "refresh", lambda *args, **kwargs: None)
+    owner = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []),
+                          None, SimpleNamespace()).home_owner
+    projected, encoded = [], []
+    process, encode = miloco_home._project_device, home_experience._json_bytes
+
+    def project(scope, device, *args):
+        projected.append(device["did"])
+        return process(scope, device, *args)
+
+    def serialize(row):
+        if isinstance(row, dict) and "readings" in row:
+            encoded.append(row["id"])
+        return encode(row)
+
+    def sample(did, key, value):
+        home.display.apply(did, {"iid": key, "code": 0, "value": value}, time.monotonic())
+
+    monkeypatch.setattr(miloco_home, "_project_device", project)
+    monkeypatch.setattr(home_experience, "_json_bytes", serialize)
+    try:
+        for did in ("light", "switch"):
+            for key, value in h.row(did)["values"].items():
+                sample(did, key, value)
+        first = json.loads(await owner.display_bytes(passive=True))
+        previous = home.display.projections["light"]
+        stale_at = datetime.now(UTC) + timedelta(seconds=29)
+        old_report = previous.result[2][0].received_at
+        old_age = previous.samples.start
+        projected.clear()
+        encoded.clear()
+        sample("light", "prop.7.1", False)
+        now = home.display.samples["light"]["prop.7.1"].wall_time
+        delta = json.loads(await owner.display_bytes(passive=True, known=first["display_token"]))
+        current = home.display.projections["light"]
+        assert delta["changed"] == [] and not projected and not encoded
+        assert now > old_report == previous.result[2][0].received_at
+        assert previous.card.samples is previous.samples and current.card.samples is current.samples
+        assert current.card is not previous.card
+        assert "prop.7.1" in previous.card.samples.expired(old_age + 30, stale_at)
+        assert "prop.7.1" not in current.card.samples.expired(old_age + 30, stale_at)
+        assert current.result[2][0].received_at == current.result[2][-1].received_at == now
+        assert current.result[3][0].as_of == now
+        assert current.result[1][0] is previous.result[1][0]
+        # 亮度变化时，电源继续保留最新接收时刻。
+        sample("light", "prop.7.2", 45)
+        changed = json.loads(await owner.display_bytes(passive=True, known=first["display_token"]))
+        assert len(changed["changed"]) == 1 and projected == ["light"]
+        fresh, _ = await home.display_snapshot(warm=False)
+        views = home.display.projections["light"].result
+        assert views[2][0].received_at == now
+        assert all(item in fresh.observations for item in views[2])
+        assert all(item in fresh.states for item in views[3])
+        assert not h.calls
+    finally:
+        await owner.close()
+
+
+def test_mixed_service_prioritizes_actual_control_over_sensor_power_flag():
+    from homeplane.miloco_display import _batches
+    from tests.miloco_household_fixture import device
+
+    spec = {"prop.2.1": dict(type_name="on", readable=True),
+            "prop.2.2": dict(type_name="occupancy-status", readable=True),
+            **device("switch")["spec"]}
+    first, rest = _batches({"mixed": dict(spec=spec)}, {"mixed": list(spec)})
+    assert first == ("mixed", ["prop.7.1"], False)
+    assert rest == ("mixed", ["prop.2.1", "prop.2.2"], True)
+
+
+@pytest.mark.asyncio
+async def test_slow_sensors_leave_cold_control_batches_available(household):
+    from tests.miloco_household_fixture import device
+
+    h, home = household, household.adapter
+    h.rows = [device(kind, did=str(n)) for n, kind in enumerate(["sensor", "switch"] * 17)]
+    await h.grants()
+    sensors = {row["did"] for row in h.rows if row["kind"] == "sensor"}
+    switches = {row["did"] for row in h.rows} - sensors
+    started, resumed = asyncio.Event(), asyncio.Event()
+    plans = []
+
+    async def upstream(req):
+        response = await h.serve(req)
+        if req.url.path.endswith("/status-batch"):
+            plan = set(json.loads(req.content))
+            plans.append(plan)
+            if plan & sensors:
+                started.set()
+                await resumed.wait()
+        return response
+
+    h.settings.transport = httpx.MockTransport(upstream)
+    await home.display_snapshot(warm=False, reuse=True)
+    h.devices.property_channel = (h.devices._origin, home.scope)
+    try:
+        assert not plans
+        await home.display_snapshot(reuse=True)
+        await asyncio.wait_for(started.wait(), 2)
+        assert not any(dids & switches and dids & sensors for dids in plans)
+        assert all(home.display.samples.get(did) for did in switches)
+        assert all(home.display.pending(did) for did in sensors)
+        resumed.set()
+        await home.display.task
+        assert all(0 < len(plan) <= 16 for plan in plans)
+        assert sum(map(len, plans)) == 34 and set.union(*plans) == switches | sensors
+        assert all(not home.display.pending(did) for did in switches | sensors)
+        assert not h.calls
+    finally:
+        resumed.set()
+
+
+@pytest.mark.asyncio
+async def test_renewed_multifield_control_uses_oldest_value_and_preserves_push(household, monkeypatch):
+    from tests.miloco_household_fixture import device
+
+    h, home = household, household.adapter
+    h.rows = [device("climate")]
+    h.row("climate")["values"]["prop.7.1"] = True
+    await home.display_snapshot(warm=False)
+    monkeypatch.setattr(home.display, "refresh", lambda *args, **kwargs: None)
+    home._receive(dict(kind="open", stream_id=str(uuid4()), seq=0, scope=home.scope))
+
+    async def sample(keys):
+        for row in h.status("climate", keys)["properties"]:
+            home.display.apply("climate", row, time.monotonic())
+        await home.display_snapshot(reuse=True)
+        return home.display.projections["climate"]
+
+    first = await sample(h.row("climate")["values"])
+    power, mode = "prop.7.1", "prop.7.2"
+    renewed = await sample([power])
+    assert renewed.result[0] is first.result[0]
+    assert renewed.result[2][-1].received_at == first.samples.by_iid[mode].wall_time
+    assert renewed.result[2][-1].received_at < renewed.samples.by_iid[power].wall_time
+    h.push("climate", mode, 1)
+    updated = await sample([power])
+    assert updated.result[0] is not renewed.result[0]
+    assert updated.properties[mode][1].source_reported_at is not None
+    assert updated.result[2][-1].source_reported_at is None
+    assert not h.calls

@@ -30,6 +30,50 @@ class DisplayProjection:
     properties: dict
     card: object | None = None
 
+    def renew(self, samples):
+        """同值轮询只更新接收时间。推送、属性缺失、类型或错误变化走完整投影。"""
+        previous = self.samples.by_iid
+        if previous.keys() != samples.keys():
+            return None
+        changed = {}
+        for iid, current in samples.items():
+            old = previous[iid]
+            if old.notice is not None or current.notice is not None:
+                return None
+            if current is old:
+                continue
+            row = current.row
+            if (type(row.get("code")) is not int or row["code"] != 0
+                    or type(old.row.get("code")) is not int or old.row != row
+                    or type(old.row.get("value")) is not type(row.get("value"))
+                    or type(row.get("value")) not in (str, int, bool, float)
+                    or (type(row["value"]) is float and row["value"].hex() != old.row["value"].hex())
+                    or iid not in self.properties):
+                return None
+            changed[iid] = current.wall_time
+        # 不修改已经交给其他窗口的对象，也不让一个属性的更新给同设备其他属性续期。
+        product, functions, observations, states, targets = self.result
+        properties = self.properties.copy()
+        reports, values = {}, {}
+        for iid, stamp in changed.items():
+            entity, report, state = properties[iid]
+            if report is not None:
+                reports[entity.id] = report.model_copy(update={"received_at": stamp})
+                values[state.id] = state.model_copy(update={"as_of": stamp})
+                properties[iid] = entity, reports[entity.id], values[state.id]
+        # 组合状态取所依赖读数中最早的时刻。没有完整依据时由原逻辑重算。
+        for target in targets:
+            required = target.latch_iids()
+            if not required or not all(iid in samples for iid in required):
+                return None
+            if any(iid in changed for iid in required):
+                stamp = min(samples[iid].wall_time for iid in required)
+                original = next(o for o in observations if o.entity_id == target.id)
+                reports[target.id] = original.model_copy(update={"received_at": stamp})
+        result = (product, functions, [reports.get(o.entity_id, o) for o in observations],
+                  [values.get(s.id, s) for s in states], targets)
+        return DisplayProjection(self.key, result, DisplaySamples(samples), properties, self.card)
+
     def unchanged_properties(self, samples):
         # 只有同一批已核验样本才能复用。时间戳相同的新上报也会产生新样本。
         previous = self.samples.by_iid
@@ -125,20 +169,31 @@ def _batches(devices, plan):
             yield did, iids, False
             continue
         spec = devices[did]['spec']
-        first = next((iid for name in primary for iid in iids if spec[iid].get('type_name') == name), iids[0])
+        # 传感器自身也可能带有 on。只有规格确认是控制所需的读数才提前。
+        controls = [iid for iid in iids if control_input(iid, spec[iid])]
+        candidates = controls or iids
+        first = next((iid for name in primary for iid in candidates
+                      if spec[iid].get('type_name') == name), candidates[0])
         yield did, [first], False
         tail.append((did, [iid for iid in iids if iid != first]))
     for did, iids in sorted(tail, key=lambda item: -len(item[1])):
         yield did, iids, True
 
 
-def _gateway_groups(parts, fallbacks):
-    # 仅在原组内分开交付，避免把分散在全屋的偶发超时集中给网关。
-    primary = [(did, keys) for did, keys, later in parts if not later]
+def _gateway_groups(parts, fallbacks, devices):
+    # 网关按整批交付，读数慢的传感器不能占住同一批开关。只依据本次请求的规格分组。
+    controls, sensors = [], []
+    for did, keys, later in parts:
+        if not later:
+            spec = devices[did]["spec"]
+            group = controls if any(control_input(iid, spec[iid]) for iid in keys) else sensors
+            group.append((did, keys))
+    # 在各组内分离已知慢属性，避免把分散在全屋的偶发超时集中给网关。
     retries = []
-    for start in range(0, len(primary), 16):
+    chunks = (items[i:i + 16] for items in (controls, sensors) for i in range(0, len(items), 16))
+    for chunk in chunks:
         direct, retry = {}, {}
-        for did, keys in primary[start:start + 16]:
+        for did, keys in chunk:
             for key in keys:
                 group = retry if (did, key) in fallbacks else direct
                 group.setdefault(did, []).append(key)
@@ -416,7 +471,7 @@ class DisplayReadings:
                             async with self._batches:
                                 await backfill(read, chunk, sync=False)
 
-                        for chunk in _gateway_groups(parts, getattr(read, "fallbacks", ())):
+                        for chunk in _gateway_groups(parts, getattr(read, "fallbacks", ()), devices):
                             group.create_task(local(chunk))
                         parts = [item for item in parts if item[2]]
                     pending = iter(parts)

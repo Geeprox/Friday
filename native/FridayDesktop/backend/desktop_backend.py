@@ -99,7 +99,8 @@ async def real_adapter():
     settings = home_settings()
     adapter = MilocoHome(MilocoDevices(settings))
     try:
-        snapshot, _ = await adapter.display_snapshot(warm=False)
+        # 首次建联只读授权目录。保留设备结构，首页复核目录后可直接使用，不在后台启动设备补读。
+        snapshot, _ = await adapter.display_snapshot(warm=False, reuse=True)
     except Exception as error:
         await adapter.close()
         code = failure_code(error)
