@@ -237,8 +237,11 @@ class DisplayReadings:
         else:
             self.failures.get(did, {}).pop(key, None)
         values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice, read_started)
-        if (prior is None or not prior.fresh(now, values[key].wall_time) or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
-                or (prior.notice is None) != (notice is None)):
+        # 同值推送也会更新页面的读数时刻。相同时间的重放无需再通知，补读仍沿用原节奏。
+        if (prior is None or not prior.fresh(now, values[key].wall_time)
+                or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
+                or (prior.notice is None) != (notice is None)
+                or (notice and notice[2] == "iot_push" and notice[1] > prior.origin)):
             self.signal()
 
     def accept(self, device, rows, started, received):

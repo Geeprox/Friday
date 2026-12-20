@@ -1403,3 +1403,50 @@ def test_push_order_uses_report_time_and_inflight_interval(monkeypatch):
     push(False, 1.5, 4)
     push(False, .6, 5, "iot_reconcile")
     assert read() is current
+
+
+@pytest.mark.asyncio
+async def test_new_report_time_notifies_visible_page_without_retriggering_control(household):
+    h, home = household, household.adapter
+    from datetime import datetime
+    from tests.miloco_household_fixture import device
+
+    h.rows.append(device('sensor'))
+    await h.start_stream()
+    router = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []), None, SimpleNamespace())
+    route = next(r for r in router.routes if getattr(r, 'path', None) == '/api/home/updates')
+    stream = (await route.endpoint()).body_iterator
+    owner = router.home_owner
+    try:
+        first = json.loads(await owner.display_bytes(passive=True))
+        await anext(stream)
+        previous = home.display.samples['sensor']['prop.7.1']
+        stamp = round(previous.origin.timestamp() * 1000)
+        await asyncio.sleep(.005)
+
+        def report(ms):
+            h.seq += 1
+            home._receive(dict(kind='property', seq=h.seq, stream_id=home.connection_id, scope=home.scope,
+                               did='sensor', iid='prop.7.1', value=previous.row['value'], source='iot_push',
+                               received_at_ms=ms, report_kind='report'))
+
+        changed = home.display.changed
+        report(stamp)
+        report(stamp - 1)
+        assert not changed.is_set()
+        report(stamp + 1)
+        assert changed.is_set()
+        assert await asyncio.wait_for(anext(stream), 2) == f'data: {home.display.revision}\n\n'
+        assert home._events[-1].kind == 'source-report'
+        assert not home._events[-1].payload['trigger_eligible']
+        next_page = json.loads(await owner.display_bytes(passive=True, known=first['display_token']))
+        assert next_page['display_base'] == first['display_token']
+        assert len(next_page['changed']) == 1
+        reading = next_page['changed'][0]['readings'][0]
+        assert round(datetime.fromisoformat(reading['reported_at']).timestamp() * 1000) == stamp + 1
+        assert next_page['display_revision'] != first['display_revision']
+        updated = home.display.samples['sensor']['prop.7.1']
+        assert updated.row == previous.row and round(updated.origin.timestamp() * 1000) == stamp + 1
+    finally:
+        await stream.aclose()
+        await owner.close()
