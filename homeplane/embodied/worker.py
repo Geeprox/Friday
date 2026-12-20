@@ -132,6 +132,7 @@ from homeplane.embodied.safety import SafetyRuntime, SafetyStore
 from .care_activity import CareActivity
 safety = SafetyRuntime(SafetyStore(PRIVATE / "safety.sqlite"), labels=identity_store.labels,
                        activity=CareActivity.from_capture_environment())
+wall.regions = safety.activity.regions if safety.activity is not None else None
 identities = IdentitySession(identity_store, SELECTED["id"], SESSION, MODELS)
 
 
@@ -217,6 +218,7 @@ def clear_camera(camera_id):
 
 
 def clear_camera_view(camera_id):
+    wall.moving(camera_id)
     safety.clear_view(camera_id)
     clear_interactions(camera_id, keep_wake=True)
 
@@ -468,6 +470,7 @@ async def motor_step(direction, observed=None, expected_intent=None, decision_cu
         motor_last_sent = now
         state['_patrol_view'] = state['room_coverage'] = state['room_view_source'] = None
         state['_coverage_adjusting'] = True
+        wall.moving(SELECTED['id'])
         state['scene'] = {'objects': []}
         identities.discard()
         fleet.clear(SELECTED['id'])
@@ -661,7 +664,7 @@ async def notify():
         changed.notify_all()
 
 
-def view(*, scope='full'):
+def view(*, scope='full', history=False):
     """在同一时刻判定画面新鲜度。健康探针、预览和看护采样无需生成全屋交互状态。"""
     now = time.monotonic()
     received = state.get('received_at')
@@ -728,6 +731,8 @@ def view(*, scope='full'):
         preview = wall.frame(session['camera']) if session['state'] not in {'stopped', 'shutter_closed'} else None
         session['preview_fresh'] = preview is not None
         session['preview_at'] = preview[1] if preview is not None else None
+        if scope == 'coverage' and history:
+            session['frame_history'] = wall.history[session['camera']].snapshot(time.time())
         session['capture_gaps'] = list(wall.capture_gaps.get(session['camera'], ()))
         session['capture_interrupted_at'] = interrupted.get(session['camera'])
         session['capture_preview_at'] = recovered_preview.get(session['camera'])
@@ -737,7 +742,7 @@ def view(*, scope='full'):
     if scope == 'coverage':
         fields = ('camera', 'state', 'recognition', 'source_context', 'frames', 'frame_counter_id',
                   'recognition_at', 'view_state', 'error_stage', 'latency_ms', 'care_regions',
-                  'preview_fresh', 'preview_at', 'capture_gaps', 'capture_interrupted_at', 'capture_preview_at')
+                  'preview_fresh', 'preview_at', 'frame_history', 'capture_gaps', 'capture_interrupted_at', 'capture_preview_at')
         return dict(status=status, camera_sessions=[{key: row[key] for key in fields if key in row}
                                                     for row in result['camera_sessions']])
     result['party_camera'] = party_camera.status(camera=SELECTED['id'],session=state.get('session_id'),
@@ -1330,7 +1335,12 @@ async def run_source(my_generation):
                     hardware_decoding=item.get("hardware_decoding"),
                     pipeline_ms=round((time.time() - item["received_at"]) * 1000, 1),
                 )
-                wall.recognition_published(SELECTED['id'], wall_epoch)
+                registration = (layout.get('registration') or {}).get('status')
+                published_view = ('adjusting' if registration in ('moving', 'settling') else
+                                  'unknown' if not layout or scene_visible is None else
+                                  'usable' if scene_visible else 'limited')
+                wall.recognition_published(SELECTED['id'], wall_epoch, received_at=item['received_at'],
+                                           view=published_view)
                 latest = now
                 await notify()
         finally:
@@ -2000,6 +2010,11 @@ async def health():
 @app.get("/api/coverage")
 async def coverage():
     return view(scope='coverage')
+
+
+@app.get("/api/coverage/sample")
+async def coverage_sample():
+    return view(scope='coverage', history=True)
 
 
 @app.get("/api/status")

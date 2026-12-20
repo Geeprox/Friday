@@ -11,13 +11,14 @@ from typing import NamedTuple
 
 import httpx
 
-from . import care_health
+from . import care_frames, care_health
+from .embodied.frame_history import FRESH, VIEWS
 from .embodied.care_regions import CARE_REGIONS
 from .embodied.paths import reading_configuration
 
 LOGGER = logging.getLogger(__name__)
 POLL_SECONDS = 5
-RECOGNITION_FRESH_SECONDS = 1.5
+RECOGNITION_FRESH_SECONDS = FRESH
 
 
 class Signal(NamedTuple):
@@ -37,6 +38,7 @@ class CaptureGap(NamedTuple):
     start: float
     end: float
     preview_at: float | None
+    category: str = "camera"
 
 
 class CaptureEvidence(NamedTuple):
@@ -70,7 +72,7 @@ def capture_evidence(session, signal, at, after):
 
 def _fresh_stamp(session, field, at, seconds):
     if field not in session:
-        return True
+        return "frame_history" not in session
     stamp = session[field]
     return type(stamp) in (int, float) and 0 <= at - stamp <= seconds
 
@@ -217,7 +219,8 @@ class CareCoverage:
         self.db.close()
 
     async def _run(self, service, roster, admitted):
-        read_status = getattr(service, "coverage_status", service.status)
+        read_status = (getattr(service, "coverage_sample", None)
+                       or getattr(service, "coverage_status", None) or service.status)
         while True:
             began = self.steady()
             try:
@@ -230,7 +233,7 @@ class CareCoverage:
                         try:
                             async with asyncio.timeout(self.poll / 2):
                                 status = await read_status()
-                        except (TimeoutError, OSError, ValueError, httpx.HTTPError):
+                        except (TimeoutError, OSError, ValueError, KeyError, RuntimeError, httpx.HTTPError):
                             status = {"owned": False, "camera_sessions": [],
                                       "capture_enabled": getattr(service, "capture_enabled", None)}
                         if not admitted():
@@ -240,6 +243,11 @@ class CareCoverage:
                         else:
                             self.previous.clear()
                 self.error = None
+            except (ValueError, KeyError, TypeError, OverflowError):
+                self.previous.clear()
+                if self.error is None:
+                    LOGGER.warning("镜头名单或覆盖回执格式异常，等待下一次采样。")
+                self.error = "coverage_input_invalid"
             except (OSError, sqlite3.Error):
                 self.previous.clear()
                 if self.error is None:
@@ -248,8 +256,13 @@ class CareCoverage:
             await asyncio.sleep(max(0, self.poll - (self.steady() - began)))
 
     def observe(self, sources, status, *, at, tick):
-        sessions = {session["camera"]: session for session in (status.get("camera_sessions") or ())
-                    if isinstance(session, dict) and isinstance(session.get("camera"), str)}
+        sessions = {}
+        rows = status.get("camera_sessions")
+        for session in rows if isinstance(rows, (list, tuple)) else ():
+            if isinstance(session, dict) and isinstance(session.get("camera"), str):
+                camera = session["camera"]
+                # 同一通道出现两份状态时，不能用最后一份覆盖前一份。
+                sessions[camera] = session if camera not in sessions else None
         next_sample = {}
         signals = {}
         captures = {}
@@ -288,9 +301,16 @@ class CareCoverage:
                     ON CONFLICT(camera,source) DO UPDATE SET
                         name=excluded.name, last_at=excluded.last_at, retired_at=NULL
                 """, (*key, device["name"], at, at))
+                tracked = "frame_history" in session
                 if elapsed and before:
-                    self._record_interval(key, before, at, signal, evidence)
-                next_sample[key] = (at, tick, signal, serialized)
+                    if tracked or before[4]:
+                        history = session.get("frame_history") if (
+                            status.get("owned") and status.get("capture_enabled") is True
+                            and session.get("source_context") == key[1]) else None
+                        captures[key] = self._record_frames(key, before, at, signal, evidence, history)
+                    else:
+                        self._record_interval(key, before, at, signal, evidence)
+                next_sample[key] = (at, tick, signal, serialized, tracked)
             if signals:
                 enabled = status.get("capture_enabled") is True and any(
                     signal.feed != "paused" for _, signal in signals.values())
@@ -330,8 +350,50 @@ class CareCoverage:
             return span
         return 0.
 
+    def _record_frames(self, key, previous, at, signal, evidence, history):
+        start, _, before, _, _ = previous
+        if before.feed == signal.feed == "paused" and history is None:
+            self._extend(key, start, at, before, "{}")
+            return evidence
+        gaps = (*evidence.completed, evidence.active) if evidence.active is not None else evidence.completed
+        try:
+            parts = care_frames.split(history, start, at, gaps)
+        except ValueError:
+            self._extend(key, start, at, UNSAMPLED, "{}")
+            return evidence
+
+        interruptions = []
+        active = None
+        for i, (left, right, kind, areas) in enumerate(parts):
+            if kind in VIEWS:
+                part = CAPTURE_RECOVERED if kind == "unknown" else Signal("live", "running", kind, kind)
+            elif kind in ("preview", "restarting"):
+                part = CAPTURE_PREVIEW
+                # 有预览而无新识别，且两端有明确的识别依据。不能把初次等待或隐私遮蔽当故障。
+                if kind == "preview" and not gaps and before.feed != "paused" and signal.feed != "paused":
+                    entered = (parts[i-1][2] in VIEWS if i else
+                               before.recognition == "running" or before.reason == "recognition_delayed")
+                    if entered and i + 1 < len(parts) and parts[i+1][2] in VIEWS:
+                        interruptions.append(CaptureGap(left, right, left, "recognition"))
+                    elif entered and right == at and signal.reason == "recognition_delayed":
+                        active = CaptureGap(left, right, left, "recognition")
+            elif kind == "lost":
+                part = CAPTURE_LOST
+            elif before.feed == signal.feed == "paused":
+                part = before
+            elif signal.feed == "paused" and right == at:
+                part = signal
+            elif not i and before.feed != "live":
+                part = before
+            else:
+                part = UNSAMPLED
+            self._extend(key, left, right, part, json.dumps(areas, sort_keys=True))
+        if interruptions or active:
+            return CaptureEvidence(tuple(interruptions), active)
+        return evidence
+
     def _record_interval(self, key, previous, at, signal, evidence):
-        cursor, _, before, regions = previous
+        cursor, _, before, regions, _ = previous
         gaps = (*evidence.completed, evidence.active) if evidence.active is not None else evidence.completed
         if before.feed == "paused" or before.reason in ("worker_unreadable", "worker_stopped"):
             gaps = ()

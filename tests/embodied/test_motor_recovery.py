@@ -7,7 +7,7 @@ from pathlib import Path
 import secrets
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -152,7 +152,7 @@ def primary_scope():
                  SELECTED=dict(id='synthetic'), motor_sequence=0, motion_generation=0,
                  motor_last_sent=-100, motor_waiters={}, room_lock=asyncio.Lock(),calibration_frames=CalibrationFrames(),
                  room=SimpleNamespace(expect_motion=noop), identities=SimpleNamespace(discard=noop),
-                 safety=SimpleNamespace(clear_view=noop),
+                 safety=SimpleNamespace(clear_view=noop), wall=SimpleNamespace(moving=Mock()),
                  fleet=SimpleNamespace(clear=noop),
                  home=SimpleNamespace(selected=True, epoch=0, vad=[], pending_audio=None,
                                       runtime_log=SimpleNamespace(record=noop)))
@@ -209,6 +209,7 @@ async def test_primary_reserves_motion_before_first_await_and_bounds_child_comma
     finally:
         release.set()
         await first
+    scope['wall'].moving.assert_called_once_with(scope['SELECTED']['id'])
     assert len(sent) == 1 and not scope['motor_waiters']
     assert 0 < sent[0]['expires_mono'] - time.monotonic() <= 1.5
 

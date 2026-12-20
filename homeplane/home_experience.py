@@ -531,13 +531,15 @@ class HomeExperience:
                     if alias:
                         named_control = True
                     attrs=native.attributes() if native else {}
+                    if native and e.kind == 'cover':
+                        attrs.update(native.cover_display())
                     o=control_readings.get(e.id)
                     state=control_states.get(e.id)
                     controls.append(dict(id=e.id,name=alias.get('name') or control_name(e.name,device.name),
                         kind=alias.get('kind')or e.kind,capabilities=caps,state_version=e.state_version,
                         value=o.value if o else None,available=native.online if native else bool(o and o.transport_health=='online' and o.value not in (None,'unknown','unavailable')),
                         quality=state.quality if state else 'unknown',
-                        attributes={k:attrs[k]for k in ('brightness','color_temp_kelvin','color_temp','temperature','current_temperature','current_position','current_tilt_position','position_semantics','feedback_quality','requested_position','percentage','hvac_modes','fan_modes','fan_mode','hvac_action','unit_of_measurement','volume_level','is_volume_muted','media_title','source','humidity','current_humidity','mode','operation_mode','operation_list')if k in attrs}))
+                        attributes={k:attrs[k]for k in ('brightness','color_temp_kelvin','color_temp','temperature','current_temperature','current_position','current_tilt_position','cover_diagnostic','cover_status_code','reported_position','position_semantics','feedback_quality','requested_position','percentage','hvac_modes','fan_modes','fan_mode','hvac_action','unit_of_measurement','volume_level','is_volume_muted','media_title','source','humidity','current_humidity','mode','operation_mode','operation_list')if k in attrs}))
                 native_iid = next((b.external_id for b in e.bindings if b.source == 'miloco-iid'), '') if scope else ''
                 native_reading = native_iid and e.kind == 'sensor'
                 if automation and live and native_reading:

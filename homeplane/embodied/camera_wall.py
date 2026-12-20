@@ -3,6 +3,7 @@ import math
 import time
 from collections import deque
 
+from .frame_history import FrameHistory
 from .media_packet import media_bytes
 from .video_relay import VideoRelay
 
@@ -11,6 +12,8 @@ class CameraWall:
     def __init__(self, cameras, *, clock=time.time):
         self.cameras = tuple(dict(id=c['id'], name=c['name'], room=c['room']) for c in cameras)
         self.clock = clock
+        self.history = {c['id']: FrameHistory() for c in cameras}
+        self.regions = None
         self.frames = {}
         self.stills = {}
         self.epochs = {c['id']: 0 for c in cameras}
@@ -25,6 +28,7 @@ class CameraWall:
         self.toast_sequence=0
 
     def begin(self, camera):
+        self.history[camera].clear(self.clock())
         self.epochs[camera] += 1
         self.frames.pop(camera, None)
         self.stills.pop(camera,None)
@@ -37,6 +41,7 @@ class CameraWall:
 
     def clear(self, camera, epoch, *, interrupted=None):
         if self.epochs[camera] == epoch:
+            self.history[camera].clear(self.clock())
             # 暂停清掉待恢复状态。连续重连失败沿用第一次已确认的断流时间。
             if interrupted is True:
                 self.capture_interrupted_at.setdefault(camera, self.clock())
@@ -54,19 +59,27 @@ class CameraWall:
         self.capture_interrupted_at.pop(camera, None)
         self.capture_preview_at.pop(camera, None)
 
-    def recognition_published(self, camera, epoch):
+    def recognition_published(self, camera, epoch, *, received_at, view):
         if self.epochs[camera] != epoch:
+            return
+        now = self.clock()
+        regions = self.regions(camera) if self.regions and view == 'usable' else None
+        if not self.history[camera].publish(now, received_at, view, regions):
             return
         started = self.capture_interrupted_at.pop(camera, None)
         preview_at = self.capture_preview_at.pop(camera, None)
-        if started is not None and started < (ended := self.clock()):
-            receipt = dict(started_at=started, ended_at=ended)
-            if preview_at is not None and started <= preview_at <= ended:
+        if started is not None and started < now:
+            receipt = dict(started_at=started, ended_at=now)
+            if preview_at is not None and started <= preview_at <= now:
                 receipt["preview_recovered_at"] = preview_at
             self.capture_gaps[camera].append(receipt)
 
+    def moving(self, camera):
+        self.history[camera].moving(self.clock())
+
     def clear_observation(self, camera):
         """Retire overlays/labels while keeping the live transport epoch."""
+        self.history[camera].clear(self.clock(), preview=False)
         self.observations.pop(camera, None)
         self.toasts.pop(camera, None)
         self.gestures.pop(camera, None)
@@ -87,6 +100,7 @@ class CameraWall:
         if not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):return
         old = self.frames.get(camera)
         if old and old[1] >= at:return
+        self.history[camera].show(self.clock(), at)
         self.frames[camera] = (jpeg, at)
         started = self.capture_interrupted_at.get(camera)
         if started is not None and at >= started:

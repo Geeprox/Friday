@@ -258,13 +258,17 @@ class EmbodiedService:
             return None
         return self._game_source(), self._power_revision, int(config["viewer_port"]), sources
 
-    async def coverage_status(self):
+    async def coverage_sample(self):
+        """只有覆盖记录任务需要两次采样之间的帧区间。"""
+        return await self.coverage_status(history=True)
+
+    async def coverage_status(self, *, history=False):
         """看护只读使用与完整状态相同的换源、暂停及退出判定。"""
-        report = await self.status(coverage=True)
+        report = await self.status(coverage=True, history=history)
         return {key: report[key] for key in ('owned', 'state', 'capture_enabled', 'camera_sessions')
                 if key in report}
 
-    async def status(self, *, coverage=False):
+    async def status(self, *, coverage=False, history=False):
         source = self._game_source()
         base = dict(
             configured=self.configured(),
@@ -287,7 +291,10 @@ class EmbodiedService:
         if self.process is not None and self.process.returncode is None:
             base.update(owned=True, state="connecting")
             try:
-                value = await self.request("/api/coverage" if coverage else "/api/status")
+                path = "/api/coverage" if coverage else "/api/status"
+                if coverage and history:
+                    path += "/sample"
+                value = await self.request(path)
                 if not isinstance(value, dict):
                     raise ValueError('game_state_unavailable')
                 base.update(

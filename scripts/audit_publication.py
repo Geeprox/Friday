@@ -53,6 +53,8 @@ SYNTHETIC_MEDIA = {
         '61cbe26f3faef8e7ccbdfb44a0e1f274165feb79162f942be555e6a903365723',
     'docs/screenshots/furniture-editor.png':
         '2dd7f2a3c313615c3858d3e9baf310285c34015a27c0a25620e3c5816ed584f9',
+    'docs/screenshots/cover-report.png':
+        'e35d75d0caaeaa286014431358cfaaa73929c5b48a7396071f584c9a0b21fc84',
     'docs/screenshots/miloco-reauthorize.png':
         'a682e643bac58856836006f1c3e4ad132f8aa38b0e9e0889632f016a2a879b18',
     'docs/screenshots/ktv-stage-preview.png':

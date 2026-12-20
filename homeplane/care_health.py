@@ -48,18 +48,18 @@ def _observe(db, key, name, category, active, at, previous, elapsed, capture_sta
         """, (name, category, at, duration, confirmed, *key))
 
 
-def _recovered_capture(db, key, name, prior, start, end):
+def _recovered_capture(db, key, name, prior, start, end, category):
     if prior is None or prior["started"] >= end:
-        record_closed_interval(db, key, name, "camera", start, end, "recovered")
+        record_closed_interval(db, key, name, category, start, end, "recovered")
         return prior
     # 保持故障的开始键，已经排队或送达的提醒继续关联同一条恢复记录。
     tail = max(0., end - max(start, prior["observed"]))
     confirmed = end - max(start, prior["started"])
     db.execute("""
-        UPDATE care_faults SET name=?,latest='camera',observed=?,ended=?,outcome='recovered',
+        UPDATE care_faults SET name=?,latest=?,observed=?,ended=?,outcome='recovered',
           confirmed_seconds=MAX(confirmed_seconds+?,?)
         WHERE camera=? AND source=? AND ended IS NULL
-    """, (name, end, end, tail, confirmed, *key))
+    """, (name, category, end, end, tail, confirmed, *key))
     return None
 
 
@@ -75,7 +75,7 @@ def observe_faults(db, status, signals, at, previous, elapsed, captures):
     recognized = any(signal.feed == "live" and signal.recognition == "running"
                      for _, signal in signals.values())
     unresponsive = all(signal.reason == "worker_unreadable" for _, signal in signals.values())
-    stopped = not status.get("owned") and status.get("state") in {"stopped", "restore_pending"}
+    stopped = not status.get("owned") and status.get("state") in ("stopped", "restore_pending")
     service_kind = None
     if not paused:
         if stopped or unresponsive:
@@ -98,9 +98,9 @@ def observe_faults(db, status, signals, at, previous, elapsed, captures):
         prior = active.get(key)
         evidence = captures[key]
         for gap in evidence.completed:
-            prior = _recovered_capture(db, key, name, prior, gap.start, gap.end)
+            prior = _recovered_capture(db, key, name, prior, gap.start, gap.end, gap.category)
         capture_start = evidence.active.start if evidence.active is not None else None
-        category = "camera" if capture_start is not None else CAMERA_FAULT.get(signal.reason)
+        category = evidence.active.category if capture_start is not None else CAMERA_FAULT.get(signal.reason)
         if category is not None:
             _observe(db, key, name, category, prior, at, previous, elapsed, capture_start)
         elif prior is not None:

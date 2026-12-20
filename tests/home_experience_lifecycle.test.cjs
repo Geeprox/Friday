@@ -396,3 +396,14 @@ test('跨块读取回看列表，首批和最终结果分离，断流时不能�
   assert.ok(closed);
  }
 });
+
+test('窗帘仅显示设备明确上报的数值，待更新或离线时清除诊断提示',()=>{
+ const read=vm.runInNewContext(source.slice(source.indexOf('const modeNames='),source.indexOf('export function mountExperience'))+'\nstateText');
+ const curtain={kind:'cover',value:null,available:true,attributes:{cover_diagnostic:'unknown',cover_status_code:23,reported_position:0}};
+ assert.equal(read(curtain),'设备上报 0% · 未知状态码 23');
+ assert.equal(read({...curtain,pending:true}),'待更新');
+ assert.equal(read({...curtain,available:false}),'设备离线');
+ assert.equal(read({...curtain,attributes:{cover_diagnostic:'not_reported',requested_position:100}}),'位置待确认 · 故障状态待更新');
+ assert.equal(read({...curtain,attributes:{cover_diagnostic:'fault',cover_status_code:1}}),'设备报错 1 · 位置待确认');
+ assert.equal(read({...curtain,value:'closed',attributes:{current_position:0}}),'关闭');
+});

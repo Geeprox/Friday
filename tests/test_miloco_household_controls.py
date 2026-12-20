@@ -534,3 +534,35 @@ async def test_cover_preflight_finishes_the_original_plan_without_sending(tmp_pa
         assert await house.core.actions.execute(trace.action_id) == result
     finally:
         house.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,diagnostic", [(0, None), (1, "fault"), (19, "unknown")])
+async def test_status_code_does_not_promote_unverified_curtain_readings(tmp_path, fault, diagnostic):
+    pct = dict(unit="percentage", scale=[0, 100, 1])
+    house = House(tmp_path, "curtain", [
+        (prop("target-position", "uint8", **pct), 80),
+        (prop("current-position", "uint8", write=False, **pct), 0),
+        (prop("fault", "uint8", write=False, choices={"No Faults": 0, "blocked": 1}), fault),
+    ])
+    try:
+        await house.grant_all()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=house.app),
+                                     base_url="http://127.0.0.1:8740") as client:
+            [card] = (await client.get("/api/home/overview")).json()["devices"]
+        [control] = card["controls"]
+        attrs = control["attributes"]
+        assert attrs.get("cover_diagnostic") == diagnostic
+        if diagnostic:
+            assert attrs["reported_position"] == 0
+            assert attrs["cover_status_code"] == fault
+            assert control["value"] is None and "current_position" not in attrs
+            target = house.home_adapter.household_controls[control["id"]]
+            assert target.cover_status()["position"] is None
+            assert "reported_position" not in target.attributes()
+        else:
+            assert attrs["current_position"] == 0 and control["value"] == "closed"
+            assert "reported_position" not in attrs
+        assert not house.controls
+    finally:
+        house.close()

@@ -38,13 +38,13 @@ def test_capture_gap_uses_the_first_lost_epoch_and_current_recognition():
     now[0] = 12
     current = wall.begin(camera)
     wall.offer(camera, retry, packet(12))
-    wall.recognition_published(camera, old)
+    wall.recognition_published(camera, old, received_at=now[0], view="usable")
     assert not wall.capture_gaps[camera] and camera not in wall.capture_preview_at
     now[0] = 12.5
     wall.offer(camera, current, packet(12.25))
     now[0] = 13
-    wall.recognition_published(camera, current)
-    wall.recognition_published(camera, current)
+    wall.recognition_published(camera, current, received_at=now[0], view="usable")
+    wall.recognition_published(camera, current, received_at=now[0], view="usable")
     assert list(wall.capture_gaps[camera]) == [dict(started_at=10, preview_recovered_at=12.25, ended_at=13)]
     assert not wall.capture_gaps[CAMERAS[1]["id"]]
 
@@ -52,7 +52,7 @@ def test_capture_gap_uses_the_first_lost_epoch_and_current_recognition():
     retry = wall.begin(camera)
     wall.clear(camera, retry, interrupted=False)
     now[0] = 15
-    wall.recognition_published(camera, wall.begin(camera))
+    wall.recognition_published(camera, wall.begin(camera), received_at=now[0], view="usable")
     assert len(wall.capture_gaps[camera]) == 1
 
 

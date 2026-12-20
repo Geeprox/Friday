@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from homeplane.embodied import service
+from homeplane.embodied.frame_history import FrameHistory
 from tests.embodied.test_camera_audio import actual, CAMERA
 
 
@@ -32,7 +33,8 @@ def fixture(tmp_path):
         configuration=lambda: {'cameras': cameras},
         previews=SimpleNamespace(status=lambda cid: dict(camera=cid, state='live', recognition='running',
             recognition_at=100., frames=12, source_context=cid, view_state='usable', people=5, timing='private')),
-        wall=SimpleNamespace(frame=lambda _: (b'private', 100.), capture_gaps={
+        wall=SimpleNamespace(history={c["id"]: FrameHistory() for c in cameras},
+                             frame=lambda _: (b'private', 100.), capture_gaps={
             CAMERA['id']: [dict(started_at=99., ended_at=100.)]}))
     return scope, actual(WORKER, 'view', scope), homes
 
@@ -41,7 +43,8 @@ def test_reading_coverage_never_builds_diagnostics_or_game_state(tmp_path):
     scope, view, homes = fixture(tmp_path)
     assert view(scope='health')['status'] == 'live'
     assert view(scope='primary')['recognition'] == 'running'
-    report = view(scope='coverage')
+    assert all('frame_history' not in row for row in view(scope='coverage')['camera_sessions'])
+    report = view(scope='coverage', history=True)
     assert 'private' not in json.dumps(report)
     assert all(h.public.call_count == 0 for h in homes.values())
     scope['games'].viewer_state.assert_not_called()
@@ -52,7 +55,9 @@ def test_reading_coverage_never_builds_diagnostics_or_game_state(tmp_path):
     assert [r['camera'] for r in full['voice_sessions']] == list(homes)
     assert all(r['last_transcript'] == 'private' for r in full['voice_sessions'])
     for row, source in zip(report['camera_sessions'], full['camera_sessions'], strict=True):
-        assert row.items() <= source.items()
+        assert "frame_history" not in source
+        assert row["frame_history"] == dict(at=100.1, preview=[], recognition=[])
+        assert {k: v for k, v in row.items() if k != "frame_history"}.items() <= source.items()
         assert row['care_regions'] == {'bed': 'visible'}
         assert row['recognition_at'] == row['preview_at'] == 100.
     assert report['camera_sessions'][0]['capture_gaps'] == [dict(started_at=99., ended_at=100.)]
@@ -69,19 +74,20 @@ def test_future_missing_or_expired_photos_cannot_be_reported_live(tmp_path, rece
 
 
 @pytest.mark.asyncio
-async def test_coverage_rejects_an_owner_change_during_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("history", [False, True])
+async def test_coverage_rejects_an_owner_change_during_read(tmp_path, monkeypatch, history):
     owner = service.EmbodiedService()
     owner.process = SimpleNamespace(returncode=None)
     monkeypatch.setattr(service, 'PRIVATE', tmp_path)
     monkeypatch.setattr(service, 'configuration', lambda: dict(cameras=[CAMERA]))
     monkeypatch.setattr(owner, 'configured', lambda: True)
     async def read(path):
-        assert path == '/api/coverage'
+        assert path == ('/api/coverage/sample' if history else '/api/coverage')
         owner.capture_enabled = False
         return dict(status='live', camera_sessions=[{'camera': CAMERA['id']}])
     owner.request = read
     try:
-        report = await owner.coverage_status()
+        report = await (owner.coverage_sample() if history else owner.coverage_status())
         assert report == dict(owned=False, state='unavailable', capture_enabled=False, camera_sessions=[])
     finally:
         await owner.client.aclose()

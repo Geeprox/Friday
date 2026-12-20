@@ -713,7 +713,8 @@ class PreviewPool:
                         latency_ms=round(age * 1000, 1) if recognizer is not None and 0 <= age <= 1.5 else None,
                     )
                     if self.wall and recognizer is not None:
-                        self.wall.recognition_published(selected['id'], wall_epoch)
+                        self.wall.recognition_published(selected['id'], wall_epoch, received_at=packet['received_at'],
+                                                        view=item.get('view_state'))
                 elif packet.get("type") == "error":
                     break
             if not item["privacy_closed"]:

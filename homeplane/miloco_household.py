@@ -278,8 +278,8 @@ class Target:
             revisions[field.iid] = field.spec["revision"]
         return values, revisions
 
-    def cover_feedback(self, raw):
-        """读取窗帘实际反馈，并保留故障和运动状态。"""
+    def _cover_reports(self, raw):
+        """解析可读属性。设备上报的位置尚未通过故障状态核验。"""
         actual = {}
         for name in ("fault", "status", "current-position", "current-angle"):
             pair = self.properties.get(name)
@@ -297,10 +297,32 @@ class Target:
             elif (self.feedback_quality != "unreliable" and _range(spec, {"percentage"}, 0, 100)
                   and type(value) in (int, float) and 0 <= value <= 100):
                 actual[name] = value
+        return actual
+
+    def cover_feedback(self, raw):
+        """只有读到明确无故障的位置才能用于指令确认、手势及自动化。"""
+        actual = self._cover_reports(raw)
         if "fault" in self.properties and actual.get("fault") != "clear":
             actual.pop("current-position", None)
             actual.pop("current-angle", None)
         return actual
+
+    def cover_display(self):
+        """详情页单列未确认的数值，与目标属性和可用于动作判断的状态隔离。"""
+        if self.kind != "cover" or not self.online or "fault" not in self.properties:
+            return {}
+        report = self._cover_reports(self.raw)
+        if report.get("fault") == "clear":
+            return {}
+        result = {"cover_diagnostic": "not_reported"}
+        if report.get("fault") is not None:
+            code = self.raw.get(self.properties["fault"][0])
+            result["cover_diagnostic"] = "unknown" if report["fault"] == "unknown" else "fault"
+            if type(code) is int and -(2**31) <= code < 2**32:
+                result["cover_status_code"] = code
+        if self.position_semantics == "travel" and "current-position" in report:
+            result["reported_position"] = report["current-position"]
+        return result
 
     def cover_status(self):
         if not self.online:
