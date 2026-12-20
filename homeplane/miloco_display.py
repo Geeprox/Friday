@@ -27,7 +27,14 @@ class DisplayProjection:
     key: tuple
     result: tuple
     samples: DisplaySamples
+    properties: dict
     card: object | None = None
+
+    def unchanged_properties(self, samples):
+        # 只有同一批已核验样本才能复用。时间戳相同的新上报也会产生新样本。
+        previous = self.samples.by_iid
+        return {iid: part for iid, part in self.properties.items()
+                if samples.get(iid) is previous.get(iid)}
 
 
 @dataclass(frozen=True)
@@ -51,18 +58,21 @@ class DisplaySamples:
     """同一份投影的样本共享一段有效期。只有越界时才逐项检查。"""
 
     def __init__(self, samples):
-        self.samples = samples
+        self.by_iid = samples
         if samples:
             ticks = [s.received for s in samples.values()]
             clocks = [s.origin for s in samples.values()]
             self.start, self.end = max(ticks), min(ticks) + MAX_AGE
             self.earliest, self.latest = min(clocks), max(clocks)
 
+    def matches(self, stamps, values):
+        return len(self.by_iid) == len(stamps) and all(self.by_iid.get(iid) is values[iid] for iid in stamps)
+
     def expired(self, now, wall):
-        if not self.samples or (self.start <= now < self.end and self.latest <= wall
+        if not self.by_iid or (self.start <= now < self.end and self.latest <= wall
                                 and (wall - self.earliest).total_seconds() < MAX_AGE):
             return ()
-        return [iid for iid, sample in self.samples.items() if not sample.fresh(now, wall)]
+        return [iid for iid, sample in self.by_iid.items() if not sample.fresh(now, wall)]
 
 
 # 一个设备可以按区域重复上报几十组状态和持续时间。总览按语义选择，
@@ -216,7 +226,6 @@ class DisplayReadings:
             self.failures.setdefault(did, {})[key] = (attempts, now + min(900, 30 * 2 ** attempts))
         else:
             self.failures.get(did, {}).pop(key, None)
-        self.projections.pop(did, None)
         values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
         if (prior is None or not prior.fresh(now, values[key].wall_time) or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
                 or (prior.notice is None) != (notice is None)):

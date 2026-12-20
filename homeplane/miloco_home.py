@@ -55,7 +55,13 @@ def _superseded(did, row, reports, previous):
             and (type(notice[0]) is not type(row.get("value")) or notice[0] != row.get("value")))
 
 
-def _project_device(scope, device, rows, reports, received_at, calibration=None, event_specs=None, stamps=None):
+def _source_key(entity):
+    return (entity.id, entity.physical_source_id, entity.room,
+            tuple((b.source, b.external_id) for b in entity.bindings))
+
+
+def _project_device(scope, device, rows, reports, received_at, calibration=None, event_specs=None, stamps=None,
+                    properties=None):
     stamps = stamps or {}
     did, home_id = device["did"], device["home_id"]
     physical = _identity(scope, did)
@@ -63,10 +69,17 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
     bindings = [Binding(source="miloco-home", external_id=home_id), Binding(source="miloco-device", external_id=did)]
     if valid_label(device.get("room_id")):
         bindings.append(Binding(source="miloco-room", external_id=device["room_id"]))
-    entities, observations, states, device_capabilities = [], [], [], {}
+    entities, observations, states = [], [], []
     values = {row["iid"]: row for row in rows}
     visible_spec = {**device["spec"], **event_specs} if event_specs else device["spec"]
     for iid, prop in sorted(visible_spec.items()):
+        if properties is not None and iid in properties:
+            entity, observed, state = properties[iid]
+            entities.append(entity)
+            if observed is not None:
+                observations.append(observed)
+                states.append(state)
+            continue
         entity_id = physical + ":" + iid
         label, unit = _property_name(prop, iid), _unit(prop.get("unit"))
         access = []
@@ -84,8 +97,6 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
         if iid.startswith("prop.") and prop.get("notify") is True:
             caps.append(Capability(name=label + ".transition", access="event", support="supported",
                                    unit=unit, verification="protocol"))
-        for cap in caps:
-            device_capabilities[(cap.name, cap.access)] = cap
         row = values.get(iid, {})
         available = (device.get("online") is True and type(row.get("code")) is int and row["code"] == 0
                      and row.get("value") is not None)
@@ -107,6 +118,8 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
             capabilities=caps, state_version=miloco_digest([home_id, did, iid, prop, device.get("online"), available, value]),
         ))
         if "read" not in access and not (prop.get("notify") and iid.startswith("prop.")):
+            if properties is not None:
+                properties[iid] = entities[-1], None, None
             continue
         observations.append(Observation(
             entity_id=entity_id, capability=label, value=value, unit=unit, physical_source_id=physical,
@@ -123,6 +136,9 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
             reasons=["sample_time_unknown" if available else "property_unavailable"],
             selected_source=physical if available else None, as_of=notice[1] if notice else stamps.get(iid, received_at),
         ))
+        if properties is not None:
+            properties[iid] = entities[-1], observations[-1], states[-1]
+    device_capabilities = {(cap.name, cap.access): cap for entity in entities for cap in entity.capabilities}
     product = PhysicalDevice(id=physical, name=name, kind=device.get("category") or "device", room=room,
                              function_ids=[e.id for e in entities], bindings=bindings,
                              limitations=["miloco_device_route_unavailable"] if device.get("addressable") is False else [],
@@ -226,6 +242,7 @@ class MilocoHome(SourceContextProvider):
             for iid in device["spec"]:
                 entity = self._functions.pop(_identity(self.scope, did) + ":" + iid, None)
                 if entity:
+                    self._source_bindings = None
                     self._source_contexts.discard(source_digest(["friday.event-source.v1", "miloco", self.scope,
                                                                  entity.room, entity_binding(entity)]))
         self._event_devices.clear()
@@ -290,6 +307,7 @@ class MilocoHome(SourceContextProvider):
         for entity in entities:
             binding = entity_binding(entity)
             if binding:
+                self._source_bindings = None
                 self._functions[entity.id] = entity
                 self._source_contexts.add(self._entity_source_context(entity, binding))
 
@@ -631,18 +649,22 @@ class MilocoHome(SourceContextProvider):
                     if did in self.display.blocked:
                         device = {**device, "online": False}
                     extras = self._extra_event_specs(device)
-                    # 仅总览内部复用。重读时间戳集合，使自然过期也会失效。
-                    # 绑定、样本和在线变化由 DisplayReadings 作废对应项。
-                    # 帘片校准只影响绑定的那一台设备。
                     binding = calibration if calibration and str(calibration["did"]) == did else None
-                    key = (device, binding, extras, stamps)
-                    if reuse and (cached := self.display.projections.get(did)) and cached.key == key:
+                    if not reuse:
+                        return _project_device(realm, device, rows, reports, datetime.now(UTC), binding, extras, stamps)
+                    # 每次重新核对有效样本集合。属性可以独立变化，服务状态仍用本轮整组样本合成。
+                    key = (device, binding, extras)
+                    cached = self.display.projections.get(did)
+                    if cached and cached.key != key:
+                        cached = None
+                    values = self.display.samples.get(did, {})
+                    if cached and cached.samples.matches(stamps, values):
                         return cached.result
+                    samples = {iid: values[iid] for iid in stamps}
+                    properties = cached.unchanged_properties(samples) if cached else {}
                     result = _project_device(realm, device, rows, reports, datetime.now(UTC),
-                                             binding, extras, stamps)
-                    if reuse:
-                        samples = {iid: self.display.samples[did][iid] for iid in stamps}
-                        self.display.projections[did] = DisplayProjection(key, result, DisplaySamples(samples))
+                                             binding, extras, stamps, properties)
+                    self.display.projections[did] = DisplayProjection(key, result, DisplaySamples(samples), properties)
                     return result
 
                 async def read(device):
@@ -767,10 +789,20 @@ class MilocoHome(SourceContextProvider):
             return result
 
     def _register_catalog(self, catalog, entities):
-        # 只有同一份目录且所有登记对象完全复用，才无需重建事件来源。
-        if (self._registry is catalog and len(entities) == len(self._functions)
-                and all(self._functions.get(e.id) is e for e in entities)):
-            return
+        # 状态版本变化无需重建事件来源。逐项核对变动实体的不可变绑定，全部匹配后一起替换。
+        realm = catalog.get("scope")
+        if (self._registry is catalog and self._source_bindings is not None and self._source_bindings[0] == realm
+                and len(entities) == len(self._functions) == len(self._source_bindings[1])):
+            updates = {}
+            for entity, key in zip(entities, self._source_bindings[1]):
+                if entity.id == key[0] and self._functions.get(entity.id) is entity:
+                    continue
+                if _source_key(entity) != key:
+                    break
+                updates[entity.id] = entity
+            else:
+                self._functions.update(updates)
+                return
         self._registry = catalog
         rooms = {}
         for device in catalog["devices"]:
@@ -781,9 +813,7 @@ class MilocoHome(SourceContextProvider):
         self._rooms = rooms
         self._functions = {entity.id: entity for entity in entities}
         # 保留完整不可变绑定，避免由某一房间的查询改写全家的事件来源。
-        realm = catalog.get("scope")
-        bindings = (realm, tuple((e.id, e.physical_source_id, e.room,
-                                  tuple((b.source, b.external_id) for b in e.bindings)) for e in entities))
+        bindings = (realm, tuple(map(_source_key, entities)))
         if bindings != self._source_bindings:
             self._source_contexts = set()
             if realm:

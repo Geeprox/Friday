@@ -1291,3 +1291,74 @@ async def test_catalog_reuse_checks_new_reports_and_rebinds_changed_room(househo
     h.push('light', 'prop.7.1', True)
     home._disconnect_stream()
     assert not home._unchecked_reports and not home._reports
+
+
+@pytest.mark.asyncio
+async def test_partial_update_matches_full_projection_and_expires_independently(household, monkeypatch):
+    from copy import deepcopy
+    from homeplane import miloco_home
+
+    h = household
+    await h.grants()
+    await h.start_stream()
+    home = h.adapter
+    catalog = await h.devices.display_catalog()
+
+    async def current():
+        return catalog
+
+    monkeypatch.setattr(h.devices, "display_catalog", current)
+
+    home.display.retry_after = time.monotonic() + 60
+
+    async def snapshot():
+        return (await home.display_snapshot(reuse=True))[0]
+
+    before = await snapshot()
+    previous = dict(home._functions)
+    seen = []
+    source_key = miloco_home._source_key
+
+    def checked(entity):
+        seen.append(entity.id)
+        return source_key(entity)
+
+    monkeypatch.setattr(miloco_home, "_source_key", checked)
+    event = h.push("light", "prop.7.1", True)
+    after = await snapshot()
+    assert after.version != before.version and home.owns_event(event)
+    assert seen and set(seen) == {k for k, v in previous.items() if home._functions[k] is not v}
+    samples = home.display.samples["light"]
+    level, power = "prop.7.2", "prop.7.1"
+    light = next(d for d in after.devices if d.name == "SIMULATED light")
+    level_id, power_id = light.id + ":" + level, light.id + ":" + power
+    assert home._functions[level_id] is previous[level_id]
+    assert home._functions[power_id].state_version != previous[power_id].state_version
+    full, _ = await home.display_snapshot(warm=False)
+
+    # 服务合成的核验时刻随调用变化，原始属性的时间、有效期限和来源必须完全一致。
+    def content(snapshot):
+        data = snapshot.model_dump(exclude={"generated_at"})
+        for state in data["states"]:
+            if state["valid_until"]:
+                state.pop("as_of")
+        return data
+
+    assert content(after) == content(full)
+
+    # 同一毫秒的不同值仍要替换。亮度过期不撤销更新的电源读数。
+    old = samples[power]
+    samples[power] = replace(old, row={**old.row, "value": False}, notice=(False, *old.notice[1:]))
+    samples[level] = replace(samples[level], received=time.monotonic() - 31)
+    expired = await snapshot()
+    readings = {obs.entity_id: obs for obs in expired.observations}
+    assert readings[power_id].value is False and readings[level_id].value is None
+    assert home._functions[power_id].state_version == previous[power_id].state_version
+    assert home.owns_event(event)
+
+    catalog = deepcopy(catalog)
+    next(d for d in catalog["devices"] if d["did"] == "light")["room_id"] = "new-room"
+    moved = await snapshot()
+    assert not home.owns_event(event)
+    assert "light" not in home.display.samples
+    assert next(o for o in moved.observations if o.entity_id == power_id).value is None
