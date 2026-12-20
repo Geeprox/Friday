@@ -1,4 +1,5 @@
 """只读录像文件名和元数据，隔离进程只加载标准库和归档文件校验逻辑。"""
+import hashlib
 import heapq
 import json
 import os
@@ -17,6 +18,7 @@ FILE = re.compile(r"[0-9]{2}_([0-9]{14})_([0-9]{14})\.(?:mp4|mov)", re.I)
 
 
 INDEX_TTL = 60
+RECHECK_TTL = 300
 INDEX_MESSAGE_LIMIT = 1_048_576
 
 
@@ -25,7 +27,12 @@ def _directory_stamp(fd):
     return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def listing(root, selected=None, date=None, limit=80, *, only_selected=False, directory_index=None):
+def directory_seal(stamps):
+    """只保留目录集合及其变更信息的摘要。"""
+    return hashlib.sha256(repr(sorted(stamps.items())).encode()).hexdigest()
+
+
+def listing(root, selected=None, date=None, limit=80, *, only_selected=False, directory_index=None, recent=None):
     with ExitStack() as stack:
         fd = root_handle(root)
         stack.callback(os.close, fd)
@@ -94,7 +101,20 @@ def listing(root, selected=None, date=None, limit=80, *, only_selected=False, di
                             size=info.st_size, revision=signature(info))
             return None
 
+        def unchanged():
+            return recent["seal"] == directory_seal({k: _directory_stamp(d) for k, d in handles.items()})
+
         with ThreadPoolExecutor(max_workers=4) as pool:
+            # 完整索引释放后只复核上次已显示的一整页。不得从部分结果推断全局顺序。
+            if (recent and not selected and not date and not only_selected and len(recent["rows"]) == limit
+                    and 0 <= time.time() - recent["at"] < RECHECK_TTL and unchanged()):
+                prior = recent["rows"]
+                check = [(m[1], folder, name, m[2]) for folder, name, _ in prior
+                         if folder in handles and (m := FILE.fullmatch(name))]
+                if len(check) == limit:
+                    verified = list(pool.map(metadata, check))
+                    if all(row and row["revision"] == old[2] for row, old in zip(verified, prior)) and unchanged():
+                        return dict(folders=folders, files=verified, visited=limit, partial=False, rechecked=True)
             newest = heapq.nlargest(limit, chain.from_iterable(pool.map(latest, handles)))
             files = [row for row in pool.map(metadata, newest) if row]
         visited = min(20001, next(counter) - 1)
@@ -112,7 +132,8 @@ if __name__ == "__main__":
         request = json.loads(sys.stdin.read(INDEX_MESSAGE_LIMIT))
         index = request.get("index", {})
         result = listing(request["root"], request.get("folder"), request.get("date"),
-                         only_selected=request.get("only_selected") is True, directory_index=index)
+                         only_selected=request.get("only_selected") is True, directory_index=index,
+                         recent=request.get("recent"))
         print(json.dumps(dict(result, index=index), separators=(",", ":")))
     except (OSError, ValueError, KeyError, TypeError):
         sys.exit(1)

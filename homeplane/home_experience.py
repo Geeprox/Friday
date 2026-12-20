@@ -21,6 +21,7 @@ from starlette.background import BackgroundTask
 from .action_contracts import DevicePlanRequest
 from .query_contracts import state_entity_id
 from .recordings import Recordings
+from .shared_reads import SharedReads
 from .preview_request import prepare_for_viewer
 from . import home_presentation
 from .runtime_log import stage_span
@@ -107,9 +108,8 @@ class HomeExperience:
         self.runtime=runtime
         self.household_mode=household_mode
         self.preference_lock=asyncio.Lock()
-        self._display_read = None
+        self._display_reads = SharedReads()
         self._baseline = None
-        self._viewers = 0
         self.task=None
         from .storage_preparation import StoragePreparation
         from .simulator import Simulator
@@ -138,9 +138,7 @@ class HomeExperience:
     async def close(self):
         self.closed=True
         await self.storage.close()
-        if self._display_read:
-            self._display_read.cancel()
-            await asyncio.gather(self._display_read, return_exceptions=True)
+        await self._display_reads.close()
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
@@ -251,26 +249,13 @@ class HomeExperience:
         if self.closed:
             raise HTTPException(503, detail='home_not_connected')
         with stage_span('home.passive'):
-            task = self._display_read
-            if task is None or task.done() or task.cancelling():
-                task = self._display_read = asyncio.create_task(self._encode_overview(passive=True, frames=True))
-                self._viewers = 0
-            self._viewers += 1
-            try:
-                full, base, delta, layout = await asyncio.shield(task)
-                if base and base == known:
-                    return delta
-                if with_layout and layout is not None:
-                    return full[:-1] + b',"layout":' + layout + b'}'
-                return full
-            finally:
-                if task is self._display_read:
-                    self._viewers -= 1
-                    if not self._viewers:
-                        self._display_read = None
-                        if not task.done():
-                            task.cancel()
-                            await asyncio.gather(task, return_exceptions=True)
+            full, base, delta, layout = await self._display_reads.run(
+                lambda: self._encode_overview(passive=True, frames=True))
+            if base and base == known:
+                return delta
+            if with_layout and layout is not None:
+                return full[:-1] + b',"layout":' + layout + b'}'
+            return full
 
     async def _encode_overview(self, *, passive=False, automation=False, frames=False):
         with stage_span('home.overview'):

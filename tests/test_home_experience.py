@@ -351,7 +351,7 @@ async def test_display_refresh_joins_only_live_passive_reads(tmp_path):
     finish.set()
     assert await second == 1
     assert await read() == 3
-    assert owner._display_read is None
+    assert not owner._display_reads._readers and not owner._display_reads._open
     owner.overview.reset_mock()
     finish.clear()
     started.clear()
@@ -360,7 +360,7 @@ async def test_display_refresh_joins_only_live_passive_reads(tmp_path):
     await owner.close()
     with pytest.raises(asyncio.CancelledError):
         await waiting
-    assert owner._display_read is None
+    assert not owner._display_reads._readers and not owner._display_reads._open
 
 
 @pytest.mark.asyncio

@@ -410,3 +410,107 @@ def test_cancelled_list_does_not_extend_or_leak_previous_index(tmp_path, monkeyp
         owner._forget_index()
 
     asyncio.run(run())
+
+
+def test_second_window_does_not_revoke_unchanged_recording_and_changed_files_rotate(session):
+    client, app, source = session
+    owner = app.state.home_experience.recordings
+    original = listed(client)
+    held = owner.files[original]
+    assert listed(client) == original and owner.files[original] is held
+    import os
+    info = source.stat()
+    os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+    assert listed(client) != original and original not in owner.files
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_browse_shares_scan_until_last_reader_exits(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from homeplane.recordings import Recordings
+
+    archive = SimpleNamespace(context=lambda: {"fingerprint": "current"},
+                              _root=AsyncMock(return_value="nas"), _check=Mock())
+    owner = Recordings(archive, directory=tmp_path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def receive(_):
+        entered.set()
+        await release.wait()
+        proc.returncode = 0
+        return b'{"index":{},"files":[],"folders":[]}', None
+
+    proc = SimpleNamespace(returncode=None, communicate=receive, kill=Mock(), wait=AsyncMock())
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    tasks = [asyncio.create_task(owner.browse()) for _ in range(8)]
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        proc.kill.assert_not_called()
+        release.set()
+        reports = await asyncio.gather(*tasks[1:])
+        assert all(r["connected"] and r["read_only"] for r in reports)
+        assert launch.await_count == 1
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_recheck_uses_only_last_visible_files_and_rechecks_source_each_time(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from homeplane.recording_index import RECHECK_TTL
+    from homeplane.recordings import Recordings
+
+    root = tmp_path.resolve() / "SIMULATED"
+    folder = root / "XiaomiCamera_00_AABBCCDDEEFF"
+    folder.mkdir(parents=True)
+    for index in range(100):
+        stamp = f"20260101{index:06}"
+        (folder / f"00_{stamp}_{stamp}.mp4").write_bytes(b"simulated")
+    state = dict(fingerprint="first")
+    archive = SimpleNamespace(context=lambda: state, _root=AsyncMock(return_value=str(root)), _check=Mock())
+    owner = Recordings(archive, directory=tmp_path/"private")
+
+    async def revisit(**params):
+        owner._forget_index()
+        assert not owner._directory_index
+        result = await owner.browse(**params)
+        assert not {"index", "rechecked", "recent", "seal"}.intersection(result)
+        return result
+
+    try:
+        first = await revisit()
+        assert first["visited"] == 100
+        original = owner._recent
+        assert (await revisit())["files"] == first["files"]
+        assert owner._recent is original and not owner._directory_index
+        assert (await revisit())["visited"] == 80
+
+        # 改写现有文件不会改变父目录时间，须检查文件自身签名。
+        (folder / first["files"][0]["name"]).write_bytes(b"new")
+        changed = await revisit()
+        assert changed["visited"] == 100 and changed["files"][0]["id"] != first["files"][0]["id"]
+        assert changed["files"][1]["id"] == first["files"][1]["id"]
+        latest = "00_20260102000000_20260102000001.mp4"
+        (folder / latest).write_bytes(b"new")
+        assert (await revisit())["files"][0]["name"] == latest
+        assert (await revisit())["visited"] == 80
+        assert (await revisit(refresh=True))["visited"] == 101
+        source, at, seal = owner._recent
+        owner._recent = source, at-RECHECK_TTL, seal
+        assert (await revisit())["visited"] == 101
+        state["fingerprint"] = "other"
+        assert (await revisit())["visited"] == 101
+        assert (await revisit(date="20260102"))["visited"] == 101
+        assert not owner._recent and len(owner.files) == 1
+    finally:
+        await owner.close()
+    assert not owner._recent and not owner.files and not owner._directory_index

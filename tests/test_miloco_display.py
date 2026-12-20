@@ -725,3 +725,76 @@ async def test_queued_batch_filters_new_reports_replacements_and_isolates_timeou
         assert display.read(devices[-1])[0][0]["value"] == 23
     finally:
         await display.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["push", "membership", "scope", "gap", "cancel"])
+async def test_sampling_does_not_block_live_push_and_old_results_cannot_reset_new_scope(household, change):
+    house = household
+    home = house.adapter
+    await house.start_stream()
+    queue = asyncio.Queue()
+    handled, started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def changes():
+        while True:
+            yield await queue.get()
+            handled.set()
+
+    async def delayed(request):
+        response = await house.serve(request)
+        if request.url.path.endswith("/status-batch"):
+            started.set()
+            await release.wait()
+        return response
+
+    house.settings.transport = httpx.MockTransport(delayed)
+    house.devices.changes = changes
+    await home.subscribe(event_sink=house.core.store.append_events)
+    pending = asyncio.create_task(home.snapshot())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        frame = dict(kind="property", scope=home.scope, stream_id=home.connection_id, seq=house.seq+1,
+                     did="light", iid="prop.7.1", value=True, source="iot_push", received_at_ms=int(time.time()*1000))
+        if change == "gap":
+            frame.update(kind="gap", reason="sequence_gap")
+        if change == "membership":
+            frame.update(kind="availability", online=False)
+        await queue.put(frame)
+        await asyncio.wait_for(handled.wait(), 2)
+        if change == "scope":
+            house.uid = "replacement"
+        await asyncio.wait_for(home.display_snapshot(warm=False), 2)
+        assert not pending.done()
+        current_scope = home.scope
+        if change == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        elif change == "membership":
+            release.set()
+            snapshot = await pending
+            assert "light" in home.display.blocked and "light" not in home.display.samples
+            assert any(o.transport_health == "offline" for o in snapshot.observations)
+            assert home.display.samples["switch"]["prop.7.1"].row["value"] is False
+        elif change == "push":
+            assert home.display.samples["light"]["prop.7.1"].row["value"] is True
+            release.set()
+            snapshot = await pending
+            assert any(o.entity_id.endswith(":prop.7.1") and o.value is True
+                       and o.ingest_source == "miloco:iot_push" for o in snapshot.observations)
+            assert home.display.samples["light"]["prop.7.1"].row["value"] is True
+            assert home._reports["light", "prop.7.1"][0] is True
+        else:
+            release.set()
+            with pytest.raises(ValueError, match="miloco_scope_changed"):
+                await pending
+            if change == "scope":
+                assert home.scope != frame["scope"] and not home.display.samples
+            if change == "gap":
+                assert not home.connection_id and not home.display.samples
+        assert home.health()["transport"] == "online" and current_scope == home.scope
+        assert not house.calls
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)

@@ -12,9 +12,10 @@ from pathlib import Path
 from .archive_playback import SESSION_BUDGET, ArchiveReader, byte_range
 from .archive_privacy_previews import PrivacyPreviews
 from .media_tools import ffprobe_executable
-from .recording_index import FILE, FOLDER, INDEX_MESSAGE_LIMIT, INDEX_TTL
+from .recording_index import FILE, FOLDER, INDEX_MESSAGE_LIMIT, INDEX_TTL, RECHECK_TTL, directory_seal
 from .runtime_log import observe, stage_span
 from .worker_runtime import module_command
+from .shared_reads import SharedReads
 
 
 @dataclass
@@ -35,6 +36,8 @@ class Recordings:
         self._index_scope, self._directory_index = None, {}
         self._index_expiry = None
         self.lock = asyncio.Lock()
+        self._listings = SharedReads()
+        self._recent = None
         directory = (
             Path(directory) if directory is not None else archive.settings.path.parent / "recording-previews"
         )
@@ -74,19 +77,42 @@ class Recordings:
             raise ValueError("invalid_recording_folder")
         if date is not None and not re.fullmatch(r"[0-9]{8}", date):
             raise ValueError("invalid_recording_date")
+        state = self.archive.context()
+        context = state["fingerprint"]
+        capture = None
+        if camera is not None:
+            folder, capture = self._capture_folder(camera, state)
+        root = await self.archive._root()
+        self.archive._check(context)
+        if self.closed:
+            raise ValueError("archive_playback_expired")
+        key = (context, root, folder, date, camera, refresh)
+        result = await self._listings.run(
+            lambda: self._browse(root, context, folder, date, capture, refresh), key=key)
+        self.archive._check(context)
+        if self.closed:
+            raise ValueError("archive_playback_expired")
+        return result
+
+    async def _browse(self, root, context, folder, date, capture, refresh):
+        queued = self.lock.locked()
         async with self.lock:
-            state = self.archive.context()
-            context = state["fingerprint"]
-            capture = None
-            if camera is not None:
-                folder, capture = self._capture_folder(camera, state)
-            root = await self.archive._root()
+            if queued and await self.archive._root() != root:
+                raise ValueError("archive_source_changed_or_unavailable")
             self.archive._check(context)
             scope = (context, root)
             # 切换筛选可能被取消。上次通过校验的同源索引保留原到期时间，直到新结果交付。
             if refresh or scope != self._index_scope:
                 self._forget_index()
             index = self._directory_index
+            recent = None
+            if self._recent:
+                source, at, seal = self._recent
+                if refresh or source != scope or not 0 <= time.time() - at < RECHECK_TTL:
+                    self._recent = None
+                elif not index and not folder and not date:
+                    recent = dict(at=at, seal=seal, rows=[(r["folder"], r["name"], r["revision"])
+                                                         for r in self.files.values()])
             proc = await asyncio.create_subprocess_exec(
                 *module_command("homeplane.recording_index"),
                 stdin=asyncio.subprocess.PIPE,
@@ -96,7 +122,7 @@ class Recordings:
             try:
                 out, _ = await asyncio.wait_for(
                     proc.communicate(json.dumps(dict(
-                        root=root, folder=folder, date=date, only_selected=capture is not None, index=index
+                        root=root, folder=folder, date=date, only_selected=capture is not None, index=index, recent=recent
                     )).encode()), 25
                 )
                 if len(out) > INDEX_MESSAGE_LIMIT or proc.returncode:
@@ -113,12 +139,28 @@ class Recordings:
                 self._forget_index()
                 self._directory_index = result.pop("index")
                 self._index_scope = scope
-                self._index_expiry = asyncio.get_running_loop().call_later(INDEX_TTL, self._forget_index)
-                self.files.clear()
+                if self._directory_index:
+                    self._index_expiry = asyncio.get_running_loop().call_later(INDEX_TTL, self._forget_index)
+                if not result.pop("rechecked", False):
+                    self._recent = None
+                    if (not folder and not date and not result.get("partial") and len(result["files"]) == 80
+                            and self._directory_index and set(result["folders"]) == self._directory_index.keys()):
+                        at = min(v["at"] for v in self._directory_index.values())
+                        seal = directory_seal({k: v["stamp"] for k, v in self._directory_index.items()})
+                        self._recent = scope, at, seal
+                # 其他窗口重新浏览同一录像时，保留仍严格匹配的引用及正在准备的预览。
+                prior = {} if refresh else {(v["folder"], v["name"]): k for k, v in self.files.items()}
+                files = {}
                 for row in result["files"]:
-                    ref = secrets.token_hex(16)
-                    self.files[ref] = dict(row, root=root, context=context)
+                    item = dict(row, root=root, context=context)
+                    ref = prior.get((row["folder"], row["name"]))
+                    if ref and self.files[ref] == item:
+                        files[ref] = self.files[ref]
+                    else:
+                        ref = secrets.token_hex(16)
+                        files[ref] = item
                     row["id"] = ref
+                self.files = files
                 return dict(
                     connected=True,
                     **result,
@@ -293,6 +335,7 @@ class Recordings:
     async def close(self):
         with stage_span("archive.close"):
             self.closed = True
+            await self._listings.close()
             if self.maintenance is not None:
                 self.maintenance.cancel()
                 await asyncio.gather(self.maintenance, return_exceptions=True)
@@ -301,5 +344,6 @@ class Recordings:
             for reader in list(self.readers):
                 await reader.close()
             self.files.clear()
+            self._recent = None
             self._forget_index()
             await self.privacy.close()

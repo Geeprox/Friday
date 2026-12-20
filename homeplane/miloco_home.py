@@ -5,13 +5,14 @@ import asyncio
 import math
 import time
 from collections import deque
-from contextlib import aclosing, nullcontext
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
 
 from .miloco_display import DisplayReadings
+from .shared_reads import SharedReads
 from .contracts import (
     Binding,
     CanonicalState,
@@ -44,6 +45,13 @@ def _property_name(prop, iid):
 
 def _spec_revision(prop):
     return prop.get("revision") or miloco_digest(prop)
+
+
+def _superseded(did, row, reports, previous):
+    key = did, row["iid"]
+    notice = reports.get(key)
+    return (notice is not None and notice is not previous.get(key)
+            and (type(notice[0]) is not type(row.get("value")) or notice[0] != row.get("value")))
 
 
 def _project_device(scope, device, rows, reports, received_at, calibration=None, event_specs=None, stamps=None):
@@ -154,8 +162,10 @@ class MilocoHome(SourceContextProvider):
         self._failure = None
         self._closed = False
         self._lock = asyncio.Lock()
-        self._queued_refresh = None
-        self._refresh_waiters = {}
+        self._snapshots = SharedReads()
+        self._sampling = asyncio.Lock()
+        self._membership = 0
+        self._changed_routes = None
         self._boot = str(uuid4())
         self.connection_id = None
         self._property_stream = False
@@ -394,6 +404,8 @@ class MilocoHome(SourceContextProvider):
             self._record_device_event(frame)
             return
         if kind == "availability":
+            if self._changed_routes is not None and frame.get("did") in self._event_members:
+                self._changed_routes.add(frame["did"])
             self.display.availability(frame.get("did"), frame.get("online") is True)
             if frame.get("online") is not True:
                 self._reports = {key: val for key, val in self._reports.items() if key[0] != frame.get("did")}
@@ -478,19 +490,7 @@ class MilocoHome(SourceContextProvider):
         """只合并还未开始访问上游的读取；已开始采样时，新请求等候下一轮。"""
         if self._closed:
             raise ValueError("miloco_home_closed")
-        task = self._queued_refresh
-        if task is None or task.done() or task.cancelling():
-            task = self._queued_refresh = asyncio.create_task(self._refresh())
-        self._refresh_waiters[task] = self._refresh_waiters.get(task, 0) + 1
-        try:
-            return await asyncio.shield(task)
-        finally:
-            self._refresh_waiters[task] -= 1
-            if not self._refresh_waiters[task]:
-                del self._refresh_waiters[task]
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+        return await self._snapshots.run(self._refresh)
 
     async def query_snapshot(self, selection):
         """读取本次查询需要的属性；快照和控制目标仅交给本次请求。"""
@@ -515,15 +515,18 @@ class MilocoHome(SourceContextProvider):
         return await self._refresh(display=True, warm=warm, reuse=reuse)
 
     async def _refresh(self, selection=None, *, display=False, warm=False, reuse=False):
-        async with self._lock:
+        # 严格采样之间保持先后顺序。展示、事件接收与目录提交共用较短的临界区。
+        async with self._sampling if not display else nullcontext(), AsyncExitStack() as state:
+            await state.enter_async_context(self._lock)
             if selection is None and not display:
-                self._queued_refresh = None
+                self._snapshots.seal()
             if self._closed:
                 raise ValueError("miloco_home_closed")
             expected = selection.question_source if selection is not None else None
             if expected is not None and expected.identity != (self._boot, self.scope, self.query_generation):
                 raise ValueError("miloco_scope_changed")
             registry_changed = None
+            fence = None
             try:
                 if self.url != self.service.settings.miloco_origin:
                     raise ValueError("miloco_scope_changed")
@@ -543,6 +546,8 @@ class MilocoHome(SourceContextProvider):
                 if expected is not None and expected.identity != (self._boot, realm, self.query_generation):
                     raise ValueError("miloco_scope_changed")
                 registry_changed = catalog is not self._registry and catalog != self._registry
+                if registry_changed:
+                    self._membership += 1
                 if self.scope != realm:
                     if self.scope is not None:
                         self.query_generation += 1
@@ -609,9 +614,6 @@ class MilocoHome(SourceContextProvider):
                         self.display.projections[did] = key, result
                     return result
 
-                completed = []
-                started = time.monotonic()
-
                 async def read(device):
                     iids = ([iid for iid, prop in device["spec"].items() if prop.get("readable") is True]
                             if plan is None else plan.get(device["did"], []))
@@ -620,16 +622,12 @@ class MilocoHome(SourceContextProvider):
                         async with slots:
                             try:
                                 rows = await read_status(device["did"], iids, home_id=device["home_id"])
-                                if selection is None and self.display.binding:
-                                    completed.append((device, rows, started, time.monotonic()))
                             except (httpx.TransportError, TimeoutError):
                                 pass
                             except ValueError as exc:
                                 if str(exc) != "miloco_unavailable":
                                     raise
-                    reports = self._reports if selection is None or device["did"] in requested else {}
-                    return _project_device(realm, device, rows, reports, datetime.now(UTC),
-                                           calibration, self._extra_event_specs(device))
+                    return rows, time.monotonic(), datetime.now(UTC)
 
                 if display:
                     results = [project_display(d) for d in ordered]
@@ -638,15 +636,46 @@ class MilocoHome(SourceContextProvider):
                         reader = self.service.snapshot_reader(realm, plan=plan) if plan is not None else self.service.snapshot_reader(realm)
                     else:
                         reader = nullcontext(self.service.read)
-                    try:
-                        async with reader as read_status, asyncio.TaskGroup() as group:
-                            reads = [group.create_task(read(d)) for d in ordered]
-                    except ExceptionGroup as exc:
-                        raise exc.exceptions[0] from None
-                    results = [task.result() for task in reads]
-                    # 完整读回通过连接和账号复核后才允许同步给界面。
-                    for item in completed:
-                        self.display.accept(*item)
+                    started = time.monotonic()
+                    previous = self._reports.copy()
+                    changed_routes = set()
+                    if not registry_changed and self.scope == realm:
+                        # 目录尚未建立或正在换源时不能让出状态锁。
+                        fence = self._membership, self.display.epoch
+                        self._changed_routes = changed_routes
+                        await state.aclose()
+                    # 读者退出时会核对凭据和授权，因此在退出前必须先收回状态锁。
+                    async with AsyncExitStack() as validation:
+                        try:
+                            read_status = await validation.enter_async_context(reader)
+                            async with asyncio.TaskGroup() as group:
+                                reads = [group.create_task(read(d)) for d in ordered]
+                        except ExceptionGroup as exc:
+                            raise exc.exceptions[0] from None
+                        finally:
+                            if fence is not None:
+                                try:
+                                    await state.enter_async_context(self._lock)
+                                finally:
+                                    self._changed_routes = None
+                        if self._closed or fence is not None and fence != (self._membership, self.display.epoch):
+                            raise MilocoError("miloco_scope_changed")
+
+                    results = []
+                    for device, task in zip(ordered, reads):
+                        did = device["did"]
+                        rows, received, wall = task.result()
+                        # 离线、重连或切换通道只撤销本台未确认的读回。
+                        if did in changed_routes or did in self.display.blocked:
+                            device = {**device, "online": False if did in self.display.blocked else None}
+                            rows = []
+                        reports = self._reports if selection is None or did in requested else {}
+                        # 采样期间出现冲突通知，旧读数不得撤回通知或成为控制依据。
+                        rows = [r for r in rows if not _superseded(did, r, reports, previous)]
+                        if selection is None and self.display.binding:
+                            self.display.accept(device, rows, started, received)
+                        results.append(_project_device(realm, device, rows, reports, wall,
+                                                       calibration, self._extra_event_specs(device)))
                 products, entities, observations, states, controls = [], [], [], [], {}
                 registered = []
                 for device, projected in zip(ordered, results):
@@ -667,6 +696,11 @@ class MilocoHome(SourceContextProvider):
                                   devices=products, entities=entities, observations=observations, states=states,
                                   rules=[], events=list(self._events), limitations=[])
             except BaseException as exc:
+                # 旧读者不得用迟到的数据或错误清空后继会话。
+                if fence is not None and (self._closed or fence != (self._membership, self.display.epoch)):
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise MilocoError("miloco_scope_changed") from None
                 # 页面离开时浏览器会取消目录请求。取消不是授权或传输失败。
                 if isinstance(exc, asyncio.CancelledError):
                     if registry_changed:
@@ -760,12 +794,8 @@ class MilocoHome(SourceContextProvider):
         if self._task:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-        pending = list(self._refresh_waiters)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        async with self._lock:
+        await self._snapshots.close()
+        async with self._sampling, self._lock:
             self._closed, self._transport, self._last, self.scope = True, "offline", None, None
             self._registry = None
             self._event_sink = None
