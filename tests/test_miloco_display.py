@@ -1362,3 +1362,44 @@ async def test_partial_update_matches_full_projection_and_expires_independently(
     assert not home.owns_event(event)
     assert "light" not in home.display.samples
     assert next(o for o in moved.observations if o.entity_id == power_id).value is None
+
+
+def test_push_order_uses_report_time_and_inflight_interval(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from homeplane import miloco_display
+
+    display = miloco_display.DisplayReadings()
+    iid = "prop.2.1"
+    device = {"did": "switch", "spec": {iid: {"format": "bool", "readable": True}}, "online": True}
+    display.bind({"scope": "demo", "devices": [device]}, "credential")
+    tick = 100.0
+    monkeypatch.setattr(miloco_display, "time", SimpleNamespace(monotonic=lambda: tick))
+    wall = datetime.now(UTC)
+
+    def push(value, age, seq, source="iot_push"):
+        stamp = wall - timedelta(seconds=age)
+        display.push("switch", iid, (value, stamp, source, seq, wall), device["spec"][iid])
+
+    def read():
+        return display.samples["switch"][iid]
+
+    # 98 秒发起补读，99.8 秒收到旧值，99 秒的变化才送达。两种到达顺序要收敛。
+    display.accept(device, [{"iid": iid, "code": 0, "value": False}], 98, 99.8)
+    changed = display.changed
+    push(True, 1, 1)
+    assert read().row["value"] is True and changed.is_set()
+    assert read().received == 99 and not read().fresh(129, wall)
+    push(False, 1.5, 2)
+    assert read().row["value"] is True
+    # 同毫秒以已验证的流顺序为准。接收时的两种时钟会有微小偏差。
+    wall += timedelta(milliseconds=1)
+    tick += 0.00099
+    push(False, 1.001, 3)
+    assert read().row["value"] is False
+    tick = 102
+    wall += timedelta(milliseconds=1999)
+    display.accept(device, [{"iid": iid, "code": 0, "value": True}], 101, 101.8)
+    current = read()
+    push(False, 1.5, 4)
+    push(False, .6, 5, "iot_reconcile")
+    assert read() is current

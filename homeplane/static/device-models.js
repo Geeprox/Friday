@@ -55,7 +55,9 @@ export function createDeviceModel(device){
   if(status)status.material.color.set(next.available===false?0x929991:on?0x527c65:edge);
   const control=next.controls?.find(c=>c.kind==='cover'),position=control?.available?control.attributes?.current_position:null;
   const open=typeof position==='number'?Math.max(0,Math.min(1,position/100)):0;
+  const moved=drapes.length>0&&drapes[0].panel.scale.x!==1-open*.8;
   for(const {panel,side}of drapes){panel.scale.x=1-open*.8;panel.position.x=side*(.38+open*.31);}
+  return moved;
  }
  update(device);return{group,update};
 }

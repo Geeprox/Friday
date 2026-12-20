@@ -44,6 +44,16 @@ class Sample:
     accepted: float
     wall_time: datetime
     notice: tuple | None = None
+    read_started: float | None = None
+
+    def newer_than(self, received, notice):
+        if notice and self.notice:
+            # 流已经核验序号，同毫秒内按上报顺序覆盖，不比较两次校时的舍入误差。
+            return self.notice[1] > notice[1]
+        if notice and notice[2] == "iot_push" and self.read_started is not None:
+            # 读回没有设备采样时间。与读取重叠的推送先到、后到都要保留。
+            return self.read_started > received
+        return self.received > received
 
     @property
     def origin(self):
@@ -213,10 +223,10 @@ class DisplayReadings:
             return
         self.apply(did, {"iid": iid, "value": value, "code": 0}, time.monotonic() - age, notice)
 
-    def apply(self, did, row, received, notice=None):
+    def apply(self, did, row, received, notice=None, *, read_started=None):
         values = self.samples.setdefault(did, {})
         prior = values.get(row["iid"])
-        if prior and prior.received > received:
+        if prior and prior.newer_than(received, notice):
             return
         now = time.monotonic()
         key = row["iid"]
@@ -226,7 +236,7 @@ class DisplayReadings:
             self.failures.setdefault(did, {})[key] = (attempts, now + min(900, 30 * 2 ** attempts))
         else:
             self.failures.get(did, {}).pop(key, None)
-        values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice)
+        values[key] = Sample(row, received, now, notice[4] if notice else datetime.now(UTC), notice, read_started)
         if (prior is None or not prior.fresh(now, values[key].wall_time) or prior.row != row or type(prior.row.get("value")) is not type(row.get("value"))
                 or (prior.notice is None) != (notice is None)):
             self.signal()
@@ -240,7 +250,7 @@ class DisplayReadings:
             # 按本机收到通知的时刻保护进行中的读回，不能用上游时钟与请求排序。
             if prior and prior.accepted >= started:
                 continue
-            self.apply(did, row, received)
+            self.apply(did, row, received, read_started=started)
 
     def bind(self, catalog, credential):
         # 目录中授权、房间、规格和在线状态都属于绑定，禁止跨范围沿用状态。
@@ -369,6 +379,7 @@ class DisplayReadings:
             part = {did: due for did, keys in part.items() if (due := remaining(did, keys))}
             if not part:
                 return
+            started = time.monotonic()
             try:
                 results = await read.batch(part, sync=sync)
             except (httpx.TransportError, TimeoutError):
@@ -383,7 +394,7 @@ class DisplayReadings:
             received = time.monotonic()
             for did, rows in results.items():
                 if current(did):
-                    self.accept(devices[did], rows, scheduled, received)
+                    self.accept(devices[did], rows, started, received)
 
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:

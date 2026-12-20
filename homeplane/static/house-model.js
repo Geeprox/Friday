@@ -46,6 +46,54 @@ function floorMaterial(rings){
  material.customProgramCacheKey=()=> 'friday-room-light-v1';
  return {material,uniforms,distance};
 }
+// 首帧交给 GPU 后先显示房间按钮，完成前不让浏览器合成尚未就绪的画布。
+// 在途的缩放、定位和状态变化由下一帧统一绘制，随页面一起释放等待。
+export function prepareHouseCanvas(renderer,requestPaint){
+ const canvas=renderer.domElement,gl=renderer.getContext();
+ let first=true,fence=null,frame=0;
+ function release(){
+  if(!fence)return;
+  cancelAnimationFrame(frame);
+  gl.deleteSync(fence);
+  fence=null;
+  canvas.style.visibility='';
+ }
+ function check(){
+  if(!fence)return;
+  if(gl.clientWaitSync(fence,0,0)===gl.TIMEOUT_EXPIRED){
+   frame=requestAnimationFrame(check);
+   return;
+  }
+  release();
+  requestPaint();
+ }
+ function restore(){
+  // 丢失上下文时旧同步对象已由驱动释放。
+  cancelAnimationFrame(frame);
+  fence=null;
+  canvas.style.visibility='';
+  first=true;
+  requestPaint(true);
+ }
+ canvas.addEventListener('webglcontextrestored',restore);
+ return {
+  pending:()=>Boolean(fence),
+  submitted(){
+   if(!first)return;
+   first=false;
+   fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+   if(!fence)return;
+   canvas.style.visibility='hidden';
+   gl.flush();
+   frame=requestAnimationFrame(check);
+  },
+  dispose(){
+   canvas.removeEventListener('webglcontextrestored',restore);
+   release();
+  }
+ };
+}
+
 export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,onRoom,onDevice,onPlace,onCancelPlace}){
  let alive=true,angle=INITIAL_ANGLE,elevation=.9,zoom=1,down=null,moved=false,placing=null,focusedRoom=selectedRoom,writeBusy=false;
  let frame=0,focusMotion=null,lightMotion=null,width=0,height=0,sceneDevicesKey=null;
@@ -54,6 +102,9 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setClearColor(0,0);renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFSoftShadowMap;renderer.outputColorSpace=T.SRGBColorSpace;renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;
  container.append(renderer.domElement);renderer.domElement.tabIndex=0;renderer.domElement.setAttribute('aria-label','家庭空间。方向键旋转，加减键缩放。定位设备时，方向键移动位置，回车保存，Esc 取消。');
  scene.add(new T.HemisphereLight(0xffffff,0x9f9b91,2.2));const sun=new T.DirectionalLight(0xffffff,2.8);sun.position.set(-5,18,6);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);Object.assign(sun.shadow.camera,{left:-18,right:18,top:18,bottom:-18});sun.shadow.bias=-.001;scene.add(sun);
+ // 灯光着色和相机缩放不改变投影。只在遮挡物变化时更新深度图。
+ sun.shadow.autoUpdate=false;
+ sun.shadow.needsUpdate=true;
  const group=new T.Group();scene.add(group);const floors=[],interactive=[],labels=[],markers=[],walls=[],roomInfo=new Map();
  function box(parent,w,height,d,x,y,z,color){const mesh=new T.Mesh(new T.BoxGeometry(w,height,d),new T.MeshStandardMaterial({color,roughness:.85}));mesh.position.set(x,y,z);mesh.castShadow=true;mesh.receiveShadow=true;parent.add(mesh);return mesh;}
  function label(text,p,y,kind,action,roomId=null){
@@ -107,6 +158,10 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  for(const placement of placements){const d=placedDevice(devices,placement.id);if(d)markers.push(fixture(d,world(placement.position)));}
  const bounds=new T.Box3().setFromPoints(all),fullTarget=bounds.getCenter(new T.Vector3()),extent=bounds.getSize(new T.Vector3());let target=fullTarget.clone(),viewSize=Math.max(extent.z*1.36,extent.x*1.1,13.5),fullSize=viewSize;
  const ground=new T.Mesh(new T.PlaneGeometry(150,150),new T.ShadowMaterial({opacity:.07}));ground.rotation.x=-Math.PI/2;ground.position.y=-.01;ground.receiveShadow=true;scene.add(ground);
+ const firstFrame=prepareHouseCanvas(renderer,restored=>{
+  if(restored)sun.shadow.needsUpdate=true;
+  requestPaint();
+ });
  function requestPaint(){if(alive&&!frame)frame=requestAnimationFrame(paintFrame);}
  function paintFrame(now){
   frame=0;
@@ -132,9 +187,18 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  }
  function paint(){const w=container.clientWidth,h=container.clientHeight;if(!w||!h)return;const aspect=w/h,half=viewSize/zoom/2;camera.left=-half*aspect;camera.right=half*aspect;camera.top=half;camera.bottom=-half;camera.position.set(target.x+Math.sin(angle)*24,elevation*24,target.z+Math.cos(angle)*24);camera.lookAt(target);camera.updateProjectionMatrix();
   const facing=new T.Vector3(Math.sin(angle),0,Math.cos(angle));
-  for(const wall of walls){const near=T.MathUtils.clamp((wall.outward.dot(facing)+.1)/.7,0,1);wall.mesh.material.opacity=1-.87*near;wall.mesh.material.depthWrite=near<.5;wall.mesh.castShadow=near<.5;}
-  if(w!==width||h!==height){renderer.setSize(w,h,false);width=w;height=h;}
-  renderer.render(scene,camera);
+  for(const {mesh,outward} of walls){
+   const near=T.MathUtils.clamp((outward.dot(facing)+.1)/.7,0,1);
+   mesh.material.opacity=1-.87*near;
+   if(mesh.castShadow!==(near<.5))sun.shadow.needsUpdate=true;
+   mesh.castShadow=mesh.material.depthWrite=near<.5;
+  }
+  if(firstFrame.pending())camera.updateMatrixWorld();
+  else{
+   if(w!==width||h!==height){renderer.setSize(w,h,false);width=w;height=h;}
+   renderer.render(scene,camera);
+   firstFrame.submitted();
+  }
   const roomLabels=[];
   labels.forEach(({node,point,room,wire})=>{
    const p=point.clone().project(camera),x=(p.x*.5+.5)*w,y=(-p.y*.5+.5)*h;
@@ -164,7 +228,31 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
     for(const light of state.lights){const point=placements.find(p=>placedDevice(next,p.id)?.id===light.device);if(!point||i>=12)continue;const p=world(point.position),radius={main:2.6,strip:.7,downlight:.6,spotlight:.4,accent:.9}[light.role];f.uniforms.fridayPoints.value[i++].set(p.x,-p.z,radius,light.level);}
    }
   }
-  for(const item of markers){const d=next.find(d=>d.id===item.id);if(!d)continue;item.deviceModel.update(d);item.node.userData.device=d;item.node.traverse(o=>{if(o.isMesh)o.userData.device=d;});const on=d.controls?.some(c=>c.available&&c.value==='on');item.caption.classList.toggle('on',on);const power=directPower(d);if(power){item.caption.setAttribute('role','switch');item.caption.setAttribute('aria-checked',String(power.value==='on'));item.caption.setAttribute('aria-label',(power.value==='on'?'关闭':'开启')+d.name);item.caption.dataset.quickControl=power.id;item.caption.dataset.offline=String(!power.available);item.caption.disabled=writeBusy||!power.available;}}
+  for(const {id,caption,node,deviceModel} of markers){
+   const d=next.find(item=>item.id===id);
+   if(!d)continue;
+   if(deviceModel.update(d))sun.shadow.needsUpdate=true;
+   node.userData.device=d;
+   node.traverse(o=>{if(o.isMesh)o.userData.device=d;});
+   caption.lastElementChild.textContent=caption.title=d.name;
+   caption.classList.toggle('on',Boolean(d.controls?.some(c=>c.available&&c.value==='on')));
+   const power=directPower(d);
+   if(power){
+    caption.setAttribute('role','switch');
+    caption.setAttribute('aria-checked',String(power.value==='on'));
+    caption.setAttribute('aria-label',(power.value==='on'?'关闭':'开启')+d.name);
+    caption.dataset.quickControl=power.id;
+    caption.dataset.offline=String(!power.available);
+    caption.disabled=writeBusy||!power.available;
+   }else{
+    caption.removeAttribute('role');
+    caption.removeAttribute('aria-checked');
+    caption.setAttribute('aria-label','查看'+d.name);
+    delete caption.dataset.quickControl;
+    delete caption.dataset.offline;
+    caption.disabled=false;
+   }
+  }
   lightMotion={started:animated&&changes.some(c=>!c.from.equals(c.energy)||c.fromAccent!==c.accent||!c.fromTint.equals(c.tint))?performance.now():-Infinity,changes};
   requestPaint();
  }
@@ -207,5 +295,5 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name,hit.object.userData.room.id);});
  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();focusMotion=null;zoom=T.MathUtils.clamp(zoom-e.deltaY*.001,.7,2);requestPaint();},{passive:false});
  const observer=new ResizeObserver(()=>{if(container.clientWidth!==width||container.clientHeight!==height)requestPaint();});observer.observe(container);focus(selectedRoom,false);lighting(devices,false);
- return{focus,updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=.9;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){alive=false;cancelAnimationFrame(frame);observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});renderer.dispose();renderer.forceContextLoss();container.replaceChildren();}};
+ return{focus,updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=.9;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});renderer.dispose();renderer.forceContextLoss();container.replaceChildren();}};
 }
