@@ -798,3 +798,46 @@ async def test_sampling_does_not_block_live_push_and_old_results_cannot_reset_ne
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notice", ["same", "conflict", "future"])
+async def test_notice_between_two_device_replies_preserves_only_matching_state(household, monkeypatch, notice):
+    """灯先读完，插座尚未返回时收到灯的推送。"""
+    from contextlib import asynccontextmanager
+    from datetime import timedelta
+
+    await household.start_stream()
+    home = household.adapter
+    reader = household.devices.snapshot_reader
+    light_read = asyncio.Event()
+
+    @asynccontextmanager
+    async def staggered(*args, **kwargs):
+        async with reader(*args, **kwargs) as read:
+            async def sample(did, *args, **kwargs):
+                rows = await read(did, *args, **kwargs)
+                if did == "light":
+                    light_read.set()
+                if did == "switch":
+                    await asyncio.wait_for(light_read.wait(), 1)
+                    # 上游只给毫秒精度，确保报告进入下一个毫秒。
+                    await asyncio.sleep(0.005)
+                    household.push("light", "prop.7.1", notice == "conflict", age=-5 if notice == "future" else 0)
+                return rows
+
+            yield sample
+
+    monkeypatch.setattr(household.devices, "snapshot_reader", staggered)
+    snapshot = await home.snapshot()
+    report = home._reports["light", "prop.7.1"]
+    states = [s for s in snapshot.states if s.id.endswith(":light.state") and s.quality == "healthy"]
+    assert not household.calls
+    if notice != "same":
+        assert not states
+    else:
+        assert len(states) == 1
+        state, = states
+        assert state.value == "off"
+        assert report[1] <= state.as_of <= snapshot.generated_at
+        assert state.valid_until == report[1] + timedelta(seconds=30)

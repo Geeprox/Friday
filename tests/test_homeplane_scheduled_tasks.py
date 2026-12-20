@@ -344,11 +344,12 @@ async def test_approved_daily_task_runs_on_real_clock_after_console_disposal(tmp
                 await app.state.home_experience.household_mode.select("awake")
                 selected = True
             await asyncio.sleep(0.02 if selected else min(0.5, max(0.02, (due - now).total_seconds() - 1)))
+        runs = runtime.status()["runs"]
         assert [c.url.path for c in calls] == [
             "/api/miot/devices/light/control",
             "/api/miot/devices/switch/control",
-        ], runtime.status()
-        assert runtime.status()["runs"][0]["status"] == "completed"
+        ], [(run["status"], run["code"]) for run in runs]
+        assert runs[0]["status"] == "completed"
         await runtime.tick()
         assert len(calls) == 2 and not runtime.pending
         assert len(model.calls) == 1

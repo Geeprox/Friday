@@ -130,6 +130,8 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
         product.limitations.append("miloco_device_offline" if device.get("online") is False
                                    else "miloco_device_availability_unknown")
     targets = targets_for_device(device, scope, product, rows, calibration)
+    # 其他设备仍在采样时，本机可能收到同值推送。用合并时刻核验，不改写读回时刻。
+    checked_at = datetime.now(UTC)
     for target in targets:
         entities.append(target.entity)
         product.function_ids.append(target.id)
@@ -137,13 +139,14 @@ def _project_device(scope, device, rows, reports, received_at, calibration=None,
                                            default=received_at))
         notices = [reports.get((did, iid)) for iid in target.latch_iids()]
         if (target.online and reported.value is not None and notices and
-                all(n and n[2] == "iot_push" and timedelta(0) <= received_at - n[1] < timedelta(seconds=30)
+                all(n and n[2] == "iot_push" and n[1] <= n[4] <= checked_at
+                    and checked_at - n[1] < timedelta(seconds=30)
                     for n in notices)):
             # 取所用属性中最早的推送时刻。一次重复轮询不能延长旧状态的有效期。
             earliest = min(n[1] for n in notices)
             reported = reported.model_copy(update={"source_reported_at": earliest, "freshness_basis": "upstream_report",
                                                    "ingest_source": "miloco:iot_push", "semantics": "latched_state"})
-            state = resolve(reported, received_at, ttl_seconds=30)
+            state = resolve(reported, checked_at, ttl_seconds=30)
             states.append(state.model_copy(update={"valid_until": earliest + timedelta(seconds=30)}))
         observations.append(reported)
     return product, entities, observations, states, targets
