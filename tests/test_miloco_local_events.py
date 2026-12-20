@@ -197,9 +197,23 @@ async def test_normal_http_frames_device_receipts_gaps_and_event_rule(tmp_path, 
         assert CoreRuleRuntime._live_trigger(event)
         adapter._receive(first)
         assert list(adapter._events) == [event]
+        # 同一个已认证订阅内收到错误值，只消耗这条消息的序号。
+        before = adapter.query_generation
+        adapter._reports[(api.did, "prop.7.1")] = retained = (1, datetime.now(UTC), "iot_push", 1, datetime.now(UTC))
+        for count, (value, wire) in enumerate([(False, "bool"), (65536, "int"), ("private", "str")], 1):
+            send(gateway, api.did, {**message(api.did), "arguments": [{"piid": 6, "value": value}]})
+            dropped = await read()
+            assert dropped == {"kind": "rejected_event", "scope": catalog["scope"], "seq": count + 3,
+                               "stream_id": first["stream_id"], "expected": "uint16", "received": wire}
+            adapter._receive(dropped)
+            assert adapter.health()["rejected_events"] == {"count": count, "expected": "uint16", "received": wire}
+            assert list(adapter._events) == [event] and adapter.query_generation == before
+            assert adapter._reports[(api.did, "prop.7.1")] is retained
+            assert adapter.health()["continuous_subscription"] and CoreRuleRuntime._current_connection(adapter, event)
         send(gateway, api.did)
         await read()
-        assert len(adapter._events) == 2 and adapter._events[-1].source_seq != event.source_seq
+        assert len(adapter._events) == 2 and adapter._events[-1].source_seq == f"{adapter.connection_id}:7"
+        assert adapter._events[-1].payload["trigger_eligible"]
         snapshot = await adapter.snapshot()
         entity = next(e for e in snapshot.entities if e.id == event.payload["entity_id"])
         assert [(cap.name, cap.access) for cap in entity.capabilities] == [("button-press", "event"), ("prop.7.6", "event")]
@@ -314,7 +328,7 @@ async def test_authenticated_sequence_from_old_request_and_wrong_argument_cannot
                 {**head, "seq": 2, "kind": "event_catalog", "did": api.did, "urn": "urn:fixture", "model": api.model,
                  "room_id": "synthetic-room", "events": [row]},
                 {**head, "seq": 3, "kind": "device_event", "did": api.did, "iid": "event.7.4", "live_packet": True,
-                 "source": "local_central", "received_at_ms": 100, "arguments": {"prop.7.6": False}},
+                 "source": "local_central", "received_at_ms": 100, "arguments": {"prop.7.9": False}},
             ]
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                                   text="".join(bridge._data(f) for f in frames))

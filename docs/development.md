@@ -193,7 +193,7 @@ Miloco SDK 默认按属性依次等候本地响应，单次超时可达 5 秒，
 
 仅展示补读的 `sync=true` 批次允许慢云端请求和本地核对短时重叠。云端先读，到 2.2 秒只把尚无有效结果或可重试的项交给网关，进入网关槽后再排除刚完成的项。云端只读设备仍可等原批次。排队和读取共用 4 秒窗口，返回前取消并等待剩余任务，复核凭据、家庭和设备归属。已有网关有效读数优先于晚到的云端值，收到明确拒绝则保留拒绝。超时未取得的值为未知。单设备、写前核对和写后读回继续使用原路径。
 
-事件流先验证家庭归属、帧序号和属性报文。已核验成员的未公开和只写属性仅消耗序号，内容不入状态、不触发规则。成员不匹配仍以 `catalog_changed` 断流，事件目录不一致记为 `event_catalog_changed`，属性报文格式错误记为 `invalid_property_frame`。云端断开与重连分别保留原因。事件来源或参数异常分别记为 `invalid_event_source` 和 `invalid_event_arguments`。正常结束、读取超时和协议错误分别记为 `stream_ended`、`stream_read_timeout` 和 `stream_protocol`。只接受已知原因码，未知内容统一降为 `stream_interrupted`，不得在记录中写入 URL、异常正文或原始报文。重新核对后再接受新读数。
+事件流先验证家庭归属、帧序号和属性报文。已核验成员的未公开和只写属性仅消耗序号，内容不入状态、不触发规则。成员不匹配仍以 `catalog_changed` 断流，事件目录不一致记为 `event_catalog_changed`，属性报文格式错误记为 `invalid_property_frame`。云端断开与重连分别保留原因。事件来源或参数结构异常分别记为 `invalid_event_source` 和 `invalid_event_arguments`。单个已登记参数的值类型或范围错误只记入健康摘要的 `rejected_events`。用 `tests/test_miloco_local_events.py` 验证无效事件不入账，同一连接的前序属性和后续合法事件均保留。正常结束、读取超时和协议错误分别记为 `stream_ended`、`stream_read_timeout` 和 `stream_protocol`。只接受已知原因码，未知内容统一降为 `stream_interrupted`，不得在记录中写入 URL、异常正文或原始报文。重新核对后再接受新读数。
 
 单项返回 `-704010000` 或 `-704002000` 时从一分钟退避到最多十五分钟，过期值仍失效。手动查看原始属性保持独立。有效通知、成功读回、设备上下线、规格变动或会话切换可解除退避。
 

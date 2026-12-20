@@ -44,6 +44,19 @@ def _failure_reason(error):
     return "invalid_frame"
 
 
+def _invalid_argument(spec, arguments):
+    expected = spec["arguments"]
+    if not isinstance(arguments, dict) or not arguments.keys() <= expected.keys():
+        raise MilocoError("invalid_event_arguments")
+    for key, value in arguments.items():
+        fmt = expected[key]["format"]
+        if not valid_miot_value(fmt, value):
+            # 只保留固定的类型名。标识、值及厂商自定义格式不进入健康摘要。
+            if not re.fullmatch(r"bool|string|float|u?int(?:8|16|32|64)?|array|struct", fmt):
+                fmt = "other"
+            return {"expected": fmt, "received": type(value).__name__}
+
+
 def event_specifications(frame):
     """采用指定服务下的事件和参数 IID，保留能力绑定所需的原始规格。"""
     rows = frame.get("events")
@@ -151,12 +164,11 @@ async def _frames(service, catalog):
                     spec = isinstance(iid, str) and raw_events.get(device["did"], {}).get(iid)
                     if not spec or frame.get("source") != "local_central" or type(frame.get("live_packet")) is not bool:
                         raise MilocoError("invalid_event_source")
-                    arguments = frame.get("arguments")
-                    if not isinstance(arguments, dict) or any(
-                        key not in spec["arguments"] or not valid_miot_value(spec["arguments"][key]["format"], value)
-                        for key, value in arguments.items()
-                    ):
-                        raise MilocoError("invalid_event_arguments")
+                    fault = _invalid_argument(spec, frame.get("arguments"))
+                    if fault:
+                        # 已核实来源与参数归属。拒绝整条事件，保留同一连接上其他设备的有效上报。
+                        yield {"kind": "rejected_event", "scope": scope, "stream_id": stream_id, "seq": seq, **fault}
+                        continue
                 elif kind != "availability" or type(frame.get("online")) is not bool:
                     raise MilocoError("invalid_frame")
                 yield frame

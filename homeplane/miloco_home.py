@@ -204,6 +204,7 @@ class MilocoHome(SourceContextProvider):
         self._source_contexts = set()
         self._source_bindings = None
         self._last_gap = None
+        self._rejected_events = {"count": 0}
 
     @property
     def instance_id(self):
@@ -213,6 +214,7 @@ class MilocoHome(SourceContextProvider):
         return {"mode": "miloco", "source": "miloco", "transport": self._transport, "simulated": False,
                 "registry_available": self._registry is not None, "failure": self._failure,
                 "continuous_subscription": self.connection_id is not None, "observation_gap": self.connection_id is None,
+                "rejected_events": self._rejected_events.copy(),
                 "diagnostic_journal_available": self._journal_ready, "gap_reason": self._last_gap}
 
     def grants(self):
@@ -234,6 +236,10 @@ class MilocoHome(SourceContextProvider):
 
     def owns_event(self, event):
         return bool(self.scope and event.source_context and event.source_context in self._source_contexts)
+
+    def _clear_event_history(self):
+        self._events.clear()
+        self._rejected_events = {"count": 0}
 
     def _disconnect_stream(self):
         if self.connection_id is not None:
@@ -427,6 +433,10 @@ class MilocoHome(SourceContextProvider):
             self._disconnect_stream()
             return
         self._sequence = seq
+        if kind == "rejected_event":
+            self._rejected_events = dict(count=self._rejected_events["count"] + 1,
+                                         expected=frame["expected"], received=frame["received"])
+            return
         if kind == "unmapped_property":
             return
         if kind == "event_catalog":
@@ -594,7 +604,7 @@ class MilocoHome(SourceContextProvider):
                     if self.scope is not None:
                         self.query_generation += 1
                     self._disconnect_stream()
-                    self._events.clear()
+                    self._clear_event_history()
                     self._journal_ready = False
                 self._event_members = {d["did"]: (d["home_id"], d.get("room_id"), d.get("model")) for d in devices}
                 for did, entry in tuple(self._event_devices.items()):
@@ -767,7 +777,7 @@ class MilocoHome(SourceContextProvider):
                 self._rooms.clear()
                 self._event_members.clear()
                 self._functions.clear()
-                self._events.clear()
+                self._clear_event_history()
                 self._source_contexts.clear()
                 self._source_bindings = None
                 self.household_controls = {}
@@ -864,7 +874,7 @@ class MilocoHome(SourceContextProvider):
             self._registry = None
             self._event_sink = None
             self._disconnect_stream()
-            self._events.clear()
+            self._clear_event_history()
             self._rooms.clear()
             self._event_members.clear()
             self._functions.clear()
