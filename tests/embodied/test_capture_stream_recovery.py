@@ -16,7 +16,7 @@ from homeplane.embodied.party_camera import PartyCamera
 
 from tests.embodied.test_camera_audio import actual, CAMERA
 from homeplane.embodied.camera_wall import CameraWall
-from homeplane.embodied.frame_sampling import CAPTURE_LIVE_TIMEOUT, CAPTURE_RECEIVE_TIMEOUT
+from homeplane.embodied.frame_sampling import CAPTURE_RECEIVE_TIMEOUT
 from homeplane.embodied.motion_games import MotionGames
 
 
@@ -170,11 +170,8 @@ def consume_terminal(scope):
              and ast.unparse(s.test)=="item['type'] != 'frame'")
     loop.body=loop.body[:end+1]
     wrapper=ast.parse('async def consume():\n pass').body[0]
-    timeout = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                   and ast.unparse(n) == "wait_timeout = CAPTURE_RECEIVE_TIMEOUT")
-    wrapper.body=[timeout, loop]
+    wrapper.body=[loop]
     scope['CAPTURE_RECEIVE_TIMEOUT'] = CAPTURE_RECEIVE_TIMEOUT
-    scope['CAPTURE_LIVE_TIMEOUT'] = CAPTURE_LIVE_TIMEOUT
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper],type_ignores=[])),
                  '<original run_source terminal branch>','exec'),scope)
     return scope['consume']

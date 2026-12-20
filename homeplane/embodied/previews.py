@@ -18,7 +18,7 @@ from .camera_intent import (
 from .media_packet import media_bytes
 from .camera_audio import AudioIngress
 from .camera_provenance import camera_source_context
-from .frame_sampling import CAPTURE_IDLE_TIMEOUT, CAPTURE_LIVE_TIMEOUT, CAPTURE_RECEIVE_TIMEOUT, offer_frame
+from .frame_sampling import CAPTURE_IDLE_TIMEOUT, CAPTURE_RECEIVE_TIMEOUT, offer_frame
 from homeplane.runtime_log import RuntimeLog
 from homeplane.people.live import close_identity
 
@@ -640,18 +640,17 @@ class PreviewPool:
                             if item['privacy_closed']:return
                     await asyncio.sleep(.3)
             if lease is not None and self.recognize:motion_task=asyncio.create_task(direct())
-            wait_timeout = CAPTURE_RECEIVE_TIMEOUT
             while self.continuous or time.monotonic() < item["expires"]:
                 if item['privacy_closed'] or not item['source_active']:break
                 if motion_task and motion_task.done():
                     await motion_task
+                wait_timeout = CAPTURE_RECEIVE_TIMEOUT
                 if not self.continuous:
                     wait_timeout = CAPTURE_IDLE_TIMEOUT if not item['frames'] else 40
                 packet = await asyncio.wait_for(queue.get(), wait_timeout)
                 if not item['source_active']:break
                 if item['privacy_closed'] or not item['source_active']:break
                 if packet.get("type") == "frame":
-                    wait_timeout = CAPTURE_LIVE_TIMEOUT
                     if recognizer is not None:
                         stage='recognition'
                         motor_sent = item.get('last_motor_sent')
