@@ -740,6 +740,9 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
     def selected_scope():
         return core.adapter.scope if isinstance(core.adapter, MilocoHome) else None
 
+    from .home_furniture import create_router as furniture_router
+    router.include_router(furniture_router(owner, embodied, layout_store, selected_scope, PRIVATE/'home-furniture.json'))
+
     async def scoped_layout(request):
         from .home_spatial import load
         layout = normalize_layout(request.layout)

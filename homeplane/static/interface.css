@@ -922,3 +922,42 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
 .has-model .placing-device .room-pin{display:none!important}
 .room-pin .icon{width:16px;height:16px}
 .room-device:has(.device-power-button:nth-child(2)){flex-wrap:wrap}
+
+/* 摄像头陈设校正只在主动编辑时出现。 */
+.furnish-editor:not([hidden]){
+ display:grid;grid-template-columns:clamp(180px,23vw,260px) minmax(0,1fr);
+ gap:20px;align-items:center;padding:14px;border:1px solid var(--line);
+ border-radius:18px;background:var(--surface);margin-block:12px;
+}
+.furnish-floor{
+ width:100%;aspect-ratio:1.28;position:relative;border-radius:11px;
+ background:repeating-linear-gradient(90deg,#d5baa0 0 1px,#ebd6b9 1px 10%);
+ border:4px solid #cbac8b;display:grid;place-items:center;color:#62462b;
+}
+.experience .furnish-floor button{
+ position:absolute;transform:translate(-50%,-50%);padding:0;min-width:0;min-height:0;
+ border:1px solid #31200066;box-shadow:0 2px 4px #34220035;
+ border-radius:6px;display:grid;place-items:center;touch-action:none;cursor:move;
+}
+.experience .furnish-floor button[aria-pressed=true]{
+ z-index:1;outline:2px solid #252728;outline-offset:2px;
+}
+.furnish-floor button span{padding:2px 5px;background:#212120e6;color:white;border-radius:5px;font-size:11px;white-space:nowrap}
+.furnish-tools{display:grid;gap:12px;min-width:0}
+.furnish-heading,.furnish-fields,.furnish-fields label{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.furnish-heading select{max-width:100%;flex:1;min-width:140px}
+.furnish-fields label{font-size:12px;color:var(--muted)}
+.furnish-fields input[type=range]{width:88px}
+.furnish-fields input[type=color]{width:32px;height:30px;padding:0;border:0;background:none}
+.furnish-tools .caption{color:var(--muted);font-size:13px;margin:0}
+.experience .furnish-tools :is(select,button){min-height:34px;border:1px solid var(--line);border-radius:9px;padding:5px 11px;color:var(--ink);background:var(--surface);font-size:13px}
+.experience .furnish-fields select{width:auto;max-width:132px;flex:0 1 auto}
+.experience .furnish-fields input[type=color]{padding:2px;cursor:pointer;width:34px;height:34px}
+.experience .furnish-heading .primary{color:var(--surface);background:var(--ink)}
+@media(max-width:760px){
+ .furnish-editor:not([hidden]){grid-template-columns:1fr}
+ .furnish-floor{max-width:280px;margin:auto}
+ .experience .furnish-heading select{flex-basis:100%;width:100%}
+ .experience .furnish-tools :is(select,button){padding:5px 8px}
+ .experience .has-model .home-space .model-toolbar button{padding:5px 8px;font-size:12px}
+}

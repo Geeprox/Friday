@@ -868,7 +868,8 @@ class DesktopService:
                 or path.startswith('/api/home/automations/records/') and self.inner.state.core.actions.policy_report().get('enabled')
                 or path=='/api/home/storage/prepare'
                 or path in {'/api/rules/core/plans/apply','/api/rules/core/plans/rollback','/api/rules/core/runtime/mode'} and self.inner.state.core.actions.policy_report().get('enabled')
-                or path in {'/api/home/layout/preview','/api/home/layout/import','/api/home/layout/device-position','/api/home/layout/restore'}
+                or path in {'/api/home/layout/preview','/api/home/layout/import','/api/home/layout/device-position','/api/home/layout/restore',
+                            '/api/home/layout/furniture','/api/home/layout/furniture/scan'}
                 or path in {'/api/home/control','/api/home/preferences','/api/home/recordings/play','/api/home/interactions','/api/home/presentation','/api/home/automations/catalog'}
             ) and self.inner is not None:
                 if origin != ORIGIN.encode():

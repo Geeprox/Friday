@@ -21,9 +21,9 @@ _SLOT = threading.BoundedSemaphore(1)
 
 class SceneProcess(LocalChild):
     def __init__(self, model, *, startup_timeout=12, frame_timeout=.8,
-                 retry_delay=2, reap_timeout=1, command=None):
+                 retry_delay=2, reap_timeout=1, command=None, cwd=None):
         command = command or (sys.executable, '-B', '-m', 'homeplane.embodied.scene_worker', str(Path(model)))
-        super().__init__(command, _SLOT, limit=MAX_REPLY, reap_timeout=reap_timeout)
+        super().__init__(command, _SLOT, limit=MAX_REPLY, reap_timeout=reap_timeout, cwd=cwd)
         self.startup_timeout, self.frame_timeout = startup_timeout, frame_timeout
         self.retry_delay = retry_delay
         self.operation, self.ready = None, False

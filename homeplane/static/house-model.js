@@ -147,7 +147,7 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   for(const piece of pieces){
    const pts=piece.polygon.map(world);all.push(...pts);points.push(...pts);const rings=[piece.polygon,...(piece.holes||[])].map(r=>r.map(p=>{const w=world(p);return new T.Vector2(w.x,-w.z);})),shape=new T.Shape(rings[0]);
    for(const hole of rings.slice(1))shape.holes.push(new T.Path(hole));const visual=floorMaterial(rings);
-   if(piece===pieces[0])areas.push({name:room.name,area:clearFloor(rings)});
+   if(piece===pieces[0])areas.push({id:room.id,name:room.name,area:clearFloor(rings)});
    const floor=new T.Mesh(new T.ShapeGeometry(shape),visual.material);floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;floor.userData.room=room;group.add(floor);floors.push(floor);roomFloors.push({...visual,mesh:floor});interactive.push(floor);
    // 按真实外轮廓和孔洞挤出楼板。近侧墙体保留剖面，远侧墙体接受日照。
    const slab=new T.Mesh(new T.ExtrudeGeometry(shape,{depth:.22,steps:1,bevelEnabled:false}),new T.MeshStandardMaterial({color:0x938372,roughness:.84}));
@@ -169,7 +169,17 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   const c=area?new T.Vector3(area.x,0,area.z):world(center(room.polygon)),bounds=new T.Box3().setFromPoints(points),size=bounds.getSize(new T.Vector3()),node=label(room.name,c,.08,'room-label',()=>onRoom(room.name,room.id),room.id);
   roomInfo.set(room.id,{room,center:c,size,floors:roomFloors,label:node,pin:labels.at(-1).dot});
  }
- const interior=dressRooms(areas);group.add(interior);
+ let interior=dressRooms(areas);group.add(interior);
+ function furnish(rooms){
+  if(!alive)return;
+  const next=dressRooms(areas.map(room=>({...room,items:rooms[room.id]})));
+  next.visible=interior.visible;
+  group.remove(interior);
+  for(const mesh of interior.children){mesh.dispose();mesh.geometry.dispose();mesh.material.dispose();}
+  group.add(next);interior=next;
+  sun.shadow.needsUpdate=true;
+  requestPaint();
+ }
  function fixture(d,p){
   const node=new T.Group(),kind=d.presentation?.fixture;node.position.set(p.x,0,p.z);group.add(node);
   const deviceModel=createDeviceModel(d);node.add(deviceModel.group);
@@ -427,5 +437,5 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name,hit.object.userData.room.id);});
  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();focusMotion=null;zoom=T.MathUtils.clamp(zoom-e.deltaY*.001,.7,2);requestPaint();},{passive:false});
  const observer=new ResizeObserver(()=>{if(container.clientWidth!==width||container.clientHeight!==height)requestPaint();});observer.observe(container);focus(selectedRoom,false);lighting(devices,false);
- return{focus,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
+ return{focus,furnish,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,setBusy(value){writeBusy=value;for(const b of container.querySelectorAll('[data-quick-control]'))b.disabled=value||b.dataset.offline==='true';},reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
 }

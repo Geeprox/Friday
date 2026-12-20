@@ -52,7 +52,7 @@ function cushion(){
 export function dressRooms(areas){
  const group=new T.Group(),parts=[[],[],[],[]];
  const timber=0x875336,oak=0xc49666,linen=0xf3e9d5,ink=0x373b37,teal=0x527777,olive=0x567055,rust=0xb76943;
- for(const {name,area} of areas){
+ for(const {name,area,items} of areas){
   if(!area||Math.min(area.w,area.d)<1.25)continue;
   const scale=Math.min(1.42,area.w/3.65,area.d/3.65),transform=new T.Object3D();
   function put(shape,x,z,y,w,d,h,color,a=0,tilt=0){
@@ -73,6 +73,40 @@ export function dressRooms(areas){
    box(x,z,.22,.38,.38,.44,timber,a);
    soft(x,z,.46,.53,.52,.13,linen,a);
    soft(x+Math.sin(a)*.225,z+Math.cos(a)*.225,.65,.55,.085,.48,oak,a);
+  }
+  if(Array.isArray(items)){
+   // 可用矩形已经去掉墙边和孔洞。按四分之一圈旋转局部坐标和家具自身的朝向。
+   for(const item of items){
+    const {width,depth,turn,color,kind}=item,a=turn*Math.PI/2;
+    const rw=area.w/scale,rd=area.d/scale,twist=turn%2;
+    const w=(twist?rd:rw)*width,d=(twist?rw:rd)*depth;
+    const halfX=(twist?d:w)/2,halfZ=(twist?w:d)/2;
+    const cx=T.MathUtils.clamp((item.x-.5)*rw,halfX-rw/2,rw/2-halfX);
+    const cz=T.MathUtils.clamp((item.z-.5)*rd,halfZ-rd/2,rd/2-halfZ);
+    function piece(shape,x,z,y,sx,sz,h,tone){
+     const dx=x*w,dz=z*d;
+     put(shape,cx+dx*Math.cos(a)+dz*Math.sin(a),cz-dx*Math.sin(a)+dz*Math.cos(a),y,sx*w,sz*d,h,tone,a);
+    }
+    const wood=0x805639,light=new T.Color(color).lerp(new T.Color(0xfff3db),.22);
+    if(kind==='table'||kind==='chair'){
+     const y=kind==='table'?.71:.40;
+     for(const i of [-1,1])for(const j of [-1,1])piece(0,.39*i,.39*j,y/2,.08,.08,y,wood);
+     piece(1,0,0,y,1,1,.11,color);
+     if(kind==='chair')piece(1,0,-.42,.65,.98,.14,.55,light);
+    }else if(kind==='bed'){
+     piece(0,0,0,.17,1,1,.32,wood);piece(1,0,-.45,.5,1,.09,.96,color);
+     piece(1,0,0,.41,1,.94,.27,linen);piece(1,0,.12,.56,1,.73,.17,color);
+     for(const sign of [-1,1])piece(1,.23*sign,-.31,.62,.41,.19,.15,light);
+    }else{
+     piece(1,0,0,.2,.99,1,.38,color);
+     if(kind==='sofa'){
+      piece(1,0,-.405,.56,1,.19,.73,color);
+      for(const i of [-1,0,1])piece(1,i*.278,.06,.46,.27,.76,.2,light);
+      for(const i of [-1,1])piece(1,i*.455,.04,.45,.09,.87,.39,color);
+     }else piece(1,0,0,.42,1,1,.18,light);
+    }
+   }
+   continue;
   }
   if(/卧|睡眠|儿童|bedroom|nursery/i.test(name)){
    box(0,.16,.022,2.69,2.56,.044,0xb0b1a2);

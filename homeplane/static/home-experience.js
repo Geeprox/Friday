@@ -1,6 +1,7 @@
 import {mountCameraConnection} from './camera-connection.js';
 import {mountConnectionSetup,mountCameraSetup} from './connection-setup.js';
 import {mainDeviceControls} from './device-controls.js';
+import {mountFurnishing} from './home-furniture.js';
 import {mountHouse} from './house-model.js';
 import {directPower,powerOperation,placedDevice,inLayoutRoom} from './house-appearance.js';
 import {deviceThumbnails} from './device-models.js';
@@ -991,6 +992,11 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
    placementNotice=h('div',null,{class:'spatial-placement',hidden:'',role:'status'});add(scene,spacePanel,placementNotice);space.append(scene);
    try{model=mountHouse(modelSlot,{rooms:data.layout.rooms,placements:data.layout.devices,devices:data.devices,selectedRoom:room,onRoom:openRoomDevices,onDevice:d=>openSpatialDevice(d,true),send:control,onPlace:savePlacement,onCancelPlace:cancelPlacement});}
    catch(_){modelSlot.append(add(h('div',null,{class:'product-empty'}),h('p','户型暂时无法显示，仍可在下方控制设备。'),btn('重新加载',()=>load(true))));}
+   if(model&&data.layout_scope&&!data.simulated){
+    const cleanup=mountFurnishing({model,scene,toolbar:scene.querySelector('.model-toolbar'),decor,snapshot:()=>data,api});
+    const dispose=model.dispose;
+    model.dispose=()=>{cleanup();dispose();};
+   }
    if(spatialRoom)drawSpatialPanel();
   }
   if(page==='Home'){

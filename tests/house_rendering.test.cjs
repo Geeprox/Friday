@@ -101,3 +101,20 @@ test('示意家具避让孔洞和凹角，按几何类型合批且不生成设�
  }
  assert.equal(dressRooms([{name:'过道',area:null}]).children.length,0);
 });
+
+test('多件陈设在可用地板内错开，编辑值直接进入三维实例',async()=>{
+ const {proposed,fit}=await import('../homeplane/static/home-furniture.js');
+ const {dressRooms}=await import('../homeplane/static/house-interior.js');
+ const items=proposed(['sofa','table','chair'].map(kind=>({kind,color:'#c02010',u:.43,v:.63,span:.27})));
+ for(const [i,item] of items.entries()){
+  const {w,d}=fit(item);
+  assert.ok(item.x>=w/2&&item.x<=1-w/2&&item.z>=d/2&&item.z<=1-d/2);
+  for(const other of items.slice(i+1)){
+   const size=fit(other);
+   assert.ok(Math.abs(item.x-other.x)>=(w+size.w)/2||Math.abs(item.z-other.z)>=(d+size.d)/2);
+  }
+ }
+ const group=dressRooms([{name:'空房',area:{x:0,z:0,w:3,d:4},items}]);
+ assert.ok(group.children.length&&group.children.every(m=>m.isInstancedMesh));
+ for(const mesh of group.children){mesh.dispose();mesh.geometry.dispose();mesh.material.dispose();}
+});
