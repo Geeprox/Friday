@@ -540,17 +540,27 @@ async def test_pause_cleans_up_both_outputs_and_never_replays_an_uncertain_voice
                 await asyncio.gather(*table.service.effect_tasks, return_exceptions=True)
 
 
-@pytest.mark.asyncio
-async def test_restore_api_rechecks_room_after_an_awaited_light_read(tmp_path, monkeypatch):
-    async with party(tmp_path) as table:
+@asynccontextmanager
+async def pending_restore(tmp_path, monkeypatch):
+    """先从主持页核对灯光场景，再把第一个恢复请求停在读回之后。"""
+    app = FastAPI()
+    async with party(tmp_path) as table, httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://host.invalid',
+        headers={'Origin': 'http://host.invalid'},
+    ) as client:
         await begin_play(table.service)
         await table.service.effect_task
         await table.service.control('end')
         await table.service.effect_task
-        await table.lights.select('SYNTHETIC-recovery-scene', [table.target])
-        await table.lights.scene(True, 100, lambda: True)
-        read = table.lights._read
-        entered, release = asyncio.Event(), asyncio.Event()
+        lights = table.lights
+        await lights.select('SYNTHETIC-recovery-scene', [table.target])
+        await lights.scene(True, 100, lambda: True)
+        app.include_router(create_router(table.core, None, None, tmp_path, owner=table.service))
+        host = (await client.get('/api/games/werewolf/host')).json()
+        assert host['game']['phase'] == 'finished' and host['effects']['lights']['selected'] == 1
+
+        read, restore = lights._read, lights.restore
+        entered, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def delayed_snapshot(*args, **kwargs):
             result = await read(*args, **kwargs)
@@ -558,65 +568,52 @@ async def test_restore_api_rechecks_room_after_an_awaited_light_read(tmp_path, m
             await release.wait()
             return result
 
-        app = FastAPI()
-        app.include_router(create_router(table.core, None, None, tmp_path, owner=table.service))
+        async def tracked_restore(**kwargs):
+            if lights.operation_lock.locked():
+                queued.set()
+            return await restore(**kwargs)
+
+        tasks = []
+
+        def send():
+            tasks.append(asyncio.create_task(client.post('/api/games/werewolf/restore-lights')))
+
         previous = table.service.session
         with monkeypatch.context() as patch:
-            patch.setattr(table.lights, '_read', delayed_snapshot)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://host.invalid',
-                                        headers={'Origin': 'http://host.invalid'}) as client:
-                task = asyncio.create_task(client.post('/api/games/werewolf/restore-lights'))
-                try:
-                    await asyncio.wait_for(entered.wait(), .5)
-                    before = len(table.writes)
-                    table.service.session = 'replacement-room'
-                    release.set()
-                    response = await asyncio.wait_for(task, .5)
-                    assert response.status_code == 409 and len(table.writes) == before
-                    assert table.target in table.lights.records
-                finally:
-                    release.set()
-                    await asyncio.gather(task, return_exceptions=True)
-                    table.service.session = previous
-        await table.lights.restore()
+            patch.setattr(lights, '_read', delayed_snapshot)
+            patch.setattr(lights, 'restore', tracked_restore)
+            try:
+                send()
+                await asyncio.wait_for(entered.wait(), .5)
+                yield table, tasks, release, send, queued
+            finally:
+                release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                table.service.session = previous
+        if lights.records:
+            await lights.restore()
+
+
+@pytest.mark.asyncio
+async def test_restore_api_rechecks_room_after_an_awaited_light_read(tmp_path, monkeypatch):
+    async with pending_restore(tmp_path, monkeypatch) as (table, tasks, release, _, _):
+        before = len(table.writes)
+        table.service.session = 'replacement-room'
+        release.set()
+        response = await asyncio.wait_for(tasks[0], .5)
+        assert response.status_code == 409 and len(table.writes) == before
+        assert table.target in table.lights.records
 
 
 @pytest.mark.asyncio
 async def test_duplicate_restore_api_returns_restored_after_the_first_request_completes(tmp_path, monkeypatch):
-    async with party(tmp_path) as table:
-        await begin_play(table.service)
-        await table.service.effect_task
-        await table.service.control('end')
-        await table.service.effect_task
-        await table.lights.select('SYNTHETIC-recovery-scene', [table.target])
-        await table.lights.scene(True, 100, lambda: True)
-        read = table.lights._read
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def delayed_snapshot(*args, **kwargs):
-            result = await read(*args, **kwargs)
-            entered.set()
-            await release.wait()
-            return result
-
-        app = FastAPI()
-        app.include_router(create_router(table.core, None, None, tmp_path, owner=table.service))
-        tasks = []
-        with monkeypatch.context() as patch:
-            patch.setattr(table.lights, '_read', delayed_snapshot)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://host.invalid',
-                                        headers={'Origin': 'http://host.invalid'}) as client:
-                try:
-                    tasks.append(asyncio.create_task(client.post('/api/games/werewolf/restore-lights')))
-                    await asyncio.wait_for(entered.wait(), .5)
-                    tasks.append(asyncio.create_task(client.post('/api/games/werewolf/restore-lights')))
-                    await asyncio.sleep(0)
-                    before = len(table.writes)
-                    release.set()
-                    responses = await asyncio.gather(*tasks)
-                    assert [response.status_code for response in responses] == [200, 200]
-                    assert all(not response.json()['recovery_pending'] for response in responses)
-                    assert len(table.writes) == before + 1
-                finally:
-                    release.set()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+    async with pending_restore(tmp_path, monkeypatch) as (table, tasks, release, send, queued):
+        before = len(table.writes)
+        send()
+        await asyncio.wait_for(queued.wait(), .5)
+        assert all(not task.done() for task in tasks)
+        release.set()
+        responses = await asyncio.gather(*tasks)
+        assert [response.status_code for response in responses] == [200, 200]
+        assert all(not response.json()['recovery_pending'] for response in responses)
+        assert len(table.writes) == before + 1 and not table.lights.records
