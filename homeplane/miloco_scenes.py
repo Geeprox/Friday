@@ -25,6 +25,9 @@ class MilocoScenes:
         rows = index_rows(home.get("scenes"), "scene_id")
         if await selected_home(self.service, client, origin) != (scope, home_id):
             raise MilocoError("miloco_scope_changed")
+        return self._project(scope, home_id, rows)
+
+    def _project(self, scope, home_id, rows):
         _, generation, paused, grants = self.access.permissions(ControlScope(scope, "scene"))
         scenes = []
         for scene_id, row in rows.items():
@@ -55,9 +58,14 @@ class MilocoScenes:
             "create_upstream_status": 501,
         }
 
-    async def listing(self):
+    async def listing(self, *, display=False):
         origin = self.service.settings.miloco_origin
         async with self.service._client(expected_origin=origin) as client:
+            if display:
+                result = await self.service.display_scenes(client, origin)
+                if result is not None:
+                    rows = index_rows(result.get("scenes"), "scene_id")
+                    return self._project(result["scope"], result["home_id"], rows)
             return await self._inventory(client, origin)
 
     @staticmethod

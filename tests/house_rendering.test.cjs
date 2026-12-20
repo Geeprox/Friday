@@ -51,3 +51,28 @@ test('窗帘仅在遮挡形状变化时要求更新阴影',async()=>{
  assert.equal(model.update(cover(80)),false);
  assert.equal(model.update({kind:'cover',controls:[]}),true);
 });
+
+test('切页立即释放模型，驱动完成后再回收上下文，挂起或丢失时停止查询',async t=>{
+ const {disposeRenderer}=await import('../homeplane/static/device-models.js');
+ const timers=[];
+ t.mock.method(global,'setTimeout',fn=>timers.push(fn));
+ for(const mode of ['ready','hang','lost','error','missing']){
+  let lost=false,disposed=0,checks=0,destroyed=0,deleted=0;
+  const gl={
+   SYNC_GPU_COMMANDS_COMPLETE:1,TIMEOUT_EXPIRED:2,CONDITION_SATISFIED:3,ALREADY_SIGNALED:4,
+   getExtension:()=>mode==='missing'?null:{loseContext(){destroyed++;}},
+   isContextLost:()=>lost,fenceSync:()=>7,flush(){},
+   clientWaitSync(sync,flags,timeout){
+    assert.deepEqual([sync,flags,timeout],[7,0,0]);
+    return ++checks<3||mode==='hang'?2:mode==='error'?5:3;
+   },
+   deleteSync(sync){assert.equal(sync,7);deleted++;}
+  };
+  disposeRenderer({getContext:()=>gl,dispose(){disposed++;}});
+  assert.deepEqual([disposed,checks,destroyed],[1,0,0]);
+  if(mode==='lost')lost=true;
+  while(timers.length){assert.ok(checks<12);timers.shift()();}
+  assert.equal(destroyed,mode==='ready'?1:0);
+  assert.equal(deleted,['lost','missing'].includes(mode)?0:1);
+ }
+});

@@ -83,5 +83,32 @@ export function deviceThumbnails(){
   scene.traverse(o=>{o.geometry?.dispose();o.material?.dispose();});
   if(cache.size>=128)cache.delete(cache.keys().next().value);cache.set(key,canvas);return copy(canvas);
  }
- return{render,dispose(){renderer?.dispose();renderer?.forceContextLoss();cache.clear();}};
+ return{render,dispose(){disposeRenderer(renderer);renderer=null;cache.clear();}};
+}
+
+// 切页先停止绘制并释放 Three.js 资源。GPU 仍在绘制时同步销毁上下文会卡住导航。
+export function disposeRenderer(renderer){
+ if(!renderer)return;
+ const gl=renderer.getContext();
+ renderer.dispose();
+ if(gl.isContextLost())return;
+ const extension=gl.getExtension('WEBGL_lose_context');
+ if(!extension)return;
+ const fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+ if(!fence)return;
+ gl.flush();
+ let delay=16,remaining=10;
+ function finish(){
+  if(gl.isContextLost())return;
+  const state=gl.clientWaitSync(fence,0,0);
+  if(state===gl.TIMEOUT_EXPIRED&&--remaining){
+   delay=Math.min(delay*2,250);
+   setTimeout(finish,delay);
+   return;
+  }
+  gl.deleteSync(fence);
+  // 驱动异常或等待耗尽时交给浏览器回收，不能在主线程强制等待。
+  if(state===gl.ALREADY_SIGNALED||state===gl.CONDITION_SATISFIED)extension.loseContext();
+ }
+ setTimeout(finish,delay);
 }

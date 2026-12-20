@@ -990,3 +990,71 @@ async def test_stream_fault_category_survives_ingest_without_private_text(tmp_pa
     assert home._events[-1].payload == dict(reason=code, trigger_eligible=False)
     for reason in ("private", [], None):
         assert gap_reason(reason) == "stream_interrupted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["live", "unsupported", "multiple", "rotate", "replaced", "rename", "logout"])
+async def test_scene_display_uses_one_scoped_read_without_reusing_authority(tmp_path, monkeypatch, case):
+    from homeplane.miloco_protocol import MilocoError
+    from homeplane.miloco_scenes import MilocoScenes
+
+    api = Upstream(tmp_path)
+    manager, _, asgi = _install_fixture(api, monkeypatch)
+    catalog = await api.devices.catalog()
+    api.devices.property_channel = (api.settings.miloco_origin, catalog["scope"])
+    allowed = {api.home}
+    monkeypatch.setattr(sys.modules["miloco.miot.filter"], "allowed_home_ids", lambda _: allowed, raising=False)
+    calls = []
+    rows = [{"scene_id": "s", "scene_name": "样例场景", "secret": "private"}]
+
+    async def info(*, refresh):
+        assert not refresh
+        if case == "multiple":
+            allowed.add("second")
+        elif case == "replaced":
+            manager.generation += 1
+        elif case == "logout":
+            manager.config.server.token = ""
+        return dict(scenes=rows, devices=[{"private": True}])
+
+    async def serve(request):
+        route = request.url.path.removeprefix("/api/miot/")
+        calls.append(route)
+        assert request.method == "GET"
+        if route == "friday/device/scene-directory":
+            if case == "unsupported":
+                return httpx.Response(404)
+            reply = await asgi.handle_async_request(request)
+            if case == "rotate":
+                api.settings.miloco_config_path.write_text('{"server":{"token":"rotated"}}')
+            if reply.status_code == 200:
+                assert reply.headers["Cache-Control"] == "no-store"
+                assert b"private" not in await reply.aread()
+            return reply
+        data = {"home": {"scenes": rows}, "scope/homes": [{"home_id": api.home, "in_use": True}],
+                "user_info": {"uid": api.uid}}[route]
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    manager.miot_service.get_home_info = info
+    api.settings.transport = httpx.MockTransport(serve)
+    service = MilocoScenes(api.devices)
+    if case in ("multiple", "rotate", "replaced", "logout"):
+        with pytest.raises(MilocoError, match="miloco_authorization_required" if case == "logout" else "miloco_scope_changed"):
+            await service.listing(display=True)
+        assert calls == ["friday/device/scene-directory"]
+        return
+    result = await service.listing(display=True)
+    assert calls[0] == "friday/device/scene-directory" and len(calls) == (6 if case == "unsupported" else 1)
+    calls.clear()
+    assert await service.listing() == result
+    assert calls.count("scope/homes") == calls.count("user_info") == 2 and len(calls) == 5
+    scene, = result["scenes"]
+    calls.clear()
+    if case == "rename":
+        rows[0]["scene_name"] = "另一场景"
+        with pytest.raises(MilocoError, match="miloco_scene_changed"):
+            await service.grant("s", result["scope"], scene["revision"], True)
+    else:
+        await service.grant("s", result["scope"], scene["revision"], True)
+    assert "friday/device/scene-directory" not in calls and len(calls) == 5
+    assert (await service.listing(display=True))["scenes"][0]["authorized"] == (case != "rename")

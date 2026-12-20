@@ -133,7 +133,7 @@ def create_router(service: MilocoDevices | None = None, *, get_service=None, get
 
     @router.get("/scenes")
     async def scenes(request: Request):
-        report = await call(MilocoScenes(local(request)).listing())
+        report = await call(MilocoScenes(local(request)).listing(display=True))
         return {**report, "can_grant": not read_only and not report["paused"]}
 
     @router.put("/scenes/{scene_id}/grant")

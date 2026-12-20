@@ -117,7 +117,7 @@ class MilocoDevices:
                 raise MilocoError("miloco_authorization_required")
             if batch_read and response.status_code in (404, 405, 501):
                 raise MilocoError("miloco_batch_unavailable")
-            if batch_read and response.status_code == 409:
+            if (batch_read or path == "friday/device/scene-directory") and response.status_code == 409:
                 raise MilocoError("miloco_scope_changed")
             if response.status_code in (404,501) and path == "friday/device/routes":
                 raise MilocoError("miloco_route_bridge_required")
@@ -160,6 +160,27 @@ class MilocoDevices:
 
     async def display_catalog(self):
         return await self.snapshot_catalog(passive=True)
+
+    async def display_scenes(self, client, origin):
+        """只为展示尝试受管组件。目录切换或凭据变化时不能交付旧结果。"""
+        view = self._catalog_view
+        credential = sha256(client.headers["Authorization"].encode()).digest()
+        if (not view or self.property_channel != (origin, view["scope"])
+                or credential != self._catalog_credential):
+            return None
+        params = {"scope": view["scope"], "home_id": view["home_id"]}
+        try:
+            reply = await self._request(client, "GET", "friday/device/scene-directory", params=params, timeout=1)
+        except MilocoError as exc:
+            if str(exc) == "miloco_unavailable":
+                return None
+            raise
+        if (self._scope != view["scope"] or self._catalog_credential != credential
+                or self._origin != origin or self.settings.miloco_origin != origin
+                or client.headers["Authorization"] != "Bearer " + service_token(self.settings.miloco_config_path)
+                or not isinstance(reply, dict) or any(reply.get(k) != v for k, v in params.items())):
+            raise MilocoError("miloco_scope_changed")
+        return reply
 
     async def _unchanged(self, client):
         params, digest = self._catalog_check

@@ -667,6 +667,31 @@ def mount(router, get_manager, verify_token):
         mgr, permitted = await selected(request, home_id, scope)
         return {"code": 0, "data": capabilities(mgr, permitted, home_id, scope, rooms)}
 
+    @router.get("/friday/device/scene-directory", dependencies=auth)
+    async def scene_directory(request: Request, home_id: str, scope: str):
+        """仅读取已启用的唯一家庭的一键场景。授权和执行仍独立查验。"""
+        from miloco.miot.filter import allowed_home_ids
+
+        mgr, permitted = await selected(request, home_id, scope, aligned=True)
+
+        def check():
+            if not permitted() or allowed_home_ids(mgr.kv_repo) != {home_id}:
+                raise HTTPException(409, "miloco_scope_changed")
+
+        check()
+        home = await mgr.miot_service.get_home_info(refresh=False)
+        user = await mgr.miot_service.get_miot_user_info()
+        authenticated(request)
+        check()
+        if scope != _scope(str(request.base_url).rstrip("/"), user.uid, home_id):
+            raise HTTPException(409, "miloco_scope_changed")
+        rows = json.loads(to_json(home.get("scenes"))) if isinstance(home, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise HTTPException(502, "miloco_invalid_response")
+        scenes = [{"scene_id": row.get("scene_id"), "scene_name": row.get("scene_name")} for row in rows]
+        return JSONResponse({"code": 0, "data": {"scope": scope, "home_id": home_id, "scenes": scenes}},
+                            headers={"Cache-Control": "no-store"})
+
     @router.get("/friday/device/catalog", dependencies=auth)
     async def catalog(request: Request, home_id: str, scope: str, rooms: bool = False):
         """只返回当前授权目录的内容指纹。使用与官方只读接口相同的过滤和序列化。"""
