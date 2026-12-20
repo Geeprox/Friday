@@ -12,13 +12,16 @@ import httpx
 
 from .miloco_household import control_input
 from .miloco_protocol import MilocoError, valid_miot_value
-from .runtime_log import observe
+from .runtime_log import observe, stage_span
 
 
 # 可见页每 10 秒检查一次，另为补读和调度留 5 秒，避免等到过期才核对。
 MAX_AGE = 30
 PAGE_INTERVAL = 10
 NOTIFY_REFRESH = MAX_AGE - PAGE_INTERVAL - 5
+GATEWAY_SLOTS = 4
+GATEWAY_REPLY_WINDOW = .9
+CONTROL_BATCH_TIMEOUT = 4
 
 
 @dataclass
@@ -207,6 +210,41 @@ def _gateway_groups(parts, fallbacks, devices):
     yield from retries[3:]
 
 
+def _control_groups(devices, deferred, fallbacks, *, prefer_cloud):
+    """次批控制独立于传感器交付。每个本地批次最多占一轮网关读槽。"""
+    local, retry, other = {}, {}, {}
+    size = 0
+    for did, keys in deferred.items():
+        for key in keys:
+            if not control_input(key, devices[did]["spec"][key]):
+                other.setdefault(did, []).append(key)
+            elif prefer_cloud or (did, key) in fallbacks:
+                retry.setdefault(did, []).append(key)
+            else:
+                if size == 16:
+                    yield local, False
+                    local, size = {}, 0
+                local.setdefault(did, []).append(key)
+                size += 1
+    if local:
+        yield local, False
+    # 已回退的控制项不再拖慢其他控件，也不排在电量和照度之后。
+    if retry:
+        yield retry, True
+    if other:
+        yield other, True
+
+
+async def _prefer_cloud(primary, fallbacks):
+    # 已经排满四组时，原本也得等待空槽。若最先回来的一批全部走云端，合并后续请求。
+    if not primary:
+        return True
+    done, _ = await asyncio.wait(primary, timeout=GATEWAY_REPLY_WINDOW, return_when=asyncio.FIRST_COMPLETED)
+    # 网关一轮都无响应时，不再排队等慢设备。同步批读仍可由 SDK 复核缺失的属性。
+    return all((did, key) in fallbacks for task in done
+               for did, keys in (task.result() or {}).items() for key in keys)
+
+
 class DisplayReadings:
     """单个家庭会话内的增量读数和变更通知。只在有展示请求时启动补读。"""
 
@@ -223,7 +261,7 @@ class DisplayReadings:
         self._flights = {}
         self._reads = asyncio.Semaphore(8)
         self._secondary = asyncio.Semaphore(4)
-        self._batches = asyncio.Semaphore(4)
+        self._batches = asyncio.Semaphore(GATEWAY_SLOTS)
         self.retry_after = 0
         self.changed = asyncio.Event()
         self.revision = uuid4().hex
@@ -438,13 +476,23 @@ class DisplayReadings:
             self.accept(device, rows, started, time.monotonic())
             return True
 
-        async def backfill(read, part, *, sync):
+        async def backfill(read, part, *, sync, secondary=False):
             part = {did: due for did, keys in part.items() if (due := remaining(did, keys))}
             if not part:
                 return
             started = time.monotonic()
             try:
-                results = await read.batch(part, sync=sync)
+                # 只有原走云端同步的控制项沿用四秒预算，旧版逐台读取不受影响。
+                stage = "miloco.display.sync" if sync else (
+                    "miloco.display.controls" if secondary else "miloco.display.local")
+                with stage_span(stage, upstream="miloco") as outcome:
+                    async with asyncio.timeout(CONTROL_BATCH_TIMEOUT) if secondary else nullcontext():
+                        results = await read.batch(part, sync=sync)
+                    confirmed = sum(row["code"] == 0 and row.get("value") is not None
+                                    for rows in results.values() for row in rows)
+                    if confirmed != sum(map(len, part.values())):
+                        outcome.result = "unavailable"
+                        outcome.code = "partial_readback" if confirmed else "unavailable_readback"
             except (httpx.TransportError, TimeoutError):
                 return
             except MilocoError as exc:
@@ -458,27 +506,43 @@ class DisplayReadings:
             for did, rows in results.items():
                 if current(did):
                     self.accept(devices[did], rows, started, received)
+            return part
+
+        async def local(chunk, *, secondary=False):
+            async with self._batches:
+                return await backfill(read, chunk, sync=False, secondary=secondary)
 
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:
                 if hasattr(read, "batch") and len({devices[d]["home_id"] for d in plan}) == 1:
                     parts = list(pending)
                     deferred = {did: keys for did, keys, later in parts if later}
+                    tail = {}
                     if len(deferred) > 1 and sum(map(len, deferred.values())) >= 32:
-                        for sync in (True, False):
-                            part = {did: keys for did, keys in deferred.items() if (len(keys) < 32) == sync}
-                            if part:
-                                group.create_task(backfill(read, part, sync=sync))
+                        large = {did: keys for did, keys in deferred.items() if len(keys) >= 32}
+                        if large:
+                            group.create_task(backfill(read, large, sync=False))
+                        tail = {did: keys for did, keys in deferred.items() if did not in large}
                         parts = [item for item in parts if not item[2]]
                     # 全屋进入时按网关的 16 个读槽分组交付。少量增量直接读。
                     if len(plan) >= 16:
-                        async def local(chunk):
-                            async with self._batches:
-                                await backfill(read, chunk, sync=False)
-
-                        for chunk in _gateway_groups(parts, getattr(read, "fallbacks", ()), devices):
-                            group.create_task(local(chunk))
+                        fallbacks = getattr(read, "fallbacks", ())
+                        # 已知慢组本来就会回退，不能用它判断本轮其他设备的通道。
+                        primary, count = [], 0
+                        for chunk in _gateway_groups(parts, fallbacks, devices):
+                            job = group.create_task(local(chunk))
+                            count += 1
+                            if tail and any((d, k) not in fallbacks for d, keys in chunk.items() for k in keys):
+                                primary.append(job)
+                        prefer_cloud = count >= GATEWAY_SLOTS and await _prefer_cloud(primary, fallbacks)
+                        for chunk, sync in _control_groups(devices, tail, fallbacks, prefer_cloud=prefer_cloud):
+                            if sync:
+                                group.create_task(backfill(read, chunk, sync=True))
+                            else:
+                                group.create_task(local(chunk, secondary=True))
                         parts = [item for item in parts if item[2]]
+                    elif tail:
+                        group.create_task(backfill(read, tail, sync=True))
                     pending = iter(parts)
                 for _ in range(min(8, len(plan))):
                     group.create_task(worker(read, pending))

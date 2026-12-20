@@ -31,7 +31,7 @@ STAGES = frozenset('''service.construct service.start service.stop http.request 
 embodied.start embodied.stop embodied.command embodied.preview embodied.voice
 people.collect people.enroll
 infrastructure.reconcile infrastructure.configure infrastructure.worker infrastructure.people home.coverage
-automation.catalog.read automation.catalog.import
+automation.catalog.read automation.catalog.import miloco.display.controls
 desktop.connect desktop.disconnect desktop.close desktop.arl desktop.health miloco.connect miloco.client miloco.proof miloco.directory miloco.directory.refresh miloco.features miloco.grants miloco.catalog miloco.catalog.wait miloco.project miloco.registry home.grants home.decorate home.delivery miloco.batch miloco.reconcile miloco.display.local miloco.display.sync archive.listing home.overview home.display home.layout home.passive
 ha.connect ha.auth ha.snapshot ha.read ha.subscribe ha.stream ha.close
 ha.inventory ha.stream.gap
@@ -47,7 +47,7 @@ RESULTS = frozenset({'ok', 'refused', 'unavailable', 'timeout', 'cancelled', 'er
 # Membership is the privacy boundary. Syntactically valid strings are NOT trusted codes.
 CODES = frozenset('''none unclassified internal_error invalid_local_origin origin_required
 miloco_authorization_required miloco_invalid_credentials miloco_scope_changed miloco_unavailable miloco_configuration_or_protocol_error
-unsupported_ttl identity_unavailable offline_dependency stale_input unsupported invalid_readback
+unsupported_ttl identity_unavailable offline_dependency stale_input unsupported invalid_readback partial_readback
 unavailable_readback invalid_actuator_binding request_refused
 authentication_unavailable subscription_disconnected event_buffer_overflow state_delta_discontinuity
 reconcile_not_converged event_identity_mismatch
@@ -342,6 +342,13 @@ def slow_stage(stage):
         journal.record(stage, 'result', elapsed_ms=elapsed)
 
 
+class _StageOutcome:
+    """调用正常返回时也允许报告部分结果。日志入口仍只接受固定状态与错误码。"""
+
+    result = 'ok'
+    code = 'none'
+
+
 @contextmanager
 def stage_span(stage, *, upstream='local'):
     """A synchronous span around existing code; no new worker or cancellation boundary."""
@@ -349,8 +356,9 @@ def stage_span(stage, *, upstream='local'):
     started = time.monotonic()
     if journal is not None:
         journal.record(stage, 'start', upstream=upstream)
+    outcome = _StageOutcome()
     try:
-        yield
+        yield outcome
     except BaseException as error:
         if journal is not None:
             result, code = exception_result(error)
@@ -359,7 +367,8 @@ def stage_span(stage, *, upstream='local'):
         raise
     else:
         if journal is not None:
-            journal.record(stage, 'result', upstream=upstream, elapsed_ms=(time.monotonic() - started) * 1000)
+            journal.record(stage, 'result', upstream=upstream, result=outcome.result, code=outcome.code,
+                           elapsed_ms=(time.monotonic() - started) * 1000)
 
 
 def observe(stage, *, upstream='local', key=None, failure_code=None):

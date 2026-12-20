@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from fractions import Fraction
@@ -165,7 +166,7 @@ class MilocoDevices:
         self.invalidate_stream()
         self._origin = self._scope = None
         self._devices = {}
-        self._display_fallbacks = set()
+        self._display_fallbacks = {}
         self._catalog_view = self._catalog_grants = None
         self._catalog_revision = self._catalog_credential = self._catalog_check = None
 
@@ -306,7 +307,7 @@ class MilocoDevices:
                     raise
                 raise MilocoError("miloco_invalid_response") from None
             self._devices, self._scope, self._origin = result, scope, origin
-            self._display_fallbacks = set()
+            self._display_fallbacks = {}
             self._catalog_credential = credential
             self._catalog_revision = revision
             self._catalog_check = check
@@ -464,8 +465,7 @@ class MilocoDevices:
                         raise MilocoError("miloco_scope_changed")
                     self._check_read(device, plan[did])
                 params = {"scope": scope, "home_id": homes.pop(), "sync": "true" if sync else "false"}
-                with stage_span("miloco.display.sync" if sync else "miloco.display.local", upstream="miloco"):
-                    reply = await self._request(client, "POST", "friday/device/status-batch", json=plan, params=params)
+                reply = await self._request(client, "POST", "friday/device/status-batch", json=plan, params=params)
                 validate()
                 if any(self._devices.get(did) != device for did, device in devices.items()):
                     raise MilocoError("miloco_scope_changed")
@@ -473,20 +473,22 @@ class MilocoDevices:
                 if not isinstance(data, dict) or reply.get("scope") != scope or data.keys() != plan.keys():
                     raise MilocoError("miloco_invalid_response")
                 results = {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
-                # 只记当前目录下网关实际回退的键，不留值，不改变下一轮读取路径。
-                if not sync:
-                    for did, item in data.items():
-                        for row in item["properties"]:
-                            key = did, row["iid"]
-                            if row.get("route") == "cloud":
-                                fallbacks.add(key)
-                            elif row.get("route") == "local":
-                                fallbacks.discard(key)
+                # 只从核验过的实际路径学习。同步请求自身走云端不能解释为网关失败。
+                for did, item in data.items():
+                    for row in item["properties"]:
+                        key = did, row["iid"]
+                        if row.get("route") == "cloud" and not sync:
+                            fallbacks[key] = time.monotonic() + 120
+                        elif row.get("route") == "local":
+                            fallbacks.pop(key, None)
                 return results
 
             validate()
             if self.property_channel == (origin, scope):
                 fallbacks = self._display_fallbacks
+                now = time.monotonic()
+                for key in [k for k, due in fallbacks.items() if due <= now]:
+                    del fallbacks[key]
                 read.fallbacks = fallbacks
                 read.batch = batch
             yield read
