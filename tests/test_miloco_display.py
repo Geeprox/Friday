@@ -254,6 +254,35 @@ async def test_only_revision_is_streamed_and_disconnect_invalidates_inflight(hou
 
 
 @pytest.mark.asyncio
+async def test_first_revision_after_idle_is_immediate_and_bursts_end_on_latest(household):
+    h = household
+    router = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []), None, SimpleNamespace())
+    display = h.adapter.display
+    route = next(r for r in router.routes if getattr(r, 'path', None) == '/api/home/updates')
+    stream = (await route.endpoint()).body_iterator
+    try:
+        await anext(stream)
+        display.signal()
+        # 用事件循环轮次验证首个变化没有等待计时器，不依赖机器负载。
+        started = time.monotonic()
+        first = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        immediate = first.done()
+        assert await first == f'data: {display.revision}\n\n'
+        assert immediate
+        display.signal()
+        later = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        for _ in range(50):
+            display.signal()
+        assert await later == f'data: {display.revision}\n\n'
+        assert time.monotonic() - started >= .39
+    finally:
+        await stream.aclose()
+        await router.home_owner.close()
+
+
+@pytest.mark.asyncio
 async def test_navigation_cancelling_catalog_does_not_disconnect_active_home(household):
     h = household
     home = h.adapter
@@ -545,7 +574,10 @@ async def test_view_delta_is_per_window_and_rechecks_source_freshness_and_permis
         assert projected == ['light']
         assert len(updated['changed']) == 1
         assert updated['display_token'] != token
-        assert (await view(token))['devices'] != initial['devices']
+        late = await view(token)
+        assert late['display_base'] == token and late['changed'] == updated['changed']
+        assert late['display_token'] == updated['display_token']
+        assert (await view())['devices'] != initial['devices']
         projected.clear()
         # 不发事件也要撤掉自然过期的值，不能靠新的页面时间戳给旧状态续期。
         samples = home.display.samples['light']
@@ -561,6 +593,43 @@ async def test_view_delta_is_per_window_and_rechecks_source_freshness_and_permis
         reset = await view(revoked['display_token'])
         assert 'display_base' not in reset and reset['display_token'] != revoked['display_token']
         assert 'display_token' not in json.loads(await owner.display_bytes(passive=False, known=reset['display_token']))
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_windows_merge_net_changes_and_fall_back_outside_history(household, monkeypatch):
+    h = household
+    await h.grants()
+    await h.start_stream()
+    owner = create_router(h.core, asyncio.Lock(), h.settings, SimpleNamespace(cameras=lambda: []),
+                          None, SimpleNamespace()).home_owner
+    monkeypatch.setattr(h.adapter.display, 'refresh', lambda *args, **kwargs: None)
+
+    async def read(token=None):
+        return json.loads(await owner.display_bytes(passive=True, known=token))
+
+    try:
+        first = await read()
+        original = first['display_token']
+        h.push('light', 'prop.7.1', True)
+        light = await read(original)
+        h.push('switch', 'prop.7.1', True)
+        slow, fast, full = await asyncio.gather(read(original), read(light['display_token']), read())
+        assert slow['display_base'] == original and fast['display_base'] == light['display_token']
+        assert len(slow['changed']) == 2 and len(fast['changed']) == 1
+        assert slow['display_token'] == fast['display_token'] == full['display_token']
+        changes = {d['id']: d for d in slow['changed']}
+        assert [changes.get(d['id'], d) for d in first['devices']] == full['devices']
+        assert (await read('unknown'))['devices'] == full['devices']
+        for i in range(12):
+            h.push('light', 'prop.7.1', bool(i % 2))
+            await read()
+        assert 'devices' in await read(original)
+        assert 'devices' in await read(full['display_token'])
+        current = (await read())['display_token']
+        h.adapter._disconnect_stream()
+        assert 'display_base' not in await read(current)
     finally:
         await owner.close()
 

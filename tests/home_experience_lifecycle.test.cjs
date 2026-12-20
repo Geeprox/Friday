@@ -174,32 +174,32 @@ test('写入中、未连接和已销毁的视图不交接旧状态',async()=>{
 
 test('合并展示通知，切到后台和退出时关闭订阅，旧事件不触发读取',async()=>{
  const f=fixture(),streams=[];
- let callback=null;
  Object.assign(f.context,{
   EventSource:class{
    constructor(path){assert.equal(path,'/api/home/updates');streams.push(this);}
    close(){this.closed=true;}
-  },
-  setTimeout(fn){assert.equal(callback,null);callback=fn;return 1;},
-  clearTimeout(){callback=null;}
+  }
  });
  f.startPolling();
  assert.equal(f.reads[0].headers['X-Friday-Refresh'],'passive');
  f.reads[0].resolve({...f.overview('on',1),display_revision:'a'});await settle();
  const stream=streams[0];
- stream.onmessage({data:'a'});assert.equal(callback,null);
+ stream.onmessage({data:'a'});assert.equal(f.reads.length,1);
  f.tick();
  f.reads[1].resolve({...f.overview('on',2),display_revision:'b'});await settle();
- assert.equal(callback,null);
+ assert.equal(f.reads.length,2);
  stream.onmessage({data:'c'});stream.onmessage({data:'d'});stream.onmessage({data:'b'});
- const run=callback;callback=null;run();
  assert.equal(f.reads.length,3);
- f.reads[2].resolve({...f.overview('off',3),display_revision:'d'});await settle();
- assert.equal(callback,null);
+ f.reads[2].resolve({...f.overview('off',3),display_revision:'c'});await settle();
+ // 在途的第一份结果没有覆盖新变化，只需再取一次。
+ assert.equal(f.reads.length,4);
+ stream.onmessage({data:'e'});
+ f.reads[3].resolve({...f.overview('on',4),display_revision:'e'});await settle();
+ assert.equal(f.reads.length,4);
  f.context.document.hidden=true;f.context.document.visibilitychange();
- assert.equal(stream.closed,true);stream.onmessage({data:'e'});assert.equal(callback,null);
+ assert.equal(stream.closed,true);stream.onmessage({data:'f'});assert.equal(f.reads.length,4);
  f.context.document.hidden=false;f.context.document.visibilitychange();
- f.reads[3].resolve({...f.overview('on',4),display_revision:'f'});await settle();
+ f.reads[4].resolve({...f.overview('on',5),display_revision:'f'});await settle();
  assert.equal(streams.length,2);f.dispose();assert.equal(streams[1].closed,true);
 });
 

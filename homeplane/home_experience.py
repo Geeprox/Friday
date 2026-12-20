@@ -27,6 +27,7 @@ from . import home_presentation
 from .runtime_log import stage_span
 
 HOME_NAME = '我的家'
+DISPLAY_HISTORY = 8
 _KIND_ORDER = {'light': 0, 'climate': 1, 'humidifier': 1, 'water_heater': 1, 'cover': 2, 'fan': 3,
                'camera': 4, 'media_player': 5, 'lock': 6, 'sensor': 7, 'binary_sensor': 8, 'switch': 9}
 
@@ -220,27 +221,33 @@ class HomeExperience:
                 'external_rules_intercepted':False,'real_write_attempted':False}
 
     def _frames(self, result, epoch):
-        # 只记一版摘要。单次读取的多个窗口各自选择完整结果或差量，慢窗口不会错套补丁。
+        # 同一家庭、顺序和户型下只留最近几版的逐行摘要。历史不保留原始读数。
         layout = result.pop("_view_layout")
         devices = result.pop("devices")
         rows = [_json_bytes(d) for d in devices]
-        stamps = [sha256(row).digest() for row in rows]
+        stamps = tuple(sha256(row).digest() for row in rows)
         head = {k: result.pop(k) for k in ("generated_at", "display_revision")}
         identity = (epoch, tuple(d["id"] for d in devices), sha256(_json_bytes(result)).digest(),
                     sha256(layout).digest())
-        base = delta = None
-        token = uuid4().hex
-        if self._baseline and self._baseline[0] == identity:
-            _, base, previous = self._baseline
-            changed = [row for row, old, new in zip(rows, previous, stamps) if old != new]
-            if not changed:
-                token = base
-            delta = _json_bytes(dict(**head, display_base=base, display_token=token))[:-1] + (
-                b',"changed":[' + b','.join(changed) + b']}')
-        full = _json_bytes(dict(**head, **result, display_token=token))[:-1] + (
-            b',"devices":[' + b','.join(rows) + b']}')
-        self._baseline = identity, token, stamps
-        return full, base, delta, layout
+        history = self._baseline[1] if self._baseline and self._baseline[0] == identity else {}
+        token = next(reversed(history), None)
+        if not token or history[token] != stamps:
+            token = uuid4().hex
+            recent = {**history, token: stamps}
+            if len(recent) > DISPLAY_HISTORY:
+                del recent[next(iter(recent))]
+            self._baseline = identity, recent
+        head["display_token"] = token
+
+        def encode(known, with_layout):
+            # 读者按自己的基准直接对比最新状态。只有需要完整目录的窗口才拼接整份响应。
+            if known in history:
+                changed = (row for row, old, new in zip(rows, history[known], stamps) if old != new)
+                return _json_bytes(dict(**head, display_base=known))[:-1] + b',"changed":[' + b','.join(changed) + b']}'
+            suffix = b',"layout":' + layout if with_layout else b''
+            return _json_bytes(dict(**head, **result))[:-1] + b',"devices":[' + b','.join(rows) + b']' + suffix + b'}'
+
+        return encode
 
     async def display_bytes(self, *, passive, known=None, with_layout=False):
         """只共用同一实例正在进行的后台展示读取。主动刷新和写后核验始终独立。"""
@@ -249,13 +256,9 @@ class HomeExperience:
         if self.closed:
             raise HTTPException(503, detail='home_not_connected')
         with stage_span('home.passive'):
-            full, base, delta, layout = await self._display_reads.run(
+            encode = await self._display_reads.run(
                 lambda: self._encode_overview(passive=True, frames=True))
-            if base and base == known:
-                return delta
-            if with_layout and layout is not None:
-                return full[:-1] + b',"layout":' + layout + b'}'
-            return full
+            return encode(known, with_layout)
 
     async def _encode_overview(self, *, passive=False, automation=False, frames=False):
         with stage_span('home.overview'):
@@ -276,7 +279,7 @@ class HomeExperience:
                     raise ValueError("miloco_scope_changed")
                 return self._frames(result, adapter.display.epoch)
             payload = _json_bytes(result)
-            return (payload, None, None, None) if frames else payload
+            return (lambda known, with_layout: payload) if frames else payload
 
     async def overview(self, *, live=False, automation=False):
         adapter = self.core.adapter
@@ -676,6 +679,8 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
         display = adapter.display
 
         async def revisions():
+            loop = asyncio.get_running_loop()
+            next_send = 0
             while not owner.closed and core.adapter is adapter and not display.closed:
                 changed = display.changed
                 # 只通知版本号。重新进入总览时再核对家庭、设备、凭据与授权。
@@ -687,7 +692,11 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
                         if owner.closed or core.adapter is not adapter or display.closed:
                             return
                         yield ": keepalive\n\n"
-                await asyncio.sleep(.4)
+                # 空闲后的首个变化立即发出，连续变化合并到下一次发送，取最新版本。
+                delay = next_send - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                next_send = loop.time() + .4
 
         return StreamingResponse(revisions(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

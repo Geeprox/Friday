@@ -91,11 +91,9 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
  }
  // 只在本窗口的首页与设备页间交接最近一次成功的展示。切页不延长有效期。
  let receivedAt=null,navigationLayout=null,layoutSource=null;
- let updates=null,unseen=null,followUp=null;
+ let updates=null,unseen=null;
  function stopUpdates(){
   updates?.close();updates=null;unseen=null;
-  if(followUp!==null)clearTimeout(followUp);
-  followUp=null;
  }
  function syncUpdates(){
   if(!alive||document.hidden||!['Home','Devices','Cameras'].includes(page)){stopUpdates();return;}
@@ -108,12 +106,9 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
     syncUpdates();
    };
   }
-  if(!unseen||unseen===data?.display_revision||loadAbort||busy||followUp!==null)return;
-  followUp=setTimeout(()=>{
-   followUp=null;
-   if(!alive||document.hidden||busy||loadAbort||!unseen||unseen===data?.display_revision)return;
-   unseen=null;void load(false,true);
-  },150);
+  // 服务端已合并连续变化。在途读取结束后只追最新的未覆盖通知。
+  if(!unseen||unseen===data?.display_revision||loadAbort||busy)return;
+  unseen=null;void load(false,true);
  }
  function navigationOverview(target){
   if(!alive||!hasDrawn||busy||placementSaving||layoutDialog?.open||receivedAt===null||
