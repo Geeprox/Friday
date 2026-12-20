@@ -12,6 +12,38 @@ import httpx
 from .miloco_protocol import MilocoError, valid_miot_value
 
 
+_GAP_REASONS = frozenset({
+    "bridge_unavailable", "authorization_changed", "scope_changed", "device_state_removed",
+    "event_catalog_changed", "invalid_property_frame", "cloud_disconnected", "cloud_reconnected",
+    "catalog_changed", "slow_consumer", "sequence_gap", "stream_interrupted", "local_routes_changed",
+    "invalid_frame", "invalid_event_source", "invalid_event_arguments", "stream_ended", "stream_protocol",
+    "stream_read_timeout", "stream_timeout", "stream_http_status", "stream_transport", "stream_encoding",
+})
+
+
+def gap_reason(reason):
+    """只接受固定原因码，禁止把上游响应、URL 或事件内容带入日志。"""
+    return reason if isinstance(reason, str) and reason in _GAP_REASONS else "stream_interrupted"
+
+
+def _failure_reason(error):
+    if isinstance(error, MilocoError):
+        return gap_reason(str(error))
+    if isinstance(error, httpx.ReadTimeout):
+        return "stream_read_timeout"
+    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        return "stream_timeout"
+    if isinstance(error, httpx.ProtocolError):
+        return "stream_protocol"
+    if isinstance(error, httpx.HTTPStatusError):
+        return "stream_http_status"
+    if isinstance(error, (json.JSONDecodeError, UnicodeError, httpx.DecodingError)):
+        return "stream_encoding"
+    if isinstance(error, httpx.HTTPError):
+        return "stream_transport"
+    return "invalid_frame"
+
+
 def event_specifications(frame):
     """采用指定服务下的事件和参数 IID，保留能力绑定所需的原始规格。"""
     rows = frame.get("events")
@@ -85,7 +117,7 @@ async def _frames(service, catalog):
                 if frame.get("stream_id") != stream_id:
                     raise MilocoError("sequence_gap")
                 if kind == "gap":
-                    yield {"kind": "gap", "reason": frame.get("reason", "stream_interrupted"), "scope": scope}
+                    yield {"kind": "gap", "reason": gap_reason(frame.get("reason")), "scope": scope}
                     return
                 device = service._devices.get(frame.get("did"))
                 if not device or device["home_id"] != home:
@@ -115,17 +147,20 @@ async def _frames(service, catalog):
                         yield {"kind": "unmapped_property", "stream_id": stream_id, "scope": scope, "seq": seq}
                         continue
                 elif kind == "device_event":
-                    spec = raw_events.get(device["did"], {}).get(frame.get("iid"))
+                    iid = frame.get("iid")
+                    spec = isinstance(iid, str) and raw_events.get(device["did"], {}).get(iid)
+                    if not spec or frame.get("source") != "local_central" or type(frame.get("live_packet")) is not bool:
+                        raise MilocoError("invalid_event_source")
                     arguments = frame.get("arguments")
-                    if (not spec or frame.get("source") != "local_central" or not isinstance(arguments, dict)
-                            or type(frame.get("live_packet")) is not bool
-                            or any(key not in spec["arguments"] or not valid_miot_value(spec["arguments"][key]["format"], value)
-                                   for key, value in arguments.items())):
-                        raise MilocoError("invalid_frame")
+                    if not isinstance(arguments, dict) or any(
+                        key not in spec["arguments"] or not valid_miot_value(spec["arguments"][key]["format"], value)
+                        for key, value in arguments.items()
+                    ):
+                        raise MilocoError("invalid_event_arguments")
                 elif kind != "availability" or type(frame.get("online")) is not bool:
                     raise MilocoError("invalid_frame")
                 yield frame
-    raise MilocoError("stream_interrupted")
+    raise MilocoError("stream_ended")
 
 
 async def changes(service):
@@ -145,7 +180,7 @@ async def changes(service):
                         last_gap = None
                     yield frame
         except (httpx.HTTPError, TypeError, ValueError, TimeoutError) as exc:
-            reason = str(exc) if isinstance(exc, MilocoError) else "stream_interrupted"
+            reason = _failure_reason(exc)
             if last_gap != (scope, reason):
                 last_gap = (scope, reason)
                 yield {"kind": "gap", "reason": reason, "scope": scope}

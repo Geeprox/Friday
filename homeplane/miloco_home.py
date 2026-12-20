@@ -25,7 +25,7 @@ from .contracts import (
     Snapshot,
 )
 from .event_provenance import SourceContextProvider, entity_binding, source_digest, valid_label
-from .miloco_device_changes import event_specifications
+from .miloco_device_changes import event_specifications, gap_reason
 from .miloco_household import observation, targets_for_device
 from .miloco_protocol import MilocoError, miloco_digest
 from .miloco_query import MilocoQuestionSource, MilocoQuerySelection
@@ -397,11 +397,7 @@ class MilocoHome(SourceContextProvider):
         kind = frame.get("kind")
         if kind == "gap":
             self._disconnect_stream()
-            reason = frame.get("reason")
-            known = {"bridge_unavailable", "authorization_changed", "scope_changed", "device_state_removed",
-                     "event_catalog_changed", "invalid_property_frame", "cloud_disconnected", "cloud_reconnected",
-                     "catalog_changed", "slow_consumer", "sequence_gap", "stream_interrupted", "local_routes_changed"}
-            reason = reason if reason in known else "stream_interrupted"
+            reason = gap_reason(frame.get("reason"))
             if self.scope and frame.get("scope") == self.scope and self._last_gap != reason:
                 self._last_gap = reason
                 self._record(Event(source="miloco", source_context=self.scope, kind="observation-gap",

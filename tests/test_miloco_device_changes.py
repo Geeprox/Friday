@@ -957,3 +957,36 @@ async def test_display_queue_wait_counts_toward_budget_and_caller_cancel_never_r
     assert result['only']['properties'][0]['value'] is None
     local.assert_not_awaited()
     cloud.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,code", [
+    (httpx.ReadTimeout("private"), "stream_read_timeout"),
+    (httpx.ConnectTimeout("private"), "stream_timeout"),
+    (httpx.RemoteProtocolError("private"), "stream_protocol"),
+    (httpx.ReadError("private"), "stream_transport"),
+    (httpx.DecodingError("private"), "stream_encoding"),
+    (TypeError("private"), "invalid_frame"),
+])
+async def test_stream_fault_category_survives_ingest_without_private_text(tmp_path, error, code):
+    from homeplane.miloco_home import MilocoHome
+    from homeplane.miloco_device_changes import gap_reason
+
+    api = Upstream(tmp_path)
+    home = MilocoHome(api.devices)
+    home.scope = (await api.devices.catalog())["scope"]
+
+    async def fail(request):
+        if request.url.path.endswith("/friday/changes"):
+            raise error
+        return await api.serve(request)
+
+    api.settings.transport = httpx.MockTransport(fail)
+    async with aclosing(api.devices.changes()) as frames:
+        gap = await anext(frames)
+        assert gap == dict(kind="gap", reason=code, scope=home.scope)
+        home._receive(gap)
+    assert home.health()["gap_reason"] == code
+    assert home._events[-1].payload == dict(reason=code, trigger_eligible=False)
+    for reason in ("private", [], None):
+        assert gap_reason(reason) == "stream_interrupted"

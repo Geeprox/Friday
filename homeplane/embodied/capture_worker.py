@@ -84,10 +84,10 @@ async def main(output, health):
         raise ValueError("quality_not_allowed")
     selected = registered_camera(request.get("camera"))
     device = selected["device"]
-    from .miot_session import MiSession
-    login = await MiSession(PRIVATE).current()
+    from .miot_session import CaptureGrant, MiSession
+    grant = CaptureGrant(MiSession(PRIVATE), selected)
     info = MIoTCameraInfo(**device, channel_count=1, camera_status=MIoTCameraStatus.DISCONNECTED)
-    owner = ObservedCamera(cloud_server="cn", access_token=login["access_token"])
+    owner = ObservedCamera(cloud_server=selected.get("region", "cn"), access_token=await grant.load())
     owner.diagnostics = collections.deque(maxlen=8)
     parent_pid = int(os.environ['FRIDAY_CAPTURE_OWNER_PID'])
     started = health.started
@@ -160,8 +160,10 @@ async def main(output, health):
         emit({"type": "diagnostic", "stage": "camera_created"})
 
         async def status_changed(did, status):
-            if recording and status == MIoTCameraStatus.DISCONNECTED:
-                recording.discontinuity()
+            if status == MIoTCameraStatus.DISCONNECTED:
+                health.note("sdk_disconnected")
+                if recording:
+                    recording.discontinuity()
             emit(
                 {"type": "diagnostic", "stage": "native_status_" + str(getattr(status, "name", status))[:40]}
             )
@@ -224,10 +226,14 @@ async def main(output, health):
                     )
 
         control_task = asyncio.create_task(controls())
+        grant_task = asyncio.create_task(grant.follow(owner))
         next_progress = started
-        while not stopping.is_set() and time.monotonic() - started < 86400 and os.getppid() == parent_pid:
+        while not stopping.is_set() and os.getppid() == parent_pid:
             await asyncio.sleep(0.25)
             now = time.monotonic()
+            if grant_task.done():
+                await grant_task
+                break
             if sampler_task.done():
                 await sampler_task
             if control_task.done():
@@ -245,11 +251,14 @@ async def main(output, health):
     except Exception as error:
         emit({"type": "error", "reason": "source_unavailable", "error_class": type(error).__name__})
     finally:
-        sampler_task.cancel()
-        await asyncio.gather(sampler_task, return_exceptions=True)
+        tasks = [sampler_task]
         if "control_task" in locals():
-            control_task.cancel()
-            await asyncio.gather(control_task, return_exceptions=True)
+            tasks.append(control_task)
+        if "grant_task" in locals():
+            tasks.append(grant_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         pipe.close()
         if recording:
             await asyncio.to_thread(recording.close)

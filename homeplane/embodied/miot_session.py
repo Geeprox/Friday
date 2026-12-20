@@ -4,13 +4,15 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from .miloco_grant import access
-from .paths import PRIVATE, configuration
+from .paths import PRIVATE, camera, configuration
+from .camera_provenance import camera_source_context
 from .camera_state import atomic, read_lease
 
 logging.getLogger('miot').setLevel(logging.CRITICAL)
@@ -19,6 +21,58 @@ AUTH_ERRORS={-10005,-10020,-10021,-10030}
 
 def authorization_error(error):
     return getattr(error,'code',None) in AUTH_ERRORS or getattr(error,'error_code',None) in AUTH_ERRORS
+
+
+def _binding(saved):
+    uid = saved["user_info"]["uid"]
+    if not uid or not saved["oauth_uuid"]:
+        raise ValueError("mijia_session_changed")
+    return saved.get("provider"), saved["oauth_uuid"], str(uid), saved["cloud_server"]
+
+
+class CaptureGrant:
+    """长连接仅跟随原账号、客户端和已接入镜头的授权。"""
+
+    def __init__(self, session, selected):
+        self.session = session
+        self.binding = _binding(read_lease(session.path))
+        self.camera_id = selected["id"]
+        self.source = camera_source_context(selected)
+        if not self.source or self.binding[-1] != selected.get("region", "cn"):
+            raise ValueError("mijia_session_changed")
+
+    async def load(self):
+        if camera_source_context(camera(self.camera_id)) != self.source:
+            raise ValueError("mijia_session_changed")
+        current = await self.session.current(binding=self.binding)
+        if (camera_source_context(camera(self.camera_id)) != self.source
+                or _binding(read_lease(self.session.path)) != self.binding):
+            raise ValueError("mijia_session_changed")
+        expires = current["expires_ts"]
+        if not math.isfinite(expires) or expires <= self.session.clock() or not current["access_token"]:
+            raise ValueError("mijia_authorization_required")
+        self.expires = expires
+        self.token = current["access_token"]
+        return self.token
+
+    async def follow(self, owner):
+        while True:
+            # 近到期时给独立会话预留续期时间，Miloco 会话始终只读其本地凭据。
+            await asyncio.sleep(max(1, min(60, self.expires - self.session.clock() - 55)))
+            previous = self.token
+            while True:
+                try:
+                    await self.load()
+                    break
+                except (BlockingIOError, ValueError) as error:
+                    if not isinstance(error, BlockingIOError) and str(error) != "mijia_connection_unavailable":
+                        raise
+                    remaining = self.expires - self.session.clock()
+                    if remaining <= 0:
+                        raise
+                    await asyncio.sleep(min(5, remaining))
+            if self.token != previous:
+                await owner.update_access_token_async(self.token)
 
 
 class MiSession:
@@ -66,14 +120,20 @@ class MiSession:
                 (self.directory/name).unlink(missing_ok=True)
         finally:os.close(fd)
 
-    async def current(self):
-        saved=read_lease(self.path)
+    def _read(self, binding):
+        saved = read_lease(self.path)
+        if binding is not None and _binding(saved) != binding:
+            raise ValueError("mijia_session_changed")
+        return saved
+
+    async def current(self, *, binding=None):
+        saved=self._read(binding)
         if saved.get('provider')=='miloco':return await asyncio.to_thread(access,saved,self.clock())
 
         if saved.get('expires_ts',0)>self.clock()+60:return saved
         fd=self.claim()
         try:
-            saved=read_lease(self.path)
+            saved=self._read(binding)
             if saved.get('provider')=='miloco':return await asyncio.to_thread(access,saved,self.clock())
 
             if saved.get('expires_ts',0)>self.clock()+60:return saved

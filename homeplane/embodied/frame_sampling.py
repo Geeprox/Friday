@@ -8,6 +8,8 @@ import cv2
 CAPTURE_IDLE_TIMEOUT = 75
 # 父进程留出采集进程判定超时并通知读端的余量。
 CAPTURE_RECEIVE_TIMEOUT = CAPTURE_IDLE_TIMEOUT + 10
+# 首帧后，即使采集子进程连看门狗也一起卡住，父进程也能独立回收该路。
+CAPTURE_LIVE_TIMEOUT = 20
 
 
 def offer_frame(queue, packet, *, now=None):

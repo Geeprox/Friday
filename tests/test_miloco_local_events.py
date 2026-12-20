@@ -323,7 +323,7 @@ async def test_authenticated_sequence_from_old_request_and_wrong_argument_cannot
             await anext(stream)
             if not stale:
                 await anext(stream)
-            with pytest.raises(ValueError, match="event_catalog_changed" if stale else "invalid_frame"):
+            with pytest.raises(ValueError, match="event_catalog_changed" if stale else "invalid_event_arguments"):
                 await anext(stream)
 
 

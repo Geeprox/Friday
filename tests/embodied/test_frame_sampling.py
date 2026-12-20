@@ -119,3 +119,38 @@ def test_encoder_preserves_native_face_size_and_original_arrival():
     assert result['received_at'] == result['preview_at'] == received
     assert result['host_decode_ms'] == 8
     assert 'face_jpeg' not in encode_frame((frame, received, received*1000),face=False,quality=3)
+
+
+def test_explicit_disconnect_allows_first_sdk_retry_but_only_published_video_resets_deadline():
+    now = [0.]
+    health = CaptureHealth(clock=lambda: now[0])
+    health.note("published_video")
+    now[0] = 4.9
+    health.note("sdk_disconnected")
+    now[0] += 6
+    health.note("sdk_video")
+    assert health.failure() is None
+    now[0] += 1
+    health.note("decoded_video")
+    health.note("published_video")
+    now[0] += 1
+    health.note("sdk_disconnected")
+    now[0] += 9.9
+    health.note("sdk_disconnected")
+    assert health.failure() is None
+    now[0] += .2
+    assert health.failure() == "sdk_video_stalled"
+    assert health.snapshot()["stages"]["sdk_disconnected"]["count"] == 3
+
+
+def test_disconnect_does_not_reset_cold_start_or_extend_a_late_silent_stall():
+    now = [0.]
+    health = CaptureHealth(clock=lambda: now[0])
+    now[0] = CAPTURE_IDLE_TIMEOUT
+    health.note("sdk_disconnected")
+    assert health.failure() == "sdk_video_stalled"
+    health.note("published_video")
+    now[0] += 14
+    health.note("sdk_disconnected")
+    now[0] += 1
+    assert health.failure() == "sdk_video_stalled"

@@ -49,7 +49,7 @@ from homeplane.embodied.camera_intent import (
     CAMERA_MODES, PET_MODES, CameraIntentStore, camera_intent_readback, finish_camera_survey,
 )
 from homeplane.embodied.camera_follow_picker import FollowCommand
-from homeplane.embodied.frame_sampling import CAPTURE_RECEIVE_TIMEOUT, offer_frame
+from homeplane.embodied.frame_sampling import CAPTURE_LIVE_TIMEOUT, CAPTURE_RECEIVE_TIMEOUT, offer_frame
 from homeplane.embodied.camera_wall import CameraWall
 from homeplane.embodied.stable_tracks import StableTracks as Tracks
 from homeplane.embodied.pet_tracks import PetTracks
@@ -1008,13 +1008,15 @@ async def run_source(my_generation):
 
         receiver = asyncio.create_task(receive())
         scene_task = asyncio.create_task(observe_scene())
+        wait_timeout = CAPTURE_RECEIVE_TIMEOUT
         try:
             while my_generation == generation:
                 if camera_task and camera_task.done():
                     if state['status']=='shutter_closed':return
                     raise RuntimeError('camera_owner_unavailable')
                 stage = "waiting_frame"
-                item = await asyncio.wait_for(queue.get(), CAPTURE_RECEIVE_TIMEOUT)
+                item = await asyncio.wait_for(queue.get(), wait_timeout)
+                wait_timeout = CAPTURE_LIVE_TIMEOUT
                 if item["type"] != "frame":
                     if state['status'] == 'shutter_closed':return
                     state.update(

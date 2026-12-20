@@ -118,3 +118,67 @@ def test_shared_miloco_rotation_never_refreshes_or_copies_grants(tmp_path,monkey
     path.unlink()
     with pytest.raises(ValueError):asyncio.run(owner.current())
     assert not path.exists() and login.read_bytes()==pointer
+
+
+@pytest.mark.asyncio
+async def test_capture_follows_existing_miloco_binding_and_stops_on_revocation(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from homeplane.embodied import miot_session as auth
+
+    session, calls, _, saved = rig(tmp_path)
+    atomic(session.path, dict(provider="miloco", **{k: saved[k] for k in ("user_info", "cloud_server", "oauth_uuid")}))
+    selected = dict(id="cam_0123456789", device=dict(did="simulated"))
+    monkeypatch.setattr(auth, "camera", lambda key: selected)
+    now = [1000.]
+    session.clock = lambda: now[0]
+    waits = []
+
+    async def wait(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(auth, "asyncio", SimpleNamespace(sleep=wait, to_thread=auth.asyncio.to_thread))
+    old = dict(access_token="old", expires_ts=1500)
+    new = dict(access_token="new", expires_ts=1900)
+    sequence = iter([old, old, ValueError("mijia_connection_unavailable"), new, new,
+                     ValueError("mijia_authorization_required")])
+
+    def read(binding, clock):
+        item = next(sequence)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(auth, "access", read)
+    owner = SimpleNamespace(update_access_token_async=AsyncMock())
+    grant = auth.CaptureGrant(session, selected)
+    assert await grant.load() == "old"
+    with pytest.raises(ValueError, match="mijia_authorization_required"):
+        await grant.follow(owner)
+    owner.update_access_token_async.assert_awaited_once_with("new")
+    assert waits == [60, 60, 5, 60, 60] and not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["source", "provider", "account", "client", "region", "during_refresh"])
+async def test_capture_grant_does_not_follow_replacement(tmp_path, monkeypatch, change):
+    from homeplane.embodied import miot_session as auth
+
+    session, calls, _, saved = rig(tmp_path)
+    selected = dict(id="cam_0123456789", device=dict(did="simulated"))
+    monkeypatch.setattr(auth, "camera", lambda key: selected)
+    grant = auth.CaptureGrant(session, selected)
+    if change == "source":
+        selected["device"]["did"] = "another"
+    elif change == "during_refresh":
+        async def swap(**kwargs):
+            atomic(session.path, dict(saved, oauth_uuid="another"))
+            return saved
+        monkeypatch.setattr(session, "current", swap)
+    else:
+        fields = {"provider": dict(provider="miloco"), "account": dict(user_info=dict(uid="another")),
+                  "client": dict(oauth_uuid="another"), "region": dict(cloud_server="other")}
+        atomic(session.path, dict(saved, **fields[change]))
+    with pytest.raises(ValueError, match="mijia_session_changed"):
+        await grant.load()
+    assert not calls
