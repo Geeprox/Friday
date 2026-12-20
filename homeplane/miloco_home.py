@@ -5,7 +5,7 @@ import asyncio
 import math
 import time
 from collections import deque
-from contextlib import AsyncExitStack, aclosing, nullcontext
+from contextlib import AsyncExitStack, aclosing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -188,6 +188,7 @@ class MilocoHome(SourceContextProvider):
         self._sampling = asyncio.Lock()
         self._membership = 0
         self._active_reads = {}
+        self._confirmations = set()
         self._boot = str(uuid4())
         self.connection_id = None
         self._property_stream = False
@@ -249,7 +250,24 @@ class MilocoHome(SourceContextProvider):
         self._events.clear()
         self._rejected_events = {"count": 0}
 
+    @contextmanager
+    def watch_confirmation(self, writer):
+        """仅在动作执行期间通知目标读者，不把展示缓存作为回执。"""
+        self._confirmations.add(writer)
+        try:
+            yield
+        finally:
+            self._confirmations.remove(writer)
+
+    def supersede_confirmations(self, sent):
+        """以实际派发为界，旧读取不能给已被改写的属性或已被停止的帘机报成功。"""
+        for writer in self._confirmations:
+            if writer is not sent and writer.superseded_by(sent):
+                writer.interrupt()
+
     def _disconnect_stream(self):
+        for writer in self._confirmations:
+            writer.interrupt(stream_gap=True)
         self._directory.disconnect()
         if self.connection_id is not None:
             self.query_generation += 1
@@ -463,6 +481,9 @@ class MilocoHome(SourceContextProvider):
                 self._directory.availability(frame["did"], frame.get("online") is True)
                 for routes in self._active_reads.values():
                     routes.add(frame["did"])
+            for writer in self._confirmations:
+                if writer.target.did == frame.get("did"):
+                    writer.interrupt()
             self.display.availability(frame.get("did"), frame.get("online") is True)
             if frame.get("online") is not True:
                 self._reports = {key: val for key, val in self._reports.items() if key[0] != frame.get("did")}
@@ -491,6 +512,10 @@ class MilocoHome(SourceContextProvider):
         value = frame["value"]
         self._reports[key] = (value, recorded, source, seq, now)
         self._unchecked_reports.add(key)
+        for writer in self._confirmations:
+            if writer.target.did == did:
+                fresh = source == "iot_push" and (not previous or recorded > previous[1]) and recorded <= now
+                writer.notice(iid, value, stamp, fresh)
         device = self.display.devices.get(did)
         if device and self.display.binding and self.display.binding[0] == self.scope and iid in device["spec"]:
             self.display.push(did, iid, self._reports[key], device["spec"][iid])

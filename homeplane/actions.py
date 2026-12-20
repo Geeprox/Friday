@@ -9,6 +9,7 @@ import fcntl
 import os
 import time
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -220,92 +221,120 @@ class ActionController:
         self.core.store.save_light_action(updated, expected_status=trace.status)
         return updated
 
-    @observe('action.plan', upstream='local', key='request.idempotency_key')
     async def plan(self, request, *, managed_guard=None, managed_inputs=None, interaction_sample=None):
         # 仅互动入口可以在规划时复用刚刚读过的单设备样本。若需排队则重新读取。
         if self._lock.locked():
             interaction_sample = None
         async with self._lock:
-            if isinstance(request, CoreRuleEffect) and managed_guard is None:
-                raise ValueError("managed_guard_required")
-            self._deadlines = {
-                key: deadline for key, deadline in self._deadlines.items() if deadline > time.monotonic()
-            }
-            existing = self.core.store.light_action(key=request.idempotency_key)
-            if existing:
-                if existing.request != request:
-                    raise ValueError("source_conflict")
-                return existing
-            if interaction_sample is not None and type(request) is DevicePlanRequest:
-                adapter, snapshot, controls = interaction_sample
-                if adapter is not self.core.adapter or not isinstance(adapter, MilocoHome):
-                    raise ValueError("miloco_scope_changed")
-            else:
-                snapshot, controls = await self._inputs(request, managed_inputs)
-            revision = self.authority_revision()
-            code = self._policy(request, snapshot, revision, controls)
-            if isinstance(request, CoreRuleEffect):
-                code = managed_guard(snapshot) or code
-            trace = LightExecutionTrace(
-                action_id=str(uuid4()),
-                correlation_id=request.run_id if isinstance(request, CoreRuleEffect) else str(uuid4()),
-                request=request,
-                created_at=datetime.now(UTC),
-                boot_id=self.boot_id,
-                authority_revision=revision,
-                status="expired" if code == "expired_request" else "rejected" if code else "planned",
-                code=code or "awaiting_explicit_execution",
-                reasons=[
-                    "Only the local operator's current device and operation authority applies.",
-                    "Device readback records the reported state; physical confirmation is separate.",
-                    "Device mechanics/brightness minimum/no-flash and offline paths require separate qualification.",
-                    "External rules remain outside this action authority.",
-                ],
-            )
-            entity = next((e for e in snapshot.entities if e.id == request.target), None)
-            if isinstance(self.core.adapter, MilocoHome):
-                trace.route = "miloco-scoped-device"
-                if entity is not None:
-                    trace.target_binding_fingerprint = self.binding_fingerprint(entity)
-            else:
-                trace.route = "unavailable"
-            event = Event(
-                source="action-gateway",
-                source_context=entity_source_context(self.core.adapter, entity) if entity is not None else None,
-                kind="action-result",
-                correlation_id=trace.correlation_id,
-                causation_id=request.source_event_id if isinstance(request, CoreRuleEffect) else None,
-                wall_time=trace.created_at,
-                monotonic_time=time.monotonic(),
-                boot_id=self.boot_id,
-                payload={
-                    "action_id": trace.action_id,
-                    "status": trace.status,
-                    "code": trace.code,
-                    "write_attempted": False,
-                },
-            )
-            trace.events.append(event)
-            self.core.store.save_light_action(trace)
-            if trace.status == "planned":
-                self._deadlines[trace.action_id] = (
-                    time.monotonic() + (request.expires_at - trace.created_at).total_seconds()
-                )
-            return trace
+            return await self._plan_locked(str(uuid4()), request, managed_guard, managed_inputs, interaction_sample)
 
-    @observe('action.approve', upstream='miloco', key='action_id')
+    @observe('action.plan', upstream='local', key='request.idempotency_key')
+    async def _plan_locked(self, action_id, request, managed_guard=None, managed_inputs=None, sample=None):
+        if isinstance(request, CoreRuleEffect) and managed_guard is None:
+            raise ValueError("managed_guard_required")
+        self._deadlines = {
+            key: deadline for key, deadline in self._deadlines.items() if deadline > time.monotonic()
+        }
+        existing = self.core.store.light_action(key=request.idempotency_key)
+        if existing:
+            if existing.request != request:
+                raise ValueError("source_conflict")
+            return existing
+        if sample is not None and type(request) is DevicePlanRequest:
+            adapter, snapshot, controls = sample
+            if adapter is not self.core.adapter or not isinstance(adapter, MilocoHome):
+                raise ValueError("miloco_scope_changed")
+        else:
+            snapshot, controls = await self._inputs(request, managed_inputs)
+        revision = self.authority_revision()
+        code = self._policy(request, snapshot, revision, controls)
+        if isinstance(request, CoreRuleEffect):
+            code = managed_guard(snapshot) or code
+        trace = LightExecutionTrace(
+            action_id=action_id,
+            correlation_id=request.run_id if isinstance(request, CoreRuleEffect) else str(uuid4()),
+            request=request,
+            created_at=datetime.now(UTC),
+            boot_id=self.boot_id,
+            authority_revision=revision,
+            status="expired" if code == "expired_request" else "rejected" if code else "planned",
+            code=code or "awaiting_explicit_execution",
+            reasons=[
+                "Only the local operator's current device and operation authority applies.",
+                "Device readback records the reported state; physical confirmation is separate.",
+                "Device mechanics/brightness minimum/no-flash and offline paths require separate qualification.",
+                "External rules remain outside this action authority.",
+            ],
+        )
+        entity = next((e for e in snapshot.entities if e.id == request.target), None)
+        if isinstance(self.core.adapter, MilocoHome):
+            trace.route = "miloco-scoped-device"
+            if entity is not None:
+                trace.target_binding_fingerprint = self.binding_fingerprint(entity)
+        else:
+            trace.route = "unavailable"
+        event = Event(
+            source="action-gateway",
+            source_context=entity_source_context(self.core.adapter, entity) if entity is not None else None,
+            kind="action-result",
+            correlation_id=trace.correlation_id,
+            causation_id=request.source_event_id if isinstance(request, CoreRuleEffect) else None,
+            wall_time=trace.created_at,
+            monotonic_time=time.monotonic(),
+            boot_id=self.boot_id,
+            payload={
+                "action_id": trace.action_id,
+                "status": trace.status,
+                "code": trace.code,
+                "write_attempted": False,
+            },
+        )
+        trace.events.append(event)
+        self.core.store.save_light_action(trace)
+        if trace.status == "planned":
+            self._deadlines[trace.action_id] = (
+                time.monotonic() + (request.expires_at - trace.created_at).total_seconds()
+            )
+        return trace
+
+    async def manual(self, request, *, before_readback):
+        """首页的单次明确点击在同一派发锁内规划和执行，不接收外部快照或历史计划。"""
+        if type(request) is not DevicePlanRequest:
+            raise ValueError("device_request_required")
+        if not isinstance(self.core.adapter, MilocoHome):
+            return await self.plan(request)
+        return await self._run(str(uuid4()), immediate=request, before_readback=before_readback)
+
     async def execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None,
                       before_readback=None):
+        return await self._run(action_id, managed_guard=managed_guard, dispatch_guard=dispatch_guard,
+                               managed_inputs=managed_inputs, before_readback=before_readback)
+
+    @observe('action.approve', upstream='miloco', key='action_id')
+    async def _run(self, action_id, **options):
         # 同一动作的重复调用等待各自的最终回读，不占用新手势需要的发送锁。
         execution_lock = self._execution_locks.setdefault(action_id, asyncio.Lock())
         async with execution_lock:
-            return await self._execute(action_id, managed_guard=managed_guard, dispatch_guard=dispatch_guard,
-                                       managed_inputs=managed_inputs, before_readback=before_readback)
+            with ExitStack() as observers:
+                return await self._execute(action_id, observers, **options)
 
-    async def _execute(self, action_id, *, managed_guard=None, dispatch_guard=None, managed_inputs=None,
-                       before_readback=None):
+    def _confirmation_guard(self, adapter, trace):
+        return lambda: self.core.adapter is adapter and self.authority_revision() == trace.authority_revision
+
+    async def _execute(self, action_id, observers, *, immediate=None, managed_guard=None, dispatch_guard=None,
+                       managed_inputs=None, before_readback=None):
         async with self._lock:
-            trace = self.core.store.light_action(action_id)
+            sample = None
+            if immediate is None:
+                trace = self.core.store.light_action(action_id)
+            else:
+                adapter = self.core.adapter
+                if not isinstance(adapter, MilocoHome) or self.core.store.light_action(key=immediate.idempotency_key):
+                    raise ValueError("interrupted_plan")
+                sample = await self._inputs(immediate, None)
+                trace = await self._plan_locked(action_id, immediate, sample=(adapter, *sample))
+                if trace.action_id != action_id:
+                    raise ValueError("interrupted_plan")
             if trace is None:
                 raise ValueError("not_found")
             if isinstance(trace.request, CoreRuleEffect) and managed_guard is None:
@@ -318,7 +347,8 @@ class ActionController:
                 return self._stage(trace, "expired", "expired_request")
             if trace.route != "miloco-scoped-device" or not isinstance(self.core.adapter, MilocoHome):
                 return self._stage(trace, "rejected", "source_unavailable")
-            snapshot, controls = await self._inputs(trace.request, managed_inputs)
+            # 仅同一次点击持锁期间刚完成的严格采样可用。分步批准和规则仍独立重读。
+            snapshot, controls = sample if sample is not None else await self._inputs(trace.request, managed_inputs)
             revision = self.authority_revision()
             code = self._policy(trace.request, snapshot, revision, controls)
             if revision != trace.authority_revision:
@@ -342,14 +372,17 @@ class ActionController:
                 adapter = self.core.adapter
                 epoch, _ = adapter.service.grant_state()
                 def still_current():
-                    return (time.monotonic() < self._deadlines.get(action_id, 0) and self.core.adapter is adapter
+                    return (writer.ready_to_send() and time.monotonic() < self._deadlines.get(action_id, 0)
+                            and self.core.adapter is adapter
                             and self.authority_revision() == trace.authority_revision
                             and (dispatch_guard is None or dispatch_guard() is True)
                             and (managed_guard is None or not managed_guard(snapshot)))
                 if trace.target_binding_fingerprint != self.binding_fingerprint(entity):
                     return self._stage(trace, "rejected", "source_conflict")
                 writer = MilocoWriter(adapter,controls[entity.id],trace.request,
-                                      action_id=action_id,epoch=epoch,guard=still_current,on_dispatch=mark_sent)
+                                      action_id=action_id,epoch=epoch,guard=still_current,on_dispatch=mark_sent,
+                                      confirmation_guard=self._confirmation_guard(adapter, trace))
+                observers.enter_context(adapter.watch_confirmation(writer))
                 async with asyncio.timeout(max(0, self._deadlines[action_id] - time.monotonic())):
                     if writer.target.kind == "cover":
                         preflight = await writer.cover_preflight()
@@ -406,14 +439,15 @@ class ActionController:
         不进入此流程，也不重发设备请求。
         """
         reported = None
-        for delay in (0, .25, .5, 1, 2):
-            if delay:
-                await asyncio.sleep(delay)
+        async for _ in writer.verification_times():
             try:
                 async with asyncio.timeout(2):
                     reported = await writer.readback()
                 if writer.matches(desired, reported):
                     return reported
+            except MilocoError as exc:
+                if str(exc) in {"miloco_scope_changed", "miloco_authorization_required", "miloco_invalid_credentials"}:
+                    raise
             except (httpx.HTTPError, ValueError, TimeoutError, OSError):
                 continue
         if reported is None:
@@ -437,10 +471,13 @@ class ActionController:
                 if trace.target_binding_fingerprint != self.binding_fingerprint(entity) or trace.authority_revision != self.authority_revision():
                     return trace
                 try:
-                    writer = MilocoWriter(adapter,adapter.household_controls[entity.id],trace.request,action_id=action_id,epoch=None,guard=None)
+                    writer = MilocoWriter(adapter, adapter.household_controls[entity.id], trace.request,
+                                          action_id=action_id, epoch=None, guard=None,
+                                          confirmation_guard=self._confirmation_guard(adapter, trace))
                     if not writer.read_iids():
                         return trace
-                    reported = await writer.readback()
+                    with adapter.watch_confirmation(writer):
+                        reported = await writer.readback()
                 except (MilocoError,httpx.HTTPError,TimeoutError,OSError,KeyError):
                     return trace
                 recent = datetime.now(UTC) < trace.request.expires_at + timedelta(seconds=60)

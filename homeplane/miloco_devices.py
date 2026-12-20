@@ -440,6 +440,15 @@ class MilocoDevices:
 
         return changes(self)
 
+    def confirmation_current(self, target, credential):
+        """动作回读只接受发送时的账号、家庭、设备规格和房间。"""
+        device = self._devices.get(target.did)
+        return (self._scope == target.scope and self._origin == self.settings.miloco_origin
+                and device is not None and device["home_id"] == target.home_id
+                and device_control_revision(device) == target.device_spec
+                and credential == self._catalog_credential
+                and credential == sha256(("Bearer " + service_token(self.settings.miloco_config_path)).encode()).digest())
+
     async def read(self, did, iids, *, home_id=None):
         device = await self._device(did, home_id)
         async with self._client(expected_origin=self._origin) as client:

@@ -211,7 +211,7 @@ async def test_cover_preflight_matches_current_and_target_and_rejects_reported_f
             [target] = house.home_adapter.household_controls.values()
             epoch, _ = house.devices.grant_state()
             writer = Writer(house.home_adapter, target, trace.request, action_id=trace.action_id,
-                            epoch=epoch, guard=lambda: True)
+                            epoch=epoch, guard=lambda: True, confirmation_guard=lambda: True)
             return await writer.cover_preflight()
 
         code, report = await preflight()

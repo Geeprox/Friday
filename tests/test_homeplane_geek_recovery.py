@@ -141,11 +141,12 @@ async def test_stop_cancels_pending_recovery_and_disk_failure_is_visible(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_readonly_diagnostics_ipc_and_old_status_client_compatibility(monkeypatch):
+async def test_readonly_diagnostics_ipc_and_old_status_client_compatibility(tmp_path, monkeypatch):
     from homeplane.geek_background import GeekBackground
-    repo = ROOT
-    # AF_UNIX paths must also fit when the checkout is a deep frozen export.
-    with tempfile.TemporaryDirectory(prefix="gk-", dir=Path(tempfile.gettempdir()).resolve()) as name:
+    # 客户端和服务端使用同一隔离目录的相对路径，避免超过系统的套接字路径上限。
+    monkeypatch.chdir(tmp_path)
+    with tempfile.TemporaryDirectory(prefix="gk-", dir=tmp_path) as folder:
+        name = Path(folder).name
         daemon, processes, now = make(Path(name))
         from homeplane.geek_contracts import BackgroundInstallation
         module.atomic_private(Path(name) / "geek-background-installed.json", BackgroundInstallation(use_for_connections=True).model_dump_json())

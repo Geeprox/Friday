@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from dataclasses import dataclass
@@ -111,6 +112,11 @@ ENUM = {
     ("cover", "motor-control"): ("cover.state", "state", MOTOR, False),
 }
 INTEGERS = {"uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "int"}
+
+
+CLEAR_FAULT = dict.fromkeys(
+    ("nofault", "no_faults", "normal", "none", "no_fault", "no_fault_detected", "no_error"), "clear"
+)
 
 
 def _choices(spec, aliases, allow_other=False):
@@ -288,9 +294,7 @@ class Target:
             iid, spec = pair
             value = raw[iid]
             if name in {"fault", "status"}:
-                aliases = MOTION if name == "status" else dict.fromkeys(
-                    ("nofault", "no_faults", "normal", "none", "no_fault", "no_fault_detected", "no_error"), "clear"
-                )
+                aliases = MOTION if name == "status" else CLEAR_FAULT
                 choices = _choices(spec, aliases, allow_other=name == "fault")
                 actual[name] = next((k for k, v in choices.items() if type(value) is int and v == value
                                      and (name != "fault" or "clear" in choices)), "unknown")
@@ -476,14 +480,108 @@ def observation(target, at):
 
 
 class Writer:
-    def __init__(self, adapter, target, request, *, action_id, epoch, guard, on_dispatch=None):
+    def __init__(self, adapter, target, request, *, action_id, epoch, guard, confirmation_guard, on_dispatch=None):
         self.adapter, self.target, self.request = adapter, target, request
         self.action_id, self.epoch, self.guard, self.on_dispatch = action_id, epoch, guard, on_dispatch
         self.operation = getattr(request, "operation", "light.set")
         self.values, self.revisions = target.command(self.operation, request.desired, adapter.grants())
+        self._confirmation_guard = confirmation_guard
+        self._credential = adapter.service.display_credential
+        self._interrupted = False
+        self._awaiting_ack = False
+        self._changed_before_send = False
+        self._wake = asyncio.Event()
+        self._notices = {}
+        self._last_read = {}
+        self._required = set(self.read_iids())
+        self._started_ms = time.time_ns() // 1_000_000
+
+    def superseded_by(self, sent):
+        if self.target.did != sent.target.did:
+            return False
+        if self.target.kind == "cover" and self.request.target == sent.request.target:
+            return True
+        return not self.values.keys().isdisjoint(sent.values)
+
+    def interrupt(self, *, stream_gap=False):
+        # 已发出的动作不能撤回。若仅在等待网关受理时断流，之后仍可从当前授权独立取证。
+        if stream_gap and self._awaiting_ack:
+            self._notices.clear()
+            self._wake.clear()
+            return
+        self._interrupted = True
+        self._wake.set()
+
+    def ready_to_send(self):
+        return (not self._interrupted and not self._changed_before_send
+                and self.adapter.service.confirmation_current(self.target, self._credential))
+
+    def notice(self, iid, value, stamp, fresh):
+        # 发送前最后一次目录复核仍允许接收事件。开关模式可能登记在同设备的另一路服务。
+        if (any(key == iid and control_input(key, spec) for key, spec in self.target.properties.values())
+                or self.target.kind == "switch" and iid in self.target.raw):
+            before = self.target.raw.get(iid)
+            if type(before) is not type(value) or before != value:
+                self._changed_before_send = True
+        if iid in self._required:
+            self._notices[iid] = value
+            if fresh and stamp >= self._started_ms:
+                self._wake.set()
+
+    def _check_source(self):
+        if (self._interrupted or self.adapter.scope != self.target.scope or not self._confirmation_guard()
+                or not self.adapter.service.confirmation_current(self.target, self._credential)):
+            raise MilocoError("miloco_scope_changed")
+
+    async def wait_for_hint(self, delay):
+        """新上报仅能提前下一次独立读取，不能单独确认动作。"""
+        try:
+            async with asyncio.timeout(delay):
+                while True:
+                    await self._wake.wait()
+                    self._wake.clear()
+                    if self._interrupted:
+                        raise MilocoError("miloco_scope_changed")
+                    if self._report(self._last_read | self._notices)["matched"]:
+                        return True
+        except TimeoutError:
+            return False
+
+    async def verification_times(self):
+        """首读立即进行，最多插入一次事件触发的读回，未确认时仍保留原来的核对窗口。"""
+        yield
+        if not self.can_confirm():
+            return
+        expedited = False
+        loop = asyncio.get_running_loop()
+        for delay in (.25, .5, 1, 2):
+            deadline = loop.time() + delay
+            if not expedited and await self.wait_for_hint(delay):
+                expedited = True
+                yield
+            if expedited:
+                if loop.time() >= deadline:
+                    continue
+                await asyncio.sleep(deadline - loop.time())
+            yield
+
+    def can_confirm(self):
+        # 规格没有可读的停止或无故障语义时，重复轮询也无法确认到位。
+        if self.target.kind != "cover":
+            return self.values.keys() <= self._required
+        for name, aliases, needed in (("fault", CLEAR_FAULT, "clear"), ("status", MOTION, "stopped")):
+            prop = self.target.properties.get(name)
+            if prop and (prop[0] not in self._required or needed not in _choices(prop[1], aliases, name == "fault")):
+                return False
+        return True
 
     @observe('device.call', upstream='miloco')
     async def send(self, desired):
+        def dispatched():
+            self.on_dispatch()
+            self.adapter.supersede_confirmations(self)
+            self._awaiting_ack = True
+
         result = await self.adapter.service.control(
             self.target.did,
             scope=self.target.scope,
@@ -493,8 +591,9 @@ class Writer:
             expected_epoch=self.epoch,
             dispatch_guard=self.guard,
             expected_device_spec=self.target.device_spec,
-            on_dispatch=self.on_dispatch,
+            on_dispatch=dispatched,
         )
+        self._awaiting_ack = False
         return {"accepted": "accepted", "rejected": "rejected_by_miloco"}.get(
             result.get("status"), "miloco_outcome_unknown"
         )
@@ -546,8 +645,9 @@ class Writer:
 
     @observe('device.readback', upstream='miloco')
     async def readback(self):
-        if self.adapter.scope != self.target.scope:
-            raise MilocoError("miloco_scope_changed")
+        self._check_source()
+        self._notices.clear()
+        self._wake.clear()
         iids = self.read_iids()
         display = getattr(self.adapter, "display", None)
         if display:
@@ -555,12 +655,18 @@ class Writer:
             device = display.devices.get(self.target.did)
         started = time.monotonic()
         rows = await self.adapter.service.read(self.target.did, iids, home_id=self.target.home_id)
-        if self.adapter.scope != self.target.scope:
-            raise MilocoError("miloco_scope_changed")
+        self._check_source()
+        # 等待设备期间到达的相反上报使旧响应失效。同值上报不能代替缺失字段。
+        rows = [row for row in rows if row["iid"] not in self._notices
+                or (type(row.get("value")) is type(self._notices[row["iid"]])
+                    and row.get("value") == self._notices[row["iid"]])]
         if (display and device and display.binding and fence == (display.binding, display.epoch)
                 and display.binding[0] == self.target.scope and display.devices.get(self.target.did) is device):
             display.accept(device, rows, started, time.monotonic())
-        raw = {r["iid"]: r["value"] for r in rows if type(r.get("code")) is int and r["code"] == 0}
+        self._last_read = {r["iid"]: r["value"] for r in rows if type(r.get("code")) is int and r["code"] == 0}
+        return self._report(self._last_read)
+
+    def _report(self, raw):
         actual = {}
         if self.target.kind == "cover":
             actual = self.target.cover_feedback(raw)

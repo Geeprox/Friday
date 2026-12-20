@@ -919,10 +919,7 @@ def create_router(core, lock, settings, embodied, archive, runtime, *, file_sour
                 plan=DevicePlanRequest(target=request.target,operation=request.operation,desired=request.desired,
                     expected_state_version=request.expected_state_version,expires_at=expires_at,
                     idempotency_key=request.event_id)
-                trace=await core.actions.plan(plan)
-                if trace.status=='planned':
-                    trace=await core.actions.execute(trace.action_id, before_readback=dispatch.aclose)
-                return trace
+                return await core.actions.manual(plan, before_readback=dispatch.aclose)
             except ValueError:
                 raise HTTPException(409,detail='device_control_unavailable') from None
 
