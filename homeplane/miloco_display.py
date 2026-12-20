@@ -162,18 +162,28 @@ def summary_keys(device):
     return tuple(selected) or (next(iter(readable)),)
 
 
-def _batches(devices, plan):
+def _batches(devices, plan, *, local=()):
     # 先覆盖更多房间，避免几十个诊断属性排在另一台设备的电源状态之前。
     primary = ('occupancy-status', 'motion-state', 'contact-state', 'on', 'power',
                'current-position', 'temperature', 'relative-humidity', 'status', 'mode')
     tail = []
     for did, iids in plan.items():
-        if len(iids) <= 2:
-            yield did, iids, False
-            continue
         spec = devices[did]['spec']
         # 传感器自身也可能带有 on。只有规格确认是控制所需的读数才提前。
         controls = [iid for iid in iids if control_input(iid, spec[iid])]
+        # 同一设备最多同时使用四个本地读槽。已证实可直读时让一组控制依据一起返回。
+        if local and 0 < len(controls) <= 4 and all((did, k) in local for k in controls):
+            yield did, controls, False
+            other = [k for k in iids if k not in controls]
+            if other:
+                if len(iids) <= 2:
+                    yield did, other, False
+                else:
+                    tail.append((did, other))
+            continue
+        if len(iids) <= 2:
+            yield did, iids, False
+            continue
         candidates = controls or iids
         first = next((iid for name in primary for iid in candidates
                       if spec[iid].get('type_name') == name), candidates[0])
@@ -202,11 +212,29 @@ def _gateway_groups(parts, fallbacks, devices, recovered):
     return _first_local_groups(controls, sensors, fallbacks), _split_controls(devices, cloud)
 
 
+def _local_chunks(items):
+    """组合读数按属性数分配网关的 16 个槽，同设备的一组读数不跨批。"""
+    # 单、双属性设备沿用原来的 16 台合批，避免简单场景多发请求。
+    if all(len(keys) <= 2 for _, keys in items):
+        for i in range(0, len(items), 16):
+            yield items[i:i + 16]
+        return
+    chunk, count = [], 0
+    for did, keys in items:
+        if count + len(keys) > 16:
+            yield chunk
+            chunk, count = [], 0
+        chunk.append((did, keys))
+        count += len(keys)
+    if chunk:
+        yield chunk
+
+
 def _first_local_groups(controls, sensors, fallbacks):
     # 在各组内分离已知慢属性，避免把分散在全屋的偶发超时集中给网关。
     retries = []
-    chunks = ((items[i:i + 16], sensor)
-              for items, sensor in ((controls, False), (sensors, True)) for i in range(0, len(items), 16))
+    chunks = ((chunk, sensor) for items, sensor in ((controls, False), (sensors, True))
+              for chunk in _local_chunks(items))
     for chunk, sensor in chunks:
         direct, retry = {}, {}
         for did, keys in chunk:
@@ -391,14 +419,16 @@ class DisplayReadings:
         self.devices = devices
 
     def pending(self, did):
+        """保留具体缺项，避免一个通道的轮询阻断同设备上已经就绪的其他通道。"""
         device = self.devices.get(did)
         if not device or not device.get("online") or did in self.blocked or not device.get("addressable"):
-            return False
+            return frozenset()
         values = self.samples.get(did, {})
         now, wall = time.monotonic(), datetime.now(UTC)
         failures = self.failures.get(did, {})
-        return any((key not in values or not values[key].fresh(now, wall))
-                   and failures.get(key, (0, 0))[1] <= now for key in self.summary.get(did, ()))
+        return frozenset(key for key in self.summary.get(did, ())
+                         if (key not in values or not values[key].fresh(now, wall))
+                         and failures.get(key, (0, 0))[1] <= now)
 
     def read(self, device):
         did = device["did"]
@@ -448,7 +478,6 @@ class DisplayReadings:
 
     @observe("miloco.reconcile", upstream="miloco")
     async def _fill(self, service, plan, devices, sources, scheduled):
-        pending = _batches(devices, plan)
         scope, credential = self.binding
         session = self.samples
 
@@ -561,11 +590,15 @@ class DisplayReadings:
 
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:
-                if hasattr(read, "batch") and len({devices[d]["home_id"] for d in plan}) == 1:
+                supports_batch = hasattr(read, "batch") and len({devices[d]["home_id"] for d in plan}) == 1
+                known_local = getattr(read, "local", ()) if supports_batch and len(plan) >= 16 else ()
+                pending = _batches(devices, plan, local=known_local)
+                if supports_batch:
                     parts = list(pending)
                     deferred = {did: keys for did, keys, later in parts if later}
                     tail = {}
-                    if len(deferred) > 1 and sum(map(len, deferred.values())) >= 32:
+                    # 合批只改变本地调度，不因控制项提前就把次批环境读数退回到逐台请求。
+                    if len(deferred) > 1 and sum(len(v) - 1 for v in plan.values() if len(v) > 2) >= 32:
                         large = {did: keys for did, keys in deferred.items() if len(keys) >= 32}
                         if large:
                             group.create_task(backfill(read, large, sync=False))

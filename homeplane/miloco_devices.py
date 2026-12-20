@@ -185,6 +185,7 @@ class MilocoDevices:
         self._origin = self._scope = None
         self._devices = {}
         self._display_fallbacks = {}
+        self._display_local = set()
         self._catalog_view = self._catalog_grants = None
         self._catalog_revision = self._catalog_credential = self._catalog_check = None
 
@@ -326,6 +327,7 @@ class MilocoDevices:
                 raise MilocoError("miloco_invalid_response") from None
             self._devices, self._scope, self._origin = result, scope, origin
             self._display_fallbacks = {}
+            self._display_local = set()
             self._catalog_credential = credential
             self._catalog_revision = revision
             self._catalog_check = check
@@ -500,7 +502,9 @@ class MilocoDevices:
                 if not isinstance(data, dict) or reply.get("scope") != scope or data.keys() != plan.keys():
                     raise MilocoError("miloco_invalid_response")
                 results = {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
-                # 只从核验过的实际路径学习。同步请求自身走云端不能解释为网关失败。
+                # 只记住当前目录下网关实际读到的属性。缺报、错误和云端补齐不参与本地合批。
+                for did, keys in plan.items():
+                    local.difference_update((did, key) for key in keys)
                 for did, item in data.items():
                     for row in item["properties"]:
                         key = did, row["iid"]
@@ -509,6 +513,8 @@ class MilocoDevices:
                                 time.monotonic() + 120, _recovered_timeout(row, devices[did]["spec"][row["iid"]]))
                         elif row.get("route") == "local":
                             fallbacks.pop(key, None)
+                            if type(row.get("code")) is int and row["code"] == 0 and row.get("value") is not None:
+                                local.add(key)
                 # 云端优先请求不续期。漏报或拒绝时下一轮恢复本地核对。
                 if sync:
                     for did, rows in results.items():
@@ -520,6 +526,8 @@ class MilocoDevices:
             validate()
             if self.property_channel == (origin, scope):
                 fallbacks = self._display_fallbacks
+                local = self._display_local
+                read.local = frozenset(local)
                 now = time.monotonic()
                 for key in [k for k, route in fallbacks.items() if route.retry_at <= now]:
                     del fallbacks[key]

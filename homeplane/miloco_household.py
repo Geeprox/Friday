@@ -361,6 +361,14 @@ class Target:
             return attrs.get("hvac_mode") or attrs.get("power")
         return attrs.get("power")
 
+    def waiting_for_control(self, pending):
+        """写前核对同一服务的控制版本。无需等电量、照度或其他通道。"""
+        power = self.fields.get("power")
+        if power and power.spec.get("readable") and power.view(self.raw.get(power.iid)) is None:
+            return True
+        return bool(pending) and any(pair and pair[0] in pending and control_input(*pair)
+                                     for pair in self.properties.values())
+
     def latch_iids(self):
         """列出确定当前设备状态所需的全部属性，分别核对推送时间。"""
         if self.kind == "cover":
