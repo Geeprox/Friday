@@ -54,7 +54,7 @@ SYNTHETIC_MEDIA = {
     'docs/screenshots/miloco-directory.png':
         '61cbe26f3faef8e7ccbdfb44a0e1f274165feb79162f942be555e6a903365723',
     'docs/screenshots/furniture-editor.png':
-        '2dd7f2a3c313615c3858d3e9baf310285c34015a27c0a25620e3c5816ed584f9',
+        'de707430b55081b8404577b88fb8ca2ffa3c7c23b7768c1333932615fca7d878',
     'docs/screenshots/cover-report.png':
         'e35d75d0caaeaa286014431358cfaaa73929c5b48a7396071f584c9a0b21fc84',
     'docs/screenshots/miloco-reauthorize.png':

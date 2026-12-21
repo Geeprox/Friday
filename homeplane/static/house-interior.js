@@ -53,7 +53,7 @@ export function dressRooms(areas){
  const group=new T.Group(),parts=[[],[],[],[]];
  const timber=0x875336,oak=0xc49666,linen=0xf3e9d5,ink=0x373b37,teal=0x527777,olive=0x567055,rust=0xb76943;
  for(const {name,area,items} of areas){
-  if(!area||Math.min(area.w,area.d)<1.25)continue;
+  if(!area||(!Array.isArray(items)&&Math.min(area.w,area.d)<1.25))continue;
   const scale=Math.min(1.42,area.w/3.65,area.d/3.65),transform=new T.Object3D();
   function put(shape,x,z,y,w,d,h,color,a=0,tilt=0){
    transform.position.set(area.x+scale*x,scale*y,area.z+scale*z);
@@ -96,12 +96,18 @@ export function dressRooms(areas){
     }else if(kind==='bed'){
      piece(0,0,0,.17,1,1,.32,wood);piece(1,0,-.45,.5,1,.09,.96,color);
      piece(1,0,0,.41,1,.94,.27,linen);piece(1,0,.12,.56,1,.73,.17,color);
+     piece(1,0,-.19,.655,.99,.1,.05,light);
+     piece(1,0,.32,.655,1,.18,.05,new T.Color(color).multiplyScalar(.55));
      for(const sign of [-1,1])piece(1,.23*sign,-.31,.62,.41,.19,.15,light);
     }else{
      piece(1,0,0,.2,.99,1,.38,color);
      if(kind==='sofa'){
       piece(1,0,-.405,.56,1,.19,.73,color);
-      for(const i of [-1,0,1])piece(1,i*.278,.06,.46,.27,.76,.2,light);
+      for(const i of [-1,0,1]){
+       piece(1,i*.278,.06,.46,.27,.76,.2,light);
+       piece(1,i*.278,-.295,.73,.27,.17,.48,light);
+      }
+      piece(1,-.32,-.15,.70,.17,.14,.35,linen);
       for(const i of [-1,1])piece(1,i*.455,.04,.45,.09,.87,.39,color);
      }else piece(1,0,0,.42,1,1,.18,light);
     }

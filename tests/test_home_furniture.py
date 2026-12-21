@@ -36,7 +36,7 @@ def test_estimates_exclude_people_clipping_and_one_frame_noise():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', ['closed', 'disabled', 'stale', 'restarted', 'closed_after', 'ok'])
+@pytest.mark.parametrize('fault', ['closed', 'disabled', 'stale', 'restarted', 'closed_after', 'shutter_during_preview', 'shutter_during_inference', 'ok'])
 async def test_read_only_survey_stays_bound_to_open_capture(monkeypatch, fault):
     monkeypatch.setattr(furniture, 'camera', lambda key: CONFIG)
     worker = SimpleNamespace(analyze=AsyncMock(return_value={'objects': [SOFA]}), close=AsyncMock())
@@ -45,7 +45,9 @@ async def test_read_only_survey_stays_bound_to_open_capture(monkeypatch, fault):
     async def status():
         nonlocal counter
         counter += 1
-        session = dict(camera=CAM, preview_fresh=True, state='shutter_closed' if fault=='closed' else 'live',
+        closed = (fault == 'closed' or fault == 'shutter_during_preview' and counter >= 3
+                  or fault == 'shutter_during_inference' and counter >= 4)
+        session = dict(camera=CAM, preview_fresh=True, state='shutter_closed' if closed else 'live',
                        frame_counter_id='changed' if fault=='restarted' and counter==3 else 'initial',
                        frames=counter, preview_at=time.time(), recognition='running', source_context=furniture.camera_source_context(CONFIG),
                        recognition_at=time.time() - (3 if fault=='stale' else 0))
@@ -70,6 +72,10 @@ async def test_read_only_survey_stays_bound_to_open_capture(monkeypatch, fault):
         worker.analyze.assert_not_awaited()
     else:
         worker.close.assert_awaited_once()
+    if fault in {'shutter_during_preview', 'restarted'}:
+        worker.analyze.assert_not_awaited()
+    if fault == 'shutter_during_inference':
+        worker.analyze.assert_awaited_once()
 
 
 def test_draft_does_not_write_and_cannot_cross_floor(tmp_path, monkeypatch):

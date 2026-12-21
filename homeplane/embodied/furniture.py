@@ -109,17 +109,25 @@ async def scan(service, camera_id, *, factory=detector):
     context = dict(generation=0, motion_generation=0, wall_epoch=0, camera_source_context=source,
                    capture_session=hashlib.sha256(token.encode()).hexdigest()[:32])
     last, frames, stamps = -1, [], set()
+
+    async def same_capture():
+        row = await session()
+        if row['frame_counter_id'] != token or row['frames'] < last:
+            raise ValueError('source_changed')
+        return row
+
     worker = factory()
     try:
         for _ in range(8):
-            row = await session()
-            if row['frame_counter_id'] != token or row['frames'] < last:
-                raise ValueError('source_changed')
+            row = await same_capture()
             if row['frames'] > last and row.get('preview_at') not in stamps:
                 stamps.add(row.get('preview_at'))
                 last = row['frames']
                 jpeg = await service.preview(camera_id, frame=True)
+                # 取帧和推理均可让出事件循环。遮蔽、断流或会话换代时不再处理上一帧。
+                await same_capture()
                 result = await worker.analyze(jpeg, context=context, current=current)
+                await same_capture()
                 if result is None:
                     raise ValueError('scene_model_unavailable')
                 frames.append(await asyncio.to_thread(observations, jpeg, result['objects']))
@@ -127,9 +135,11 @@ async def scan(service, camera_id, *, factory=detector):
                 if len(frames) == 3:
                     break
             await asyncio.sleep(.32)
-        await check_power()
-        if len(frames) < 2 or (await session())['frame_counter_id'] != token:
+        if len(frames) < 2:
             raise ValueError('source_changed')
+        await same_capture()
+        await check_power()
+        await same_capture()
         return {'samples': len(frames), 'objects': consensus(frames)}
     finally:
         await worker.close()

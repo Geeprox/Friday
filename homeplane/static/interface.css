@@ -960,39 +960,72 @@ body .files-root { --files-muted: var(--muted); --files-line: var(--line); --fil
 
 /* 摄像头陈设校正只在主动编辑时出现。 */
 .furnish-editor:not([hidden]){
- display:grid;grid-template-columns:clamp(180px,23vw,260px) minmax(0,1fr);
- gap:20px;align-items:center;padding:14px;border:1px solid var(--line);
- border-radius:18px;background:var(--surface);margin-block:12px;
+ display:grid;grid-template-columns:clamp(188px,23vw,300px) minmax(0,1fr);
+ gap:24px;align-items:center;padding:12px 22px 12px 12px;border:1px solid var(--line);
+ border-radius:20px;background:var(--surface);margin-block:12px;
 }
+.furnish-editor [hidden]{display:none!important}
+.furnish-stage{
+ display:grid;place-items:center;padding:12px 16px;min-height:188px;border-radius:12px;
+ background:radial-gradient(#877b6c33 .8px,transparent .9px) 0 0/12px 12px,var(--subtle);
+}
+.furnish-map{width:100%;position:relative;filter:drop-shadow(0 3px 3px #40311c22)}
+.furnish-map svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;fill:#e2dbcf;stroke:#8e8475;stroke-width:2px}
 .furnish-floor{
- width:100%;aspect-ratio:1.28;position:relative;border-radius:11px;
- background:repeating-linear-gradient(90deg,#d5baa0 0 1px,#ebd6b9 1px 10%);
- border:4px solid #cbac8b;display:grid;place-items:center;color:#62462b;
+ position:absolute;display:grid;place-items:center;color:#544533;font-size:12px;
+ background:repeating-linear-gradient(90deg,#ae905726 0 1px,transparent 1px 18px),linear-gradient(110deg,#f6ead7,#e8cfaf);
+ outline:1px dashed #957c5a;
 }
 .experience .furnish-floor button{
- position:absolute;transform:translate(-50%,-50%);padding:0;min-width:0;min-height:0;
- border:1px solid #31200066;box-shadow:0 2px 4px #34220035;
- border-radius:6px;display:grid;place-items:center;touch-action:none;cursor:move;
+ position:absolute;transform:translate(-50%,-50%);padding:0;min-width:0;min-height:0;height:auto;
+ border:1px solid #30221255;box-shadow:0 2px 4px #34220044,inset 0 1px 0 #fff5;
+ border-radius:4px;touch-action:none;cursor:move;
 }
-.experience .furnish-floor button[aria-pressed=true]{
- z-index:1;outline:2px solid #252728;outline-offset:2px;
+.furnish-floor button:before{
+ content:'';position:absolute;inset:0;border:0 solid #23160050;border-radius:inherit;
 }
-.furnish-floor button span{padding:2px 5px;background:#212120e6;color:white;border-radius:5px;font-size:11px;white-space:nowrap}
-.furnish-tools{display:grid;gap:12px;min-width:0}
-.furnish-heading,.furnish-fields,.furnish-fields label{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
-.furnish-heading select{max-width:100%;flex:1;min-width:140px}
-.furnish-fields label{font-size:12px;color:var(--muted)}
-.furnish-fields input[type=range]{width:88px}
-.furnish-fields input[type=color]{width:32px;height:30px;padding:0;border:0;background:none}
-.furnish-tools .caption{color:var(--muted);font-size:13px;margin:0}
-.experience .furnish-tools :is(select,button){min-height:34px;border:1px solid var(--line);border-radius:9px;padding:5px 11px;color:var(--ink);background:var(--surface);font-size:13px}
-.experience .furnish-fields select{width:auto;max-width:132px;flex:0 1 auto}
-.experience .furnish-fields input[type=color]{padding:2px;cursor:pointer;width:34px;height:34px}
+.furnish-floor button[data-turn="0"]:before{border-top-width:5px}
+.furnish-floor button[data-turn="1"]:before{border-left-width:5px}
+.furnish-floor button[data-turn="2"]:before{border-bottom-width:5px}
+.furnish-floor button[data-turn="3"]:before{border-right-width:5px}
+.furnish-floor button[data-kind=sofa]:after{
+ content:'';position:absolute;inset:17% 8%;border-radius:3px;
+ background:linear-gradient(90deg,#fff3 32%,transparent 32% 34%,#fff3 34% 66%,transparent 66% 68%,#fff3 68%);
+}
+.furnish-floor button:is([data-turn="1"],[data-turn="3"])[data-kind=sofa]:after{
+ inset:8% 17%;background:linear-gradient(#fff3 32%,transparent 32% 34%,#fff3 34% 66%,transparent 66% 68%,#fff3 68%);
+}
+.experience .furnish-floor button[aria-pressed=true]{z-index:1;outline:2px solid #252728;outline-offset:2px}
+.experience .furnish-floor button:focus-visible{outline:3px double #20221f;outline-offset:3px}
+.furnish-tools{display:grid;gap:12px;min-width:0;container-type:inline-size}
+.furnish-heading,.furnish-source,.furnish-fields,.furnish-fields label{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.furnish-source,.furnish-fields label,.furnish-tools .caption{color:var(--muted);font-size:13px;margin:0}
+.furnish-source strong{font-weight:550;color:var(--ink);max-width:100%;overflow-wrap:anywhere}
+.furnish-source span{flex:1 1 132px}
+.furnish-fields:not(:empty){padding-top:12px;border-top:1px solid var(--line)}
+.furnish-fields input[type=range]{width:clamp(68px,12cqi,118px);margin:0;accent-color:var(--ink)}
+.experience .furnish-tools :is(select,button){
+ min-height:36px;width:auto;max-width:100%;border:1px solid var(--line);border-radius:9px;
+ padding:6px 11px;color:var(--ink);background:var(--surface);font-size:13px;white-space:nowrap;
+}
+.experience .furnish-heading select:first-child{font-size:16px;font-weight:600;flex:1 1 128px}
+.experience .furnish-fields input[type=color]{padding:2px;cursor:pointer;width:36px;height:36px;border:1px solid var(--line);border-radius:9px;background:var(--surface)}
 .experience .furnish-heading .primary{color:var(--surface);background:var(--ink)}
+.experience .furnish-tools button:disabled{background:var(--subtle);color:var(--muted);opacity:1}
+.experience .furnish-tools button:enabled:hover{box-shadow:inset 0 0 0 1px currentColor}
+@container (max-width:440px){
+ .experience .furnish-heading{display:grid;grid-template-columns:minmax(0,1fr) auto}
+ .experience .furnish-heading select:first-child{min-width:0;width:100%;font-size:14px}
+ .experience .furnish-heading button:last-child{width:100%}
+ .experience .furnish-heading .primary{grid-column:1}
+ .furnish-source span{flex-basis:58%}
+ .furnish-fields label:has(input[type=range]){flex-basis:44%;flex-grow:1;min-width:0}
+ .furnish-fields input[type=range]{flex:1;min-width:0}
+}
 @media(max-width:760px){
- .furnish-editor:not([hidden]){grid-template-columns:1fr}
- .furnish-floor{max-width:280px;margin:auto}
- .experience .furnish-heading select{flex-basis:100%;width:100%}
+ .furnish-editor:not([hidden]){grid-template-columns:minmax(0,1fr);padding:12px;gap:14px}
  .experience .furnish-tools :is(select,button){padding:5px 8px}
+ .experience .furnish-fields label:has(select){font-size:0;gap:0}
+ .experience .furnish-fields button{flex:1}
  .experience .has-model .home-space .model-toolbar button{padding:5px 8px;font-size:12px}
 }

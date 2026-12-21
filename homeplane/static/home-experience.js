@@ -873,7 +873,7 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
   spatialTrigger=document.activeElement;focusRoom(d.room,d.room_id);spatialRoom=d.room;spatialRoomId=d.room_id;spatialDevice=d.id;drawSpatialPanel();spacePanel?.focus?.({preventScroll:true});
  }
  function openRoomDevices(name,id=null){spatialTrigger=document.activeElement;focusRoom(name,id);spatialRoom=name;spatialRoomId=id;spatialDevice=null;drawSpatialPanel();spacePanel?.focus?.({preventScroll:true});}
- function closeSpatialPanel(){stopPreview();spatialRoom=null;spatialRoomId=null;spatialDevice=null;if(spacePanel)spacePanel.hidden=true;spatialScene?.classList.remove('with-spatial-panel');if(spatialTrigger?.isConnected)spatialTrigger.focus?.({preventScroll:true});}
+ function closeSpatialPanel(restore=true){stopPreview();spatialRoom=null;spatialRoomId=null;spatialDevice=null;if(spacePanel)spacePanel.hidden=true;spatialScene?.classList.remove('with-spatial-panel');if(restore&&spatialTrigger?.isConnected)spatialTrigger.focus?.({preventScroll:true});}
  function drawSpatialPanel(){
   if(!spacePanel||!spatialRoom)return;
   const d=spatialDevice&&data.devices.find(d=>d.id===spatialDevice);
@@ -1062,7 +1062,9 @@ export function mountExperience(root,{page,go,showConnection=()=>{},handoff=null
    try{model=mountHouse(modelSlot,{rooms:data.layout.rooms,placements:data.layout.devices,devices:data.devices,selectedRoom:room,onRoom:openRoomDevices,onDevice:d=>openSpatialDevice(d,true),send:control,onPlace:savePlacement,onCancelPlace:cancelPlacement});}
    catch(_){modelSlot.append(add(h('div',null,{class:'product-empty'}),h('p','户型暂时无法显示，仍可在下方控制设备。'),btn('重新加载',()=>load(true))));}
    if(model&&data.layout_scope&&!data.simulated){
-    const cleanup=mountFurnishing({model,scene,toolbar:scene.querySelector('.model-toolbar'),decor,snapshot:()=>data,api});
+    const cleanup=mountFurnishing({model,scene,toolbar:scene.querySelector('.model-toolbar'),decor,snapshot:()=>data,api,
+     currentRoom:()=>spatialRoomId||data.layout.rooms.find(r=>r.name===room)?.id,
+     onRoom:r=>{if(spatialRoom)closeSpatialPanel(false);focusRoom(r.name,r.id);}});
     const dispose=model.dispose;
     model.dispose=()=>{cleanup();dispose();};
    }

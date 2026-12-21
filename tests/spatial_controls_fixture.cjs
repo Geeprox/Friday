@@ -63,7 +63,7 @@ class Element{
  await new Promise(setImmediate);assert.ok(hooks);assert.ok(root.querySelector('.has-model'));
  const editor=root.querySelector('.furnish-editor');
  assert.equal(editor.hidden,true);
- assert.equal(root.querySelector('.model-toolbar').children[0].hidden,true,'没有镜头时不展示识别入口');
+ assert.equal(root.querySelector('.model-toolbar').children[0].hidden,false,'没有镜头仍能编辑陈设');
  const pending=hooks.onDevice(lamp);hooks.onDevice(lamp);await pending;await new Promise(setImmediate);
  assert.equal(writes.length,1,'double click must not send a second command');
  assert.equal(writes[0].target,'lamp');assert.equal(writes[0].operation,'light.set');assert.equal(writes[0].desired.power,'on');assert.equal(writes[0].expected_state_version,'version-1');
@@ -73,7 +73,8 @@ class Element{
  hooks.onDevice(panel);assert.equal(writes.length,2,'multi-circuit panel click must open controls without actuating both');
  const inspector=root.querySelector('.spatial-panel');assert.equal(inspector.hidden,false);assert.equal(inspector.querySelectorAll('.type-control').length,2);
  hooks.onRoom('客厅');assert.equal(inspector.querySelectorAll('.spatial-device-row').length,2);
- assert.deepEqual(furnitureRequests,[]);
+ assert.deepEqual(furnitureRequests,[['/api/home/layout/furniture','GET']],'无镜头房间也读取陈设');
+ furnitureRequests.length=0;
  overview.layout_scope='other-home';
  overview.devices=[{...lamp,id:'other-device',layout_ids:[],room_id:null,controls:[{...lamp.controls[0],id:'other-control'}]}];
  overview.devices.push({id:'second-camera',kind:'camera',name:'示例镜头',room_id:'other-room',room:'书房',controls:[],readings:[]});

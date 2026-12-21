@@ -118,3 +118,38 @@ test('多件陈设在可用地板内错开，编辑值直接进入三维实例',
  assert.ok(group.children.length&&group.children.every(m=>m.isInstancedMesh));
  for(const mesh of group.children){mesh.dispose();mesh.geometry.dispose();mesh.material.dispose();}
 });
+
+test('狭长房间转向保留物理边长，放不下不改变原件或邻居',async()=>{
+ const {rotatePiece,fit,proposed}=await import('../homeplane/static/home-furniture.js');
+ const item={width:.29,depth:.36,x:.5,z:.5,turn:0};
+ const expected=structuredClone(item);
+ for(let i=0;i<4;i++){
+  assert.equal(rotatePiece(item,2,[item]),true);
+  const {w,d}=fit(item);
+  assert.deepEqual([w*2,d].sort(),[.36,.58]);
+ }
+ assert.deepEqual(item,expected);
+ assert.equal(rotatePiece(item,4,[item]),false);
+ assert.deepEqual(item,expected);
+ const [chair]=proposed([{kind:'chair',u:.5,v:.5,span:.22}],2);
+ assert.equal(chair.width*2,chair.depth);
+ const {dressRooms}=await import('../homeplane/static/house-interior.js');
+ const narrow=dressRooms([{name:'小房间',area:{x:0,z:0,w:1,d:2},items:[{...item,kind:'chair',color:'#885544'}]}]);
+ assert.ok(narrow.children.length);
+ for(const mesh of narrow.children){mesh.dispose();mesh.geometry.dispose();mesh.material.dispose();}
+});
+
+test('镜头必须唯一、当前开启且在持续识别，拒绝过期和其他镜头的状态',async()=>{
+ const {cameraReady}=await import('../homeplane/static/home-furniture.js');
+ const active={camera:'lens',state:'live',recognition:'running',preview_fresh:true,recognition_at:Date.now()/1000};
+ const report={owned:true,capture_enabled:true,camera_sessions:[active]};
+ assert.equal(cameraReady(report,'lens'),'ready');
+ for(const patch of [{preview_fresh:false},{recognition:'waiting'},{recognition_at:active.recognition_at-5},{camera:'other'},{state:'stopped'}]){
+  assert.equal(cameraReady({...report,camera_sessions:[{...active,...patch}]},'lens'),'unknown');
+ }
+ for(const patch of [{owned:false},{capture_enabled:false},{camera_sessions:[active,active]}]){
+  assert.equal(cameraReady({...report,...patch},'lens'),'unknown');
+ }
+ assert.equal(cameraReady({...report,camera_sessions:[{...active,state:'shutter_closed'}]},'lens'),'closed');
+ assert.equal(cameraReady(undefined,'lens'),'unknown');
+});

@@ -147,7 +147,7 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   for(const piece of pieces){
    const pts=piece.polygon.map(world);all.push(...pts);points.push(...pts);const rings=[piece.polygon,...(piece.holes||[])].map(r=>r.map(p=>{const w=world(p);return new T.Vector2(w.x,-w.z);})),shape=new T.Shape(rings[0]);
    for(const hole of rings.slice(1))shape.holes.push(new T.Path(hole));const visual=floorMaterial(rings);
-   if(piece===pieces[0])areas.push({id:room.id,name:room.name,area:clearFloor(rings)});
+   if(piece===pieces[0])areas.push({id:room.id,name:room.name,rings,area:clearFloor(rings)});
    const floor=new T.Mesh(new T.ShapeGeometry(shape),visual.material);floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;floor.userData.room=room;group.add(floor);floors.push(floor);roomFloors.push({...visual,mesh:floor});interactive.push(floor);
    // 按真实外轮廓和孔洞挤出楼板。近侧墙体保留剖面，远侧墙体接受日照。
    const slab=new T.Mesh(new T.ExtrudeGeometry(shape,{depth:.22,steps:1,bevelEnabled:false}),new T.MeshStandardMaterial({color:0x938372,roughness:.84}));
@@ -170,6 +170,15 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
   roomInfo.set(room.id,{room,center:c,size,floors:roomFloors,label:node,pin:labels.at(-1).dot});
  }
  let interior=dressRooms(areas);group.add(interior);
+ // 俯视编辑和实例绘制共享同一个可用矩形、原点和轴向，保留凹角和孔洞。
+ function floorPlan(id){
+  const room=areas.find(r=>r.id===id);
+  if(!room?.area)return null;
+  const {rings,area}=room,vertices=rings[0],xs=vertices.map(v=>v.x),zs=vertices.map(v=>-v.y);
+  const x=Math.min(...xs),z=Math.min(...zs),w=Math.max(...xs)-x,d=Math.max(...zs)-z;
+  return {w,d,path:rings.map(ring=>'M'+ring.map(v=>[v.x-x,-v.y-z].join(',')).join('L')+'Z').join(' '),
+   left:(area.x-x-area.w/2)/w,top:(area.z-z-area.d/2)/d,width:area.w/w,depth:area.d/d,aspect:area.w/area.d};
+ }
  function furnish(rooms){
   if(!alive)return;
   const next=dressRooms(areas.map(room=>({...room,items:rooms[room.id]})));
@@ -485,5 +494,5 @@ export function mountHouse(container,{rooms,devices,placements=[],selectedRoom,o
  renderer.domElement.addEventListener('pointerup',e=>{if(down?.id!==e.pointerId)return;down=null;if(moved)return;const r=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(pointer,camera);const hit=ray.intersectObjects(placing?floors:interactive,true)[0];if(!hit)return;if(placing){onPlace?.(placing,hit.object.userData.room,sourcePoint([hit.point.x,hit.point.z]));return;}if(hit.object.userData.device)onDevice(hit.object.userData.device);else if(hit.object.userData.room)onRoom(hit.object.userData.room.name,hit.object.userData.room.id);});
  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();focusMotion=null;zoom=T.MathUtils.clamp(zoom-e.deltaY*.001,.7,2);requestPaint();},{passive:false});
  const observer=new ResizeObserver(()=>{if(container.clientWidth!==width||container.clientHeight!==height)requestPaint();});observer.observe(container);focus(selectedRoom,false);lighting(devices,false);
- return{focus,furnish,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
+ return{focus,floorPlan,furnish,showInterior(value){interior.visible=value;sun.shadow.needsUpdate=true;requestPaint();},updateDevices:lighting,reset(){angle=INITIAL_ANGLE;elevation=1.26;focus(null);},place(device){placing=device;cursor.visible=Boolean(device);renderer.domElement.style.cursor=device?'crosshair':'grab';if(device){placementPoint.copy(('room_id' in device?roomInfo.get(device.room_id):namedRoom(device.room))?.center||target);movePlacement();renderer.domElement.focus({preventScroll:true});}else requestPaint();},dispose(){if(!alive)return;alive=false;cancelAnimationFrame(frame);firstFrame.dispose();observer.disconnect();sun.shadow.dispose();for(const info of roomInfo.values())for(const f of info.floors)f.distance.dispose();scene.traverse(o=>{if(o.isInstancedMesh)o.dispose();o.geometry?.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material?.dispose();});container.replaceChildren();disposeRenderer(renderer);}};
 }
