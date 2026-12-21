@@ -162,7 +162,7 @@ def summary_keys(device):
     return tuple(selected) or (next(iter(readable)),)
 
 
-def _batches(devices, plan, *, local=()):
+def _batches(devices, plan, *, known=()):
     # 先覆盖更多房间，避免几十个诊断属性排在另一台设备的电源状态之前。
     primary = ('occupancy-status', 'motion-state', 'contact-state', 'on', 'power',
                'current-position', 'temperature', 'relative-humidity', 'status', 'mode')
@@ -171,8 +171,8 @@ def _batches(devices, plan, *, local=()):
         spec = devices[did]['spec']
         # 传感器自身也可能带有 on。只有规格确认是控制所需的读数才提前。
         controls = [iid for iid in iids if control_input(iid, spec[iid])]
-        # 同一设备最多同时使用四个本地读槽。已证实可直读时让一组控制依据一起返回。
-        if local and 0 < len(controls) <= 4 and all((did, k) in local for k in controls):
+        # 同设备至多四个本地槽。路径已知时同时安排各项，网关和已核验的云端补读分别交付。
+        if known and 0 < len(controls) <= 4 and all((did, k) in known for k in controls):
             yield did, controls, False
             other = [k for k in iids if k not in controls]
             if other:
@@ -203,7 +203,7 @@ def _gateway_groups(parts, fallbacks, devices, recovered):
         if recovered:
             retry = [k for k in keys if (did, k) in recovered]
             if retry:
-                cloud[did] = retry
+                cloud.setdefault(did, []).extend(retry)
                 keys = [k for k in keys if (did, k) not in recovered]
         if keys:
             spec = devices[did]["spec"]
@@ -591,14 +591,17 @@ class DisplayReadings:
         try:
             async with service.display_reader(scope, credential) as read, asyncio.TaskGroup() as group:
                 supports_batch = hasattr(read, "batch") and len({devices[d]["home_id"] for d in plan}) == 1
-                known_local = getattr(read, "local", ()) if supports_batch and len(plan) >= 16 else ()
-                pending = _batches(devices, plan, local=known_local)
+                known = ()
+                if supports_batch and len(plan) >= 16:
+                    known = set(getattr(read, "local", ())).union(getattr(read, "recovered_timeouts", ()))
+                pending = _batches(devices, plan, known=known)
                 if supports_batch:
                     parts = list(pending)
                     deferred = {did: keys for did, keys, later in parts if later}
                     tail = {}
                     # 合批只改变本地调度，不因控制项提前就把次批环境读数退回到逐台请求。
-                    if len(deferred) > 1 and sum(len(v) - 1 for v in plan.values() if len(v) > 2) >= 32:
+                    if (deferred and (len(deferred) > 1 or known)
+                            and sum(len(v) - 1 for v in plan.values() if len(v) > 2) >= 32):
                         large = {did: keys for did, keys in deferred.items() if len(keys) >= 32}
                         if large:
                             group.create_task(backfill(read, large, sync=False))

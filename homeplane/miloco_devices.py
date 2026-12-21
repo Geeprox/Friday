@@ -98,9 +98,13 @@ class _DisplayFallback:
     timeout_recovered: bool
 
 
-def _recovered_timeout(row, spec):
-    if (type(row.get("local_code")) is not int or row["local_code"] != -10006
-            or type(row.get("code")) is not int or row["code"] != 0):
+# 首次网关超时仍在两分钟后复核。同一属性复核仍超时且云端两次有效，错开两次空闲目录复核。
+FIRST_RECHECK = 120
+REPEATED_RECHECK = 1200
+
+
+def _valid_route_value(row, spec):
+    if type(row.get("code")) is not int or row["code"] != 0:
         return False
     try:
         _check_value(spec, row.get("value"))
@@ -325,9 +329,15 @@ class MilocoDevices:
                 if isinstance(exc, MilocoError):
                     raise
                 raise MilocoError("miloco_invalid_response") from None
+            # 目录指纹包含场景和厂商元数据。只继承未变设备的路径，旧请求只能写入原集合。
+            stable = set()
+            if (self.property_channel == (origin, scope) and self._catalog_credential == credential
+                    and self._scope == scope and self._origin == origin):
+                stable = {did for did, device in result.items()
+                          if device["online"] is True and device["addressable"] and device == self._devices.get(did)}
+            self._display_local = {key for key in self._display_local if key[0] in stable}
+            self._display_fallbacks = {k: v for k, v in self._display_fallbacks.items() if k[0] in stable}
             self._devices, self._scope, self._origin = result, scope, origin
-            self._display_fallbacks = {}
-            self._display_local = set()
             self._catalog_credential = credential
             self._catalog_revision = revision
             self._catalog_check = check
@@ -494,33 +504,41 @@ class MilocoDevices:
                         raise MilocoError("miloco_scope_changed")
                     self._check_read(device, plan[did])
                 params = {"scope": scope, "home_id": homes.pop(), "sync": "true" if sync else "false"}
-                reply = await self._request(client, "POST", "friday/device/status-batch", json=plan, params=params)
-                validate()
-                if any(self._devices.get(did) != device for did, device in devices.items()):
-                    raise MilocoError("miloco_scope_changed")
-                data = reply.get("devices") if isinstance(reply, dict) else None
-                if not isinstance(data, dict) or reply.get("scope") != scope or data.keys() != plan.keys():
-                    raise MilocoError("miloco_invalid_response")
-                results = {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
-                # 只记住当前目录下网关实际读到的属性。缺报、错误和云端补齐不参与本地合批。
+                try:
+                    reply = await self._request(client, "POST", "friday/device/status-batch", json=plan, params=params)
+                    validate()
+                    if any(self._devices.get(did) != device for did, device in devices.items()):
+                        raise MilocoError("miloco_scope_changed")
+                    data = reply.get("devices") if isinstance(reply, dict) else None
+                    if not isinstance(data, dict) or reply.get("scope") != scope or data.keys() != plan.keys():
+                        raise MilocoError("miloco_invalid_response")
+                    results = {did: self._read_rows(data[did], iids) for did, iids in plan.items()}
+                except (MilocoError, httpx.TransportError, TimeoutError):
+                    # 云端整批不可用时，下次展示恢复网关优先，不等回退记录自然到期。
+                    if sync:
+                        for did, keys in plan.items():
+                            for iid in keys:
+                                fallbacks.pop((did, iid), None)
+                    raise
+                # 按请求集合处理，缺报也要撤销路径。同步云读不会自行延长本地复核间隔。
+                now = time.monotonic()
                 for did, keys in plan.items():
-                    local.difference_update((did, key) for key in keys)
-                for did, item in data.items():
-                    for row in item["properties"]:
-                        key = did, row["iid"]
-                        if row.get("route") == "cloud" and not sync:
-                            fallbacks[key] = _DisplayFallback(
-                                time.monotonic() + 120, _recovered_timeout(row, devices[did]["spec"][row["iid"]]))
-                        elif row.get("route") == "local":
+                    rows = {row["iid"]: row for row in data[did]["properties"]}
+                    for iid in keys:
+                        key = did, iid
+                        local.discard(key)
+                        row = rows.get(iid, {})
+                        valid = _valid_route_value(row, devices[did]["spec"][iid])
+                        if row.get("route") == "local" and valid:
+                            local.add(key)
                             fallbacks.pop(key, None)
-                            if type(row.get("code")) is int and row["code"] == 0 and row.get("value") is not None:
-                                local.add(key)
-                # 云端优先请求不续期。漏报或拒绝时下一轮恢复本地核对。
-                if sync:
-                    for did, rows in results.items():
-                        for row in rows:
-                            if row["code"] != 0 or row["value"] is None:
-                                fallbacks.pop((did, row["iid"]), None)
+                        elif row.get("route") == "cloud" and not sync:
+                            code = row.get("local_code")
+                            recovered = type(code) is int and code == -10006 and valid
+                            delay = REPEATED_RECHECK if recovered and key in probes else FIRST_RECHECK
+                            fallbacks[key] = _DisplayFallback(now + delay, recovered)
+                        elif not valid or row.get("route") != "cloud":
+                            fallbacks.pop(key, None)
                 return results
 
             validate()
@@ -529,7 +547,10 @@ class MilocoDevices:
                 local = self._display_local
                 read.local = frozenset(local)
                 now = time.monotonic()
-                for key in [k for k, route in fallbacks.items() if route.retry_at <= now]:
+                expired = {k for k, route in fallbacks.items() if route.retry_at <= now}
+                probes = {k for k in expired if fallbacks[k].timeout_recovered
+                          and now - fallbacks[k].retry_at < REPEATED_RECHECK}
+                for key in expired:
                     del fallbacks[key]
                 read.fallbacks = fallbacks
                 read.recovered_timeouts = {k for k, route in fallbacks.items() if route.timeout_recovered}
